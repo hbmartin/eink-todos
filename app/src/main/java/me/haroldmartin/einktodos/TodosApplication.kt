@@ -90,6 +90,7 @@ private const val POLL_MS = 1_000L
 private const val WORK_TIMEOUT_MS = 25_000L
 private const val PERIOD_MINUTES = 15L
 private const val PERIODIC = "periodic"
+
 // The Mac can be reachable on local Wi-Fi without validated internet access.
 private val connected = Constraints.Builder()
     .setRequiredNetworkRequest(
