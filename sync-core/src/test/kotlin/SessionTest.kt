@@ -65,6 +65,7 @@ class SessionTest {
                 val acceptor = host.makeAcceptor("test://mac")
                 val events = LinkedBlockingQueue<HostEvent>()
                 val resumeClose = CountDownLatch(1)
+                val hostClosed = CountDownLatch(1)
                 val sockets = LinkedBlockingQueue<WebSocket>()
                 fun connect(): NetworkSession {
                     val listener = object : WebSocketListener() {
@@ -76,9 +77,12 @@ class SessionTest {
                         }
                         override fun onMessage(webSocket: WebSocket, bytes: ByteString) =
                             transport.onMessage(bytes.toByteArray())
-                        override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                        private fun disconnected() {
                             if (::transport.isInitialized) transport.onClose()
+                            hostClosed.countDown()
                         }
+                        override fun onClosed(webSocket: WebSocket, code: Int, reason: String) = disconnected()
+                        override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) = disconnected()
                     }
                     server.enqueue(MockResponse().withWebSocketUpgrade(listener).addHeader("X-Todos-Features", FEATURES))
                     return NetworkSession(pairing, directory.resolve("repo"), { listOf(invalid, address) }) { event, _ ->
@@ -126,6 +130,8 @@ class SessionTest {
                         } finally {
                             resumeClose.countDown()
                         }
+                        // Retire the host's old transport before reconnecting the same peer.
+                        assertTrue(hostClosed.await(6, SECONDS))
                     }
                     val item = TodoItem("", listId, "Offline")
                     local.save(local.edit(item), item)
