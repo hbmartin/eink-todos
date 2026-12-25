@@ -24,3 +24,5 @@ dependencyResolutionManagement {
 
 rootProject.name = "E-ink Todos"
 include(":app")
+includeBuild("sync-core")
+includeBuild("jvm-peer")

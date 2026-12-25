@@ -25,7 +25,14 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
+    packaging.resources.excludes += setOf("native/**", "META-INF/versions/**/OSGI-INF/**")
+
     buildTypes {
+        debug {
+            if (providers.gradleProperty("isolatedDeviceTest").isPresent) {
+                applicationIdSuffix = ".sandbox"
+            }
+        }
         release {
             isMinifyEnabled = true
             isShrinkResources = true
@@ -51,6 +58,12 @@ kotlin {
 }
 
 dependencies {
+    implementation(libs.sync.core)
+    implementation(libs.automerge.native)
+    implementation(libs.androidx.work)
+    implementation(libs.androidx.glance)
+    implementation(libs.androidx.lifecycle.process)
+    implementation(libs.androidx.lifecycle.compose)
     implementation(libs.riso.compose)
     implementation(libs.androidx.activity.compose)
     implementation(libs.androidx.foundation)

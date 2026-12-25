@@ -13,6 +13,12 @@ composeRules = "0.7.0"
 riso = "0.3.0"
 
 [libraries]
+androidx-lifecycle-compose = { module = "androidx.lifecycle:lifecycle-runtime-compose", version = "2.10.0" }
+androidx-lifecycle-process = { module = "androidx.lifecycle:lifecycle-process", version = "2.10.0" }
+androidx-glance = { module = "androidx.glance:glance-appwidget", version = "1.2.0" }
+androidx-work = { module = "androidx.work:work-runtime-ktx", version = "2.11.1" }
+automerge-native = { module = "org.automerge:androidnative", version = "0.0.9" }
+sync-core = { module = "me.haroldmartin:sync-core", version = "0.1.0" }
 junit = { group = "junit", name = "junit", version.ref = "junit" }
 androidx-junit = { group = "androidx.test.ext", name = "junit", version.ref = "junitVersion" }
 androidx-activity-compose = { group = "androidx.activity", name = "activity-compose", version.ref = "activityCompose" }

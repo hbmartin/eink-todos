@@ -1,19 +1,63 @@
 # E-ink Todos
 
-E-ink Todos is an Android app shell for e-ink devices. It opens to a static title screen built with Kotlin, Jetpack Compose, and the Riso theme.
+Use Apple Reminders on an Android 10+ device through [Todos-Mac](https://github.com/hbmartin/Todos-Mac). The app keeps one local copy for the Riso interface, home screen widgets and timed alerts. Sync runs directly over Wi-Fi or a VPN. Google services are unnecessary.
 
-- Application ID: `me.haroldmartin.einktodos`
-- Minimum Android version: Android 10 (API 29)
+**Mac compatibility** — Android requires a Mac that reports Reminders problems and explicitly confirms pairing revocations. Todos-Mac revision `07875fc` can pair and sync the document with the JVM client. Android shows **Update Todos-Mac** and waits for the two extensions described in the [Mac integration specification](docs/LAN-PROTOCOL.md). A real Mac with both extensions is required for v1 acceptance.
 
-## Build and check
+## Pair and sync
 
-Use JDK 21 and Android SDK 37.1. Open the project in Android Studio or run the Gradle wrapper.
+1. On the Mac, allow access to Reminders and the local network. Choose which lists to share. Choose **Pair device** in the gear menu and keep the Mac awake.
+2. On Android, allow local network access when requested. Select the Mac or type its hostname or IP address. Enter all six PIN digits including leading zeros. The PIN expires after two minutes, three incorrect attempts, cancellation or one success.
+3. For Tailscale or another VPN, enter the Mac’s reachable name in **Settings**. Include the port shown in the Mac menu if it differs from TCP 47321. **Save and reconnect** tries the new address without changing the pairing.
+
+If discovery fails, check local network permission and try a typed address. If a pairing was revoked, choose **Pair again** for the same document. **Unpair** forgets the credential and cancels background tasks and alerts. The private document and unsent edits remain available when you pair with the same document again. Clearing Android app data erases them.
+
+| Status | What to do |
+| --- | --- |
+| Waiting for Mac | Keep editing offline. Bring the Mac online and open the app for immediate sync. |
+| Synced with Mac | The paired Mac has confirmed the document version. Apple Reminders may still be processing changes. |
+| Check Reminders on your Mac | Check the bridge in the Mac menu. The last report can be stale while disconnected. |
+| Pairing rejected | Check the host and credential and retry. Only an explicit revocation stops reuse of that credential across launches. |
+| Update Todos-Mac | Install a compatible Mac build and tap **Save and reconnect**. Local data stays on the phone. |
+
+## Work offline
+
+- Choose a list, then **All**, **Active** or **Completed**. Use **＋ Add** and **Add details** for notes, priority and due dates. Tap a title to edit or move it. The checkbox completes or reopens the item.
+- Swipe left to delete. **Undo** is available for six seconds before deletion is committed. Syncing a deletion can also delete the reminder in iCloud.
+- If a list stops being shared before the Mac confirms an addition, open **Needs a list** and choose another destination. Previously delivered items removed with the list stay removed. Manage lists and recurring schedules on the Mac.
+- Add a widget and choose a list for that instance. Tap the list name to change it, the checkbox to complete an item, or **＋ Add** to save into that list.
+- Enable notifications in **Settings**. Only timed incomplete todos alert. One late reminder offers **Open** and **Complete**. A group of missed reminders opens a filtered list. The initial overdue backlog stays silent. Android can delay alerts without exact alarm access.
+- Sync stays live in the foreground. WorkManager requests a retry after a change and periodic sync at 15-minute intervals. Android can defer background work. Scheduled alerts for locally available reminders work while the Mac sleeps.
+
+## Build and test
+
+Use JDK 21. The Android application `me.haroldmartin.einktodos` uses compile SDK 37.1, target 37 and minimum 29. The standalone Kotlin modules target Java 17 and use the root wrapper without an Android SDK. Both consumers include the adjacent `sync-core` build. No Mac checkout or local Maven publication is needed.
 
 ```sh
-./gradlew :app:assembleDebug :app:testDebugUnitTest :app:detektMain :app:lintDebug
+./gradlew -p sync-core test
+./gradlew -p jvm-peer test installDist
+./gradlew test :app:assembleDebug :app:detektMain :app:lintDebug
+scripts/check-release.sh
+./gradlew -PisolatedDeviceTest :app:connectedDebugAndroidTest
 ```
 
-With an emulator or Android device connected, run `./gradlew :app:connectedDebugAndroidTest` to verify that the app opens to the title screen.
+The root `test` task runs the Android, shared library and CLI suites together. The device command uses a separate `.sandbox` package on a connected test device. The release check builds the minified unsigned APK, checks four Android Automerge ABIs and rejects desktop binaries and Google service dependencies. The existing tag workflow signs the APK with repository secrets.
+
+## Mac interoperability
+
+The Kotlin code in `sync-core/` and `jvm-peer/` originated in [Todos-Mac at 07875fc](https://github.com/hbmartin/Todos-Mac/tree/07875fce20b56ea31da1b6fcd4acdb1759161dc0). Maintain it here. The CLI supports the current host so the interoperability check can run before the Swift additions land.
+
+```sh
+TODOS_MAC_DIR=/path/to/Todos-Mac scripts/interop-test.sh
+peer=jvm-peer/build/install/todos-peer/bin/todos-peer
+"$peer" pin mac-hostname:47321
+"$peer" list
+"$peer" sync
+```
+
+The script builds `todos-sync-host` in temporary storage. To reuse an existing build, set `TODOS_TEST_HOST` to the executable path as well. The CLI reads the PIN interactively and saves the credential in a user-only file, by default `$HOME/.todos-sync`. Set `TODOS_PAIR_FILE` to use another file. CLI tests write CBOR fixtures only to `jvm-peer/build/fixtures/`.
+
+See the [wire contract and acceptance checks](docs/LAN-PROTOCOL.md) and [document and offline recovery rules](docs/SCHEMA.md).
 
 ## License
 

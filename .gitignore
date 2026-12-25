@@ -16,3 +16,9 @@ local.properties
 *.log
 reviews_triage/
 output/
+
+# Local Kotlin sessions and signing material
+.kotlin/
+keystore.properties
+*.jks
+*.keystore
