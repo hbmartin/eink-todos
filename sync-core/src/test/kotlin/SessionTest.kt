@@ -20,6 +20,7 @@ import java.io.ByteArrayOutputStream
 import java.nio.file.Files
 import java.util.Date
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit.SECONDS
 import kotlin.test.Test
@@ -63,6 +64,7 @@ class SessionTest {
                 }
                 val acceptor = host.makeAcceptor("test://mac")
                 val events = LinkedBlockingQueue<HostEvent>()
+                val resumeClose = CountDownLatch(1)
                 val sockets = LinkedBlockingQueue<WebSocket>()
                 fun connect(): NetworkSession {
                     val listener = object : WebSocketListener() {
@@ -81,6 +83,8 @@ class SessionTest {
                     server.enqueue(MockResponse().withWebSocketUpgrade(listener).addHeader("X-Todos-Features", FEATURES))
                     return NetworkSession(pairing, directory.resolve("repo"), { listOf(invalid, address) }) { event, _ ->
                         events.offer(event)
+                        // Exercise pump before the transport close callback can run.
+                        if (event == HostEvent.OFFLINE) resumeClose.await(6, SECONDS)
                     }
                 }
                 fun expect(event: HostEvent) = assertEquals(event, events.poll(6, SECONDS))
@@ -117,7 +121,11 @@ class SessionTest {
                         expect(HostEvent.HEALTHY)
                         socket.close(1001, "asleep")
                         expect(HostEvent.OFFLINE)
-                        assertFalse(live.pump(local))
+                        try {
+                            assertFalse(live.pump(local))
+                        } finally {
+                            resumeClose.countDown()
+                        }
                     }
                     val item = TodoItem("", listId, "Offline")
                     local.save(local.edit(item), item)
