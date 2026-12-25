@@ -22,5 +22,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "GoL Screensaver"
+rootProject.name = "E-ink Todos"
 include(":app")
