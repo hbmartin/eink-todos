@@ -35,6 +35,19 @@ class ReplicaTest {
         assertNull(DueDate.parse("2026-03-08T02:30[Invalid/Zone]").zone)
     }
 
+    @Test fun migrateLegacyAlarmHistoryOnce() {
+        val now = java.time.Instant.parse("2026-03-09T00:00:00Z").toEpochMilli()
+        for (zone in listOf("UTC", "GMT")) {
+            val due = DueDate.parse("2026-03-08T02:30[$zone]")
+            val item = TodoItem("call", work, "Call", due = due)
+            val migrated = schedule(listOf(item), now, setOf("call/2026-03-08T02:30"))
+            assertTrue(migrated.missed.isEmpty())
+            assertEquals(setOf("call/2026-03-08T02:30[Etc/UTC]"), migrated.delivered)
+            assertTrue(schedule(listOf(item), now, migrated.delivered).missed.isEmpty())
+            assertEquals(listOf(item), schedule(listOf(item), now, setOf("call/2026-03-08T02:29")).missed)
+        }
+    }
+
     @Test fun confirmedRemoteDeletionRetiresWaitingDraft() {
         val item = TodoItem("pending", work, "Call bank")
         val drafts = Drafts(listOf(item), emptyList())
