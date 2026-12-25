@@ -4,6 +4,8 @@ import android.app.Application
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.os.Build
 import androidx.core.content.edit
 import androidx.glance.appwidget.updateAll
@@ -88,7 +90,13 @@ private const val POLL_MS = 1_000L
 private const val WORK_TIMEOUT_MS = 25_000L
 private const val PERIOD_MINUTES = 15L
 private const val PERIODIC = "periodic"
-private val connected = Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()
+// The Mac can be reachable on local Wi-Fi without validated internet access.
+private val connected = Constraints.Builder()
+    .setRequiredNetworkRequest(
+        NetworkRequest.Builder().removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN).build(),
+        NetworkType.CONNECTED,
+    )
+    .build()
 
 private const val FP_LENGTH = 12
 private const val REVOKED = "revoked"
