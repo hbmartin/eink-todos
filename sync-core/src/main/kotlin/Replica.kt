@@ -4,10 +4,8 @@ import org.automerge.Document
 import org.automerge.ObjectId
 import java.io.DataInputStream
 import java.io.DataOutputStream
-import java.io.FileOutputStream
 import java.nio.file.Files
 import java.nio.file.Path
-import java.nio.file.StandardCopyOption
 
 data class LocalState(
     val snapshot: Snapshot = Snapshot(),
@@ -19,7 +17,9 @@ data class LocalState(
 // Repo's storage queue is asynchronous. Commit a checkpoint with the local action
 // count and draft journal before acknowledging a write to any Android surface.
 // Call on one serial executor, including merge and close.
-class Replica(private val file: Path) : AutoCloseable {
+class Replica internal constructor(file: Path, private val checkpoint: Checkpoint) : AutoCloseable {
+    constructor(file: Path) : this(file, Checkpoint(file))
+
     private var current: Document? = null
     var state = LocalState()
         private set
@@ -112,7 +112,9 @@ class Replica(private val file: Path) : AutoCloseable {
             }
         }
         val synced = status.synced(remote.heads)
-        if (changed || (synced && state.pending > 0)) {
+        val needsConfirmation = synced && (state.pending > 0 ||
+            (state.drafts.waiting.isNotEmpty() && state.drafts.reconcile(state.snapshot, true) != state.drafts))
+        if (changed || needsConfirmation) {
             val branch = remote.fork()
             try {
                 commit(branch, state.drafts, if (synced) 0 else state.pending, synced)
@@ -126,22 +128,12 @@ class Replica(private val file: Path) : AutoCloseable {
     private fun commit(doc: Document, drafts: Drafts, pending: Int, confirmed: Boolean = false) {
         val snapshot = doc.snapshot()
         val next = LocalState(snapshot, drafts.reconcile(snapshot, confirmed), pending, true)
-        Files.createDirectories(file.parent)
-        val tmp = Files.createTempFile(file.parent, "state", ".tmp")
-        try {
-            FileOutputStream(tmp.toFile()).use { stream ->
-                val output = DataOutputStream(stream.buffered())
-                output.writeInt(1)
-                output.writeInt(pending)
-                output.items(next.drafts.waiting)
-                output.items(next.drafts.orphaned)
-                output.write(doc.save())
-                output.flush()
-                stream.fd.sync()
-            }
-            Files.move(tmp, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
-        } finally {
-            Files.deleteIfExists(tmp)
+        checkpoint.write { output ->
+            output.writeInt(1)
+            output.writeInt(pending)
+            output.items(next.drafts.waiting)
+            output.items(next.drafts.orphaned)
+            output.write(doc.save())
         }
         current?.free()
         current = doc

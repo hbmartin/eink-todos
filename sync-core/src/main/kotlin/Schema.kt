@@ -11,15 +11,10 @@ import java.util.UUID
 fun Read.map(parent: ObjectId, key: String) = (get(parent, key).get() as AmValue.Map).id
 fun Read.textId(parent: ObjectId, key: String) = (get(parent, key).get() as AmValue.Text).id
 
-fun Document.items(): List<String> {
-    val todos = map(ObjectId.ROOT, "todos")
-    return keys(todos).get().map { id ->
-        val row = map(todos, id)
-        val done = (get(row, "completed").get() as AmValue.Bool).value
-        val list = (get(row, "listId").get() as AmValue.Str).value
-        val title = text(textId(row, "title")).get()
-        "$id\t$list\t$done\t$title"
-    }
+fun Document.items(): List<String> = snapshot().rows()
+
+fun Snapshot.rows(): List<String> = items.map { item ->
+    "${item.id}\t${item.listId}\t${item.completed}\t${item.title}"
 }
 
 private fun validId(value: String) = UUID.fromString(value).toString() == value
@@ -32,7 +27,11 @@ fun dueString(date: LocalDate, time: LocalTime? = null, zone: String? = null): S
     require(date.year in 1..9999)
     if (time == null) return date.toString()
     val local = date.toString() + "T" + time.format(DateTimeFormatter.ofPattern("HH:mm", java.util.Locale.ROOT))
-    return if (zone in regions) "$local[$zone]" else local
+    val region = when (zone) {
+        "UTC", "GMT", "UT" -> "Etc/UTC"
+        else -> zone
+    }
+    return if (region in regions) "$local[$region]" else local
 }
 
 internal fun normalizeDue(input: String): String {

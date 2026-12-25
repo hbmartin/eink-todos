@@ -142,6 +142,7 @@ class ReplicaTest {
             }
             assertEquals(listOf(item), document.snapshot().items)
             assertEquals(1, document.snapshot().invalidRows)
+            assertEquals(listOf("$id\t$home\tfalse\tOne"), document.items())
         } finally { document.free() }
     }
 
@@ -189,5 +190,145 @@ class ReplicaTest {
         assertEquals(HostEvent.HEALTHY, bridgeMessage(message("healthy"), "automerge:doc"))
         assertFails { bridgeMessage(message("healthy"), "automerge:other") }
         assertFails { readHeads(byteArrayOf(0x42, 2, 1)) }
+    }
+
+    @Test fun utcDeadlineIsIndependentOfDeviceZone() {
+        val tokyo = ZoneId.of("Asia/Tokyo")
+        for (alias in listOf("UTC", "GMT", "Etc/UTC")) {
+            val due = DueDate.parse("2027-03-14T13:00[$alias]")
+            assertEquals("2027-03-14T13:00[Etc/UTC]", due.encode())
+            assertEquals(java.time.Instant.parse("2027-03-14T13:00:00Z").toEpochMilli(), due.deadline(tokyo))
+        }
+    }
+
+    @Test fun failedCheckpointDoesNotPublishAndReopenRecoversWholeFile() {
+        val directory = Files.createTempDirectory("durability")
+        val file = directory.resolve("document/local")
+        val remote = seed()
+        val flushed = mutableListOf<java.nio.file.Path>()
+        var fail = false
+        val checkpoint = Checkpoint(file) {
+            flushed.add(it)
+            if (fail) throw java.io.IOException("flush")
+        }
+        try {
+            Repo.load().use { repo ->
+                Replica(file, checkpoint).use { local ->
+                    local.merge(remote, SyncStatus(repo.create().get().url))
+                    assertEquals(listOf(directory, file.parent), flushed)
+                    val baseline = local.state
+                    assertFailsWith<java.io.IOException> {
+                        checkpoint.write { it.writeInt(9); throw java.io.IOException("encode") }
+                    }
+                    Replica(file).use { assertEquals(baseline, it.state) }
+                    val item = TodoItem("", work, "Offline")
+                    fail = true
+                    assertFailsWith<java.io.IOException> { local.save(local.edit(item), item) }
+                    assertEquals(baseline, local.state)
+                    assertFailsWith<IllegalStateException> { local.save(local.edit(item), item) }
+                }
+                Replica(file).use {
+                    assertEquals(1, it.state.pending)
+                    assertEquals("Offline", it.state.drafts.waiting.single().title)
+                }
+            }
+        } finally {
+            remote.free()
+            directory.toFile().deleteRecursively()
+        }
+    }
+
+    @Test fun confirmedAfterRepairWithZeroPendingEdits() {
+        val directory = Files.createTempDirectory("repair")
+        val file = directory.resolve("local")
+        val remote = seed()
+        try {
+            Repo.load().use { repo ->
+                val url = repo.create().get().url
+                val status = SyncStatus(url)
+                fun confirm() {
+                    val buffer = ByteArrayOutputStream()
+                    CBORFactory().createGenerator(buffer).use { cbor ->
+                        cbor.writeStartObject()
+                        cbor.writeStringField("type", "sync")
+                        cbor.writeStringField("documentId", url.toString().removePrefix("automerge:"))
+                        cbor.writeBinaryField("data", remote.heads.fold(byteArrayOf(0x42, remote.heads.size.toByte())) {
+                            bytes, hash -> bytes + hash.bytes
+                        })
+                        cbor.writeEndObject()
+                    }
+                    status.receive(buffer.toByteArray())
+                }
+                Replica(file).use { local ->
+                    local.merge(remote, status)
+                    val item = TodoItem("", work, "Keep")
+                    local.save(local.edit(item), item)
+                    remote.startTransaction().use {
+                        it.set(it.map(ObjectId.ROOT, "todos"), "invalid", 0)
+                        it.commit()
+                    }
+                    local.merge(remote, status)
+                    confirm()
+                    assertTrue(local.merge(remote, status))
+                    assertEquals(0, local.state.pending)
+                    assertEquals(1, local.state.drafts.waiting.size)
+                    remote.startTransaction().use {
+                        it.delete(it.map(ObjectId.ROOT, "todos"), "invalid")
+                        it.commit()
+                    }
+                    assertFalse(local.merge(remote, status))
+                    confirm()
+                    assertTrue(local.merge(remote, status))
+                    assertTrue(local.state.drafts.waiting.isEmpty())
+                    val delivered = local.state
+                    local.merge(remote, status)
+                    assertSame(delivered, local.state)
+                }
+                Replica(file).use { assertTrue(it.state.drafts.waiting.isEmpty()) }
+            }
+        } finally {
+            remote.free()
+            directory.toFile().deleteRecursively()
+        }
+    }
+
+    @Test fun onlyAnExactIncomingHeadSetConfirmsDelivery() {
+        val first = seed()
+        val second = seed()
+        try {
+            Repo.load().use { repo ->
+                val url = repo.create().get().url
+                val status = SyncStatus(url)
+                val heads = first.heads + second.heads
+                fun receive(type: String, id: String, hashes: Array<org.automerge.ChangeHash>) {
+                    val buffer = ByteArrayOutputStream()
+                    CBORFactory().createGenerator(buffer).use { cbor ->
+                        cbor.writeStartObject()
+                        cbor.writeStringField("type", type)
+                        cbor.writeStringField("documentId", id)
+                        cbor.writeBinaryField("data", hashes.fold(byteArrayOf(0x43, hashes.size.toByte())) {
+                            bytes, hash -> bytes + hash.bytes
+                        })
+                        cbor.writeEndObject()
+                    }
+                    status.receive(buffer.toByteArray())
+                }
+                val id = url.toString().removePrefix("automerge:")
+                assertFalse(status.synced(heads))
+                receive("sync", "other", heads)
+                receive("peer", id, heads)
+                assertFalse(status.synced(heads))
+                receive("request", id, first.heads)
+                assertFalse(status.synced(heads))
+                receive("sync", id, heads.reversedArray())
+                assertTrue(status.synced(heads))
+                assertFalse(status.synced(first.heads))
+                receive("sync", id, second.heads)
+                assertFalse(status.synced(heads))
+            }
+        } finally {
+            first.free()
+            second.free()
+        }
     }
 }
