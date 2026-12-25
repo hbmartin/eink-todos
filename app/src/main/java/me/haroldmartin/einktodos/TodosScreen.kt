@@ -59,7 +59,7 @@ internal class BrowserModel : ViewModel() {
 
 internal class Browse(intent: Intent, val revision: Int, private val scope: kotlinx.coroutines.CoroutineScope) {
     val isQuickAdd = intent.hasExtra(QUICK_ADD)
-    val missed = intent.getStringArrayExtra(MISSED).orEmpty().toSet()
+    val missed = intent.getStringArrayExtra(MISSED).orEmpty().toSet().also { intent.removeExtra(MISSED) }
     var listId by mutableStateOf(if (missed.isEmpty()) null else MISSED)
     var isPicking by mutableStateOf(false)
     var filter by mutableStateOf(Filter.ACTIVE)

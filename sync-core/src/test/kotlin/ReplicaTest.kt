@@ -18,6 +18,35 @@ class ReplicaTest {
     private val work = UUID.randomUUID().toString()
     private val home = UUID.randomUUID().toString()
 
+    @Test fun legacyZoneDeadlinesAndDateEdits() {
+        val phone = ZoneId.of("America/Los_Angeles")
+        for (zone in listOf("UTC", "GMT", "Etc/UTC", "UT")) {
+            val due = DueDate.parse("2026-03-08T02:30[$zone]")
+            assertEquals(java.time.Instant.parse("2026-03-08T02:30:00Z").toEpochMilli(), due.deadline(phone))
+        }
+        val offset = DueDate.parse("2026-07-01T09:00[+02:00]")
+        assertEquals(DueDate.parse("2026-07-01T09:00").deadline(phone), offset.deadline(phone))
+        assertEquals("2026-07-01T09:00", offset.encode())
+        val eastern = DueDate.parse("2026-07-01T09:00[US/Eastern]")
+        assertEquals("2026-07-01T09:00[US/Eastern]", eastern.encode())
+        assertEquals(java.time.Instant.parse("2026-07-01T13:00:00Z").toEpochMilli(), eastern.deadline(phone))
+        val utc = DueDate.parse("2026-03-08T02:30[UTC]")
+        assertEquals("2026-03-09T02:30[Etc/UTC]", utc.copy(date = utc.date.plusDays(1)).encode())
+        assertNull(DueDate.parse("2026-03-08T02:30[Invalid/Zone]").zone)
+    }
+
+    @Test fun confirmedRemoteDeletionRetiresWaitingDraft() {
+        val item = TodoItem("pending", work, "Call bank")
+        val drafts = Drafts(listOf(item), emptyList())
+        val deleted = Snapshot(lists = listOf(TodoList(work, "Work")))
+        assertEquals(drafts, drafts.reconcile(deleted.copy(invalidRows = 1), true))
+        assertEquals(drafts, drafts.reconcile(deleted, false))
+        val retired = drafts.reconcile(deleted, true)
+        assertTrue(retired.waiting.isEmpty())
+        assertTrue(retired.reconcile(Snapshot(), true).orphaned.isEmpty())
+        assertEquals(listOf(item), drafts.reconcile(Snapshot(), true).orphaned)
+    }
+
     private fun seed() = Document().also { doc ->
         doc.startTransaction().use { tx ->
             tx.set(ObjectId.ROOT, "schemaVersion", 1)

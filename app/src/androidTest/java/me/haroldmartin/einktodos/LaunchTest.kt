@@ -30,6 +30,26 @@ class LaunchTest {
     private val target get() = InstrumentationRegistry.getInstrumentation().targetContext
 
     @Test
+    fun retainedPageConsumesLaunchExtrasOnce() {
+        val browser = BrowserModel()
+        val missed = Intent().putExtra(MISSED, arrayOf("a"))
+        val page = browser.page(missed, 1)
+        assertEquals(MISSED, page.listId)
+        assertEquals(false, missed.hasExtra(MISSED))
+        page.filter = Filter.ALL
+        page.select("home")
+        assertEquals(Filter.ALL, browser.page(Intent(), 1).filter)
+        assertEquals("home", browser.page(Intent(), 1).listId)
+        page.open(me.haroldmartin.todos.sync.EditSession(TodoItem("a", "home", "Call"), null))
+        assertEquals(null, browser.page(Intent(), 2).editor)
+
+        val quick = Intent().putExtra(QUICK_ADD, "home")
+        val widget = BrowserModel()
+        widget.page(quick, 1)
+        assertEquals(true, widget.page(Intent(), 1).isQuickAdd)
+    }
+
+    @Test
     fun launchesToPairing() {
         val intent = Intent(target, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         ActivityScenario.launch<MainActivity>(intent).use {

@@ -54,6 +54,13 @@ class SessionTest {
             Repo.load().use { host ->
                 val doc = host.create(seed.save()).get()
                 val pairing = Pairing("todos-sync://pair?fingerprint=$digest&secret=${"0".repeat(64)}&document=${doc.url}")
+                val invalid = java.net.URI("ws://invalid")
+                HostDialer(pairing, { listOf(invalid) }).use { dialer ->
+                    assertTrue(dialer.connect().isCompletedExceptionally)
+                }
+                HostDialer(pairing, { error("Discovery unavailable") }).use { dialer ->
+                    assertTrue(dialer.connect().isCompletedExceptionally)
+                }
                 val acceptor = host.makeAcceptor("test://mac")
                 val events = LinkedBlockingQueue<HostEvent>()
                 val sockets = LinkedBlockingQueue<WebSocket>()
@@ -72,7 +79,7 @@ class SessionTest {
                         }
                     }
                     server.enqueue(MockResponse().withWebSocketUpgrade(listener).addHeader("X-Todos-Features", FEATURES))
-                    return NetworkSession(pairing, directory.resolve("repo"), { listOf(address) }) { event, _ ->
+                    return NetworkSession(pairing, directory.resolve("repo"), { listOf(invalid, address) }) { event, _ ->
                         events.offer(event)
                     }
                 }
@@ -128,7 +135,7 @@ class SessionTest {
                     }
                 }
                 server.enqueue(MockResponse().setResponseCode(403).addHeader("X-Todos-Revoked", "1"))
-                HostDialer(pairing, { listOf(address) }) { event, _ -> events.offer(event) }.use { dialer ->
+                HostDialer(pairing, { listOf(invalid, address) }) { event, _ -> events.offer(event) }.use { dialer ->
                     dialer.connect()
                     expect(HostEvent.REVOKED)
                 }

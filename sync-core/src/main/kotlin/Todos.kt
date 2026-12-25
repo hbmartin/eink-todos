@@ -20,10 +20,20 @@ data class DueDate(val date: LocalDate, val time: LocalTime? = null, val zone: S
 
     companion object {
         fun parse(input: String): DueDate {
-            val normalized = normalizeDue(input)
-            val date = LocalDate.parse(normalized.take(10))
-            val time = normalized.takeIf { 'T' in it }?.let { LocalTime.parse(it.substring(11, 16)) }
-            val zone = normalized.takeIf { '[' in it }?.substringAfter('[')?.dropLast(1)
+            val local = input.substringBefore('[')
+            val date = LocalDate.parse(local.substringBefore('T'))
+            require(date.year in 1..9999)
+            if ('T' !in local) {
+                require(local == input)
+                return DueDate(date)
+            }
+            require(local.length == 16)
+            val time = LocalTime.parse(local.substringAfter('T'))
+            val zone = if ('[' in input) {
+                require(input.endsWith(']'))
+                val id = input.substringAfter('[').dropLast(1)
+                runCatching { ZoneId.of(id).takeUnless { it is java.time.ZoneOffset }?.id }.getOrNull()
+            } else null
             return DueDate(date, time, zone)
         }
     }
@@ -116,10 +126,11 @@ data class Drafts(val waiting: List<TodoItem>, val orphaned: List<TodoItem>) {
         val items = snapshot.items.associateBy { it.id }
         fun present(item: TodoItem) = items[item.id]?.listId in lists
         val (recover, remaining) = waiting.partition {
-            !present(it) && (it.listId !in lists || confirmed)
+            !present(it) && it.listId !in lists
         }
         return Drafts(
-            remaining.filterNot { confirmed && present(it) },
+            // A confirmed deletion in a surviving list retires the journal entry.
+            if (confirmed) emptyList() else remaining,
             (orphaned.filterNot(::present) + recover).distinctBy { it.id },
         )
     }

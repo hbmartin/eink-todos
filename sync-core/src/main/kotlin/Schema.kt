@@ -34,20 +34,7 @@ fun dueString(date: LocalDate, time: LocalTime? = null, zone: String? = null): S
     return if (region in regions) "$local[$region]" else local
 }
 
-internal fun normalizeDue(input: String): String {
-    val local = input.substringBefore('[')
-    val zone = if ('[' in input) {
-        require(input.endsWith(']'))
-        input.substringAfter('[').dropLast(1)
-    } else null
-    val date = LocalDate.parse(local.substringBefore('T'))
-    if ('T' !in local) {
-        require(zone == null)
-        return dueString(date)
-    }
-    require(local.length == 16)
-    return dueString(date, LocalTime.parse(local.substringAfter('T')), zone)
-}
+internal fun normalizeDue(input: String): String = DueDate.parse(input).encode()
 
 internal fun Read.validateTodo(id: String, requireList: Boolean = true) {
     require(validId(id))
