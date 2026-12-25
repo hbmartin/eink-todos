@@ -2,7 +2,7 @@
 
 Use Apple Reminders on an Android 10+ device through [Todos-Mac](https://github.com/hbmartin/Todos-Mac). The app keeps one local copy for the Riso interface, home screen widgets and timed alerts. Sync runs directly over Wi-Fi or a VPN. Google services are unnecessary.
 
-**Mac compatibility** — Android requires a Mac that reports Reminders problems and explicitly confirms pairing revocations. Todos-Mac revision `07875fc` can pair and sync the document with the JVM client. Android shows **Update Todos-Mac** and waits for the two extensions described in the [Mac integration specification](docs/LAN-PROTOCOL.md). A real Mac with both extensions is required for v1 acceptance.
+**Mac compatibility** — Use a build containing [Todos-Mac #6](https://github.com/hbmartin/Todos-Mac/pull/6). Android checks for both `reminders-v1` and `revocation-v1` on the authenticated WebSocket response. The legacy host at `07875fc` still pairs, then shows **Update Todos-Mac** and keeps your local edits.
 
 ## Pair and sync
 
@@ -23,7 +23,7 @@ If discovery fails, check local network permission and try a typed address. If a
 ## Work offline
 
 - Choose a list, then **All**, **Active** or **Completed**. Use **＋ Add** and **Add details** for notes, priority and due dates. Tap a title to edit or move it. The checkbox completes or reopens the item.
-- Swipe left to delete. **Undo** is available for six seconds before deletion is committed. Syncing a deletion can also delete the reminder in iCloud.
+- Swipe left to delete. Each swipe has its own six-second **Undo** window. Syncing a deletion can also delete the reminder in iCloud.
 - If a list stops being shared before the Mac confirms an addition, open **Needs a list** and choose another destination. Previously delivered items removed with the list stay removed. Manage lists and recurring schedules on the Mac.
 - Add a widget and choose a list for that instance. Tap the list name to change it, the checkbox to complete an item, or **＋ Add** to save into that list.
 - Enable notifications in **Settings**. Only timed incomplete todos alert. One late reminder offers **Open** and **Complete**. A group of missed reminders opens a filtered list. The initial overdue backlog stays silent. Android can delay alerts without exact alarm access.
@@ -45,19 +45,29 @@ The root `test` task runs the Android, shared library and CLI suites together. T
 
 ## Mac interoperability
 
-The Kotlin code in `sync-core/` and `jvm-peer/` originated in [Todos-Mac at 07875fc](https://github.com/hbmartin/Todos-Mac/tree/07875fce20b56ea31da1b6fcd4acdb1759161dc0). Maintain it here. The CLI supports the current host so the interoperability check can run before the Swift additions land.
+The Kotlin code in `sync-core/` and `jvm-peer/` originated in [Todos-Mac at 07875fc](https://github.com/hbmartin/Todos-Mac/tree/07875fce20b56ea31da1b6fcd4acdb1759161dc0). Maintain it here. The CLI accepts legacy hosts by default. Set `TODOS_REQUIRE_FEATURES=1` to exercise Android’s strict upgrade requirements.
 
 ```sh
-TODOS_MAC_DIR=/path/to/Todos-Mac scripts/interop-test.sh
+TODOS_REQUIRE_FEATURES=1 TODOS_MAC_DIR=/path/to/Todos-Mac scripts/interop-test.sh
 peer=jvm-peer/build/install/todos-peer/bin/todos-peer
 "$peer" pin mac-hostname:47321
 "$peer" list
 "$peer" sync
 ```
 
-The script builds `todos-sync-host` in temporary storage. To reuse an existing build, set `TODOS_TEST_HOST` to the executable path as well. The CLI reads the PIN interactively and saves the credential in a user-only file, by default `$HOME/.todos-sync`. Set `TODOS_PAIR_FILE` to use another file. CLI tests write CBOR fixtures only to `jvm-peer/build/fixtures/`.
+The script builds `todos-sync-host` in temporary storage. To reuse an existing build, set `TODOS_TEST_HOST` to the executable path as well. The CLI reads the PIN interactively. The optional `pair` command reads a link from a hidden prompt or standard input and rejects positional links. The CLI saves the credential in a user-only file, by default `$HOME/.todos-sync`. Set `TODOS_PAIR_FILE` to use another file. CLI tests write CBOR fixtures only to `jvm-peer/build/fixtures/`.
 
-See the [wire contract and acceptance checks](docs/LAN-PROTOCOL.md) and [document and offline recovery rules](docs/SCHEMA.md).
+For a connected Android device, build `todos-sync-host` separately from Todos-Mac `07875fc` and current main. Run the complete USB suite with the screen unlocked and one device selected by ADB.
+
+```sh
+scripts/android-interop.py --legacy /path/to/legacy/todos-sync-host --current /path/to/main/todos-sync-host
+semgrep --test config/semgrep
+semgrep scan --error --config config/semgrep/todos.yaml sync-core/src/main/kotlin jvm-peer/src/main/kotlin
+```
+
+The runner uses a temporary directory per host and a separate Android sandbox. It stops if that package is already installed. It grants permissions to the test app, forwards the bound port over USB and removes its packages and forwarding on exit. Add `--case strict --late-pin` to wait 95 seconds in the PIN form.
+
+See the [device test results and open release checks](docs/ANDROID-ACCEPTANCE.md), [wire contract](docs/LAN-PROTOCOL.md) and [offline recovery rules](docs/SCHEMA.md).
 
 ## License
 
