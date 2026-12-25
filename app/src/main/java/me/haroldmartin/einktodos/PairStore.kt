@@ -36,8 +36,14 @@ internal class PairStore(context: Context) {
     }
 
     fun read(): Pairing? {
-        if (!file.baseFile.exists()) return null
-        val bytes = file.readFully()
+        val bytes = try {
+            file.readFully()
+        } catch (missing: java.io.FileNotFoundException) {
+            // openRead restores a legacy .bak before opening the base file.
+            val base = file.baseFile
+            if (base.exists() || File(base.path + ".bak").exists()) throw missing
+            return null
+        }
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(TAG_BITS, bytes.copyOf(IV_SIZE)))
         return Pairing(cipher.doFinal(bytes, IV_SIZE, bytes.size - IV_SIZE).decodeToString())

@@ -7,13 +7,13 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.text.input.TextFieldLineLimits
-import androidx.compose.foundation.text.input.rememberTextFieldState
+import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -28,6 +28,7 @@ import me.haroldmartin.todos.sync.TodoList
 import java.time.LocalDate
 import java.time.LocalTime
 import java.time.ZoneId
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 
 @Composable
@@ -46,22 +47,46 @@ private fun Destination(lists: List<TodoList>, selected: TodoList?, select: (Str
     }
 }
 
+// Keep the baseline (including text object IDs and Automerge heads) and
+// the editable fields together, even while Settings owns the composition.
+internal class EditorDraft(private val session: EditSession, private val scope: CoroutineScope) {
+    val item = session.initial
+    val title = TextFieldState(item.title)
+    val notes = TextFieldState(item.notes)
+    var list by mutableStateOf(item.listId)
+    var due by mutableStateOf(item.due)
+    var priority by mutableStateOf(item.priority)
+    var isExpanded by mutableStateOf(item.id.isNotEmpty())
+    var isSaving by mutableStateOf(false)
+        private set
+    var isSaved by mutableStateOf(false)
+        private set
+
+    fun save(repository: TodoRepository) {
+        if (isSaving || isSaved) return
+        isSaving = true
+        val next = item.copy(
+            title = title.text.toString(),
+            notes = notes.text.toString(),
+            listId = list,
+            due = due,
+            priority = priority,
+        )
+        scope.launch {
+            isSaved = repository.save(session, next)
+            isSaving = false
+        }
+    }
+}
+
 @Composable
 internal fun Details(
-    editor: EditSession,
+    editor: EditorDraft,
     lists: List<TodoList>,
     repository: TodoRepository,
     close: () -> Unit,
-) {
-    val item = editor.initial
-    val title = rememberTextFieldState(item.title)
-    val notes = rememberTextFieldState(item.notes)
-    var list by remember { mutableStateOf(item.listId) }
-    var due by remember { mutableStateOf(item.due) }
-    var priority by remember { mutableStateOf(item.priority) }
-    var isExpanded by remember { mutableStateOf(item.id.isNotEmpty()) }
-    var isSaving by remember { mutableStateOf(false) }
-    val scope = rememberCoroutineScope()
+) = with(editor) {
+    if (isSaved) SideEffect { close() }
     val selected = lists.find { it.id == list }
     Form {
         Heading(if (item.id.isEmpty()) "Add todo" else "Todo details")
@@ -84,20 +109,7 @@ internal fun Details(
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             RisoButton(onClick = close, enabled = !isSaving) { Text("Cancel") }
             RisoButton(
-                onClick = {
-                    isSaving = true
-                    val next = item.copy(
-                        title = title.text.toString(),
-                        notes = notes.text.toString(),
-                        listId = list,
-                        due = due,
-                        priority = priority,
-                    )
-                    scope.launch {
-                        if (repository.save(editor, next)) close()
-                        isSaving = false
-                    }
-                },
+                onClick = { save(repository) },
                 enabled = title.text.isNotBlank() && selected != null && !isSaving,
                 modifier = Modifier.weight(1f),
                 emphasis = RisoButtonEmphasis.Strong,

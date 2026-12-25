@@ -64,7 +64,7 @@ internal data class ScreenState(
     val vpn: String = "",
     val isAccessMissing: Boolean = false,
     val problem: String? = null,
-    val removing: TodoItem? = null,
+    val removing: List<TodoItem> = emptyList(),
 ) {
     val isStopped get() = event in setOf(HostEvent.REVOKED, HostEvent.UPDATE_MAC, HostEvent.REJECTED)
     val items get() = local.snapshot.items.filter { todo -> local.snapshot.lists.any { it.id == todo.listId } }
@@ -110,7 +110,9 @@ internal class TodoRepository(
     private var session: NetworkSession? = null
     private var generation = 0L
     private var isForeground = false
-    private var removal: kotlinx.coroutines.Job? = null
+
+    @Suppress("AvoidMutableCollections")
+    private val removals = mutableMapOf<String, kotlinx.coroutines.Job>()
     private var workers = 0
     private val isActive get() = isForeground || workers > 0
 
@@ -165,8 +167,12 @@ internal class TodoRepository(
                 problem = null,
             )
         }
-        val periodic = PeriodicWorkRequestBuilder<SyncWorker>(PERIOD_MINUTES, TimeUnit.MINUTES).build()
-        work.enqueueUniquePeriodicWork("periodic", ExistingPeriodicWorkPolicy.KEEP, periodic)
+        if (state.value.event == HostEvent.REVOKED) {
+            cancelSyncWork()
+        } else {
+            val periodic = PeriodicWorkRequestBuilder<SyncWorker>(PERIOD_MINUTES, TimeUnit.MINUTES).build()
+            work.enqueueUniquePeriodicWork("periodic", ExistingPeriodicWorkPolicy.KEEP, periodic)
+        }
         if (local.state.initialized) refreshSurfaces()
         if (isActive) reconnect()
     }
@@ -190,10 +196,21 @@ internal class TodoRepository(
         generation++
         session?.close()
         session = null
-        if (!isActive) discovery.active(false)
+        if (!isActive || state.value.isStopped) discovery.active(false)
         update {
             copy(isSynced = false, isFresh = false, event = if (isStopped) event else HostEvent.OFFLINE)
         }
+    }
+
+    fun discoverForPairing(enabled: Boolean) {
+        scope.launch {
+            if (state.value.isStopped) discovery.active(enabled && isForeground)
+        }
+    }
+
+    private fun cancelSyncWork() {
+        work.cancelUniqueWork("periodic")
+        work.cancelUniqueWork("changes")
     }
 
     fun retry() {
@@ -229,7 +246,7 @@ internal class TodoRepository(
         val last = preferences.getString("last", null)
         return buildList {
             if (last != null) add(endpoint(last))
-            macs.value.filter { it.fingerprint == pair.fingerprint.take(FP_LENGTH) }.forEach { add(it.endpoint) }
+            macs.value.filter { it.fingerprint == pair.fingerprint.take(FP_LENGTH) }.forEach { addAll(it.endpoints) }
             if (vpn.isNotBlank()) add(endpoint(vpn))
             pair.remembered?.let { add(it) }
         }
@@ -250,6 +267,7 @@ internal class TodoRepository(
                 if (event == HostEvent.REVOKED) preferences.edit(commit = true) { putBoolean(REVOKED, true) }
                 update { copy(event = event, isSynced = false, isFresh = false) }
                 if (state.value.isStopped) disconnect()
+                if (event == HostEvent.REVOKED) cancelSyncWork()
             }
         }
     }
@@ -301,16 +319,20 @@ internal class TodoRepository(
     fun unpair() {
         scope.launch {
             disconnect()
-            work.cancelUniqueWork("periodic")
-            work.cancelUniqueWork("changes")
-            removal?.cancel()
+            cancelSyncWork()
+            removals.values.forEach { it.cancel() }
+            removals.clear()
             alerts.clear()
             store.forget()
             replica?.close()
             replica = null
             pairing = null
             preferences.edit { clear() }
-            mutable.value = ScreenState(isReady = true, isAccessMissing = !app.networkAllowed())
+            mutable.value = ScreenState(
+                isReady = true,
+                pairingRevision = state.value.pairingRevision + 1,
+                isAccessMissing = !app.networkAllowed(),
+            )
             discovery.active(isForeground && app.networkAllowed())
             refreshSurfaces()
         }
@@ -339,20 +361,25 @@ internal class TodoRepository(
 
     fun remove(todo: TodoItem) {
         scope.launch {
-            if (state.value.removing != null) return@launch
-            update { copy(removing = todo) }
-            removal = scope.launch {
+            if (todo.id in removals) return@launch
+            update { copy(removing = removing + todo) }
+            removals[todo.id] = scope.launch {
                 delay(UNDO_MS)
-                mutate { delete(todo.id) }
-                update { copy(removing = null) }
+                if (state.value.items.any { it.id == todo.id }) mutate { delete(todo.id) }
+                finishRemoval(todo.id)
             }
         }
     }
 
-    fun undo() {
+    private fun finishRemoval(id: String) {
+        removals.remove(id)
+        update { copy(removing = removing.filterNot { it.id == id }) }
+    }
+
+    fun undo(id: String) {
         scope.launch {
-            removal?.cancel()
-            update { copy(removing = null) }
+            removals[id]?.cancel()
+            finishRemoval(id)
         }
     }
 
@@ -363,6 +390,7 @@ internal class TodoRepository(
             if (state.value.local === local.state) return@withContext true
             update { copy(local = local.state, isSynced = false, problem = null) }
             refreshSurfaces()
+            if (state.value.event == HostEvent.REVOKED) return@withContext true
             runCatching {
                 work.enqueueUniqueWork(
                     "changes",
@@ -379,22 +407,21 @@ internal class TodoRepository(
 
     suspend fun reschedule() = withContext(io) { alerts.refresh(state.value) }
 
-    suspend fun syncOnce(): Boolean {
-        if (!state.first { it.isReady }.isPaired) return true
-        withContext(io) {
-            workers++
+    // Keep acquisition and release in one dispatcher block. Cancellation
+    // while returning from withContext cannot skip the non-suspending cleanup.
+    suspend fun syncOnce(): Boolean = withContext(io) {
+        val ready = state.first { it.isReady }
+        if (!ready.isPaired || ready.isStopped) return@withContext true
+        workers++
+        try {
             if (session == null) reconnect()
-        }
-        return try {
             withTimeoutOrNull(WORK_TIMEOUT_MS) {
                 state.first { it.isSynced || it.isStopped || it.isAccessMissing || !it.isPaired }
                 true
             } ?: false
         } finally {
-            withContext(kotlinx.coroutines.NonCancellable + io) {
-                workers--
-                if (!isActive) disconnect()
-            }
+            workers--
+            if (!isActive) disconnect()
         }
     }
 }

@@ -8,6 +8,7 @@ import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -17,7 +18,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -28,6 +28,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
 import me.haroldmartin.riso.RisoButton
 import me.haroldmartin.riso.RisoButtonEmphasis
 import me.haroldmartin.riso.RisoCheckbox
@@ -41,19 +43,32 @@ import kotlinx.coroutines.launch
 private val swipeDistance = 96.dp
 private const val DRAFTS = "drafts"
 
-private enum class Filter(val label: String) {
+internal enum class Filter(val label: String) {
     ALL("All"),
     ACTIVE("Active"),
     COMPLETED("Completed"),
 }
 
-private class Browse(intent: Intent) {
+internal class BrowserModel : ViewModel() {
+    @Suppress("AvoidVarsExceptWithDelegate") // This cache does not drive recomposition.
+    private var current: Browse? = null
+
+    fun page(intent: Intent, revision: Int): Browse = current?.takeIf { it.revision == revision }
+        ?: Browse(intent, revision, viewModelScope).also { current = it }
+}
+
+internal class Browse(intent: Intent, val revision: Int, private val scope: kotlinx.coroutines.CoroutineScope) {
     val isQuickAdd = intent.hasExtra(QUICK_ADD)
     val missed = intent.getStringArrayExtra(MISSED).orEmpty().toSet()
     var listId by mutableStateOf(if (missed.isEmpty()) null else MISSED)
     var isPicking by mutableStateOf(false)
     var filter by mutableStateOf(Filter.ACTIVE)
-    var editor by mutableStateOf<EditSession?>(null)
+    var editor by mutableStateOf<EditorDraft?>(null)
+    var hasHandledIntent by mutableStateOf(false)
+
+    fun open(session: EditSession) {
+        editor = EditorDraft(session, scope)
+    }
 
     fun select(id: String?) {
         listId = id
@@ -66,22 +81,23 @@ private class Browse(intent: Intent) {
         return state.items.filter { todo ->
             val isMatch = filter == Filter.ALL || todo.completed == (filter == Filter.COMPLETED)
             val isInScope = if (listId == MISSED) todo.id in missed else list == null || todo.listId == list.id
-            isMatch && isInScope && todo.id != state.removing?.id
+            isMatch && isInScope && state.removing.none { it.id == todo.id }
         }
     }
 }
 
 @Composable
-internal fun TodosScreen(repository: TodoRepository, state: ScreenState, intent: Intent) {
-    val page = remember(intent) { Browse(intent) }
+internal fun TodosScreen(repository: TodoRepository, state: ScreenState, intent: Intent, browser: BrowserModel) {
+    val page = browser.page(intent, state.pairingRevision)
     val lists = state.local.snapshot.lists
-    LaunchedEffect(state.local.initialized) {
-        if (state.local.initialized) {
+    LaunchedEffect(page, state.local.initialized) {
+        if (state.local.initialized && !page.hasHandledIntent) {
             val id = intent.getStringExtra(OPEN_ITEM)
             val list = intent.getStringExtra(QUICK_ADD)
             val item = state.items.find { it.id == id }
-            if (item != null) page.editor = repository.edit(item)
-            if (list != null) page.editor = repository.edit(TodoItem("", list, ""))
+            if (item != null) repository.edit(item)?.let(page::open)
+            if (list != null) repository.edit(TodoItem("", list, ""))?.let(page::open)
+            page.hasHandledIntent = true
             intent.removeExtra(OPEN_ITEM)
             intent.removeExtra(QUICK_ADD)
         }
@@ -114,7 +130,7 @@ private fun ListPicker(state: ScreenState, page: Browse) {
 }
 
 @Composable
-private fun WidgetAdd(editor: EditSession, lists: List<TodoList>, repository: TodoRepository) {
+private fun WidgetAdd(editor: EditorDraft, lists: List<TodoList>, repository: TodoRepository) {
     val activity = LocalActivity.current
     Dialog(onDismissRequest = { activity?.finish() }) {
         Surface(color = RisoTheme.colors.background) {
@@ -128,17 +144,19 @@ private fun WidgetAdd(editor: EditSession, lists: List<TodoList>, repository: To
 @Composable
 private fun TodoListView(state: ScreenState, page: Browse, repository: TodoRepository) {
     val scope = rememberCoroutineScope()
-    val open: (TodoItem) -> Unit = { item -> scope.launch { page.editor = repository.edit(item) } }
+    val open: (TodoItem) -> Unit = { item -> scope.launch { repository.edit(item)?.let(page::open) } }
     val rows = page.visible(state)
     val drafts = state.local.drafts.orphaned
     val isDraft = page.listId == DRAFTS
     Column {
         Summary(state)
         ListControls(state.local.snapshot.lists, page, open)
-        state.removing?.let { todo ->
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("Removed “${todo.title}”", Modifier.weight(1f), maxLines = 1)
-                RisoButton(onClick = { repository.undo() }) { Text("Undo") }
+        LazyColumn(Modifier.heightIn(max = 180.dp)) {
+            items(state.removing, key = { it.id }) { todo ->
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Removed “${todo.title}”", Modifier.weight(1f), maxLines = 1)
+                    RisoButton(onClick = { repository.undo(todo.id) }) { Text("Undo") }
+                }
             }
         }
         LazyColumn {
