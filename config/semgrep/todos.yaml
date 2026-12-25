@@ -1,0 +1,24 @@
+rules:
+  - id: pairing-link-in-arguments
+    languages: [kotlin]
+    severity: ERROR
+    message: Read bearer pairing links from standard input or a hidden prompt.
+    mode: taint
+    pattern-sources:
+      - pattern-either:
+          - pattern: args[$I]
+          - pattern: args.getOrNull($I)
+    pattern-sinks:
+      - pattern: Pairing(...)
+    pattern-sanitizers:
+      - pattern: pairWithPin(...)
+  - id: checkpoint-outside-writer
+    languages: [kotlin]
+    severity: ERROR
+    message: Keep sync-core checkpoint replacement and directory sync together in Checkpoint.
+    paths:
+      exclude:
+        - '**/Checkpoint.kt'
+        - '**/jvm-peer/**'
+        - '**/app/**'
+    pattern: Files.move(...)

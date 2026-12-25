@@ -11,6 +11,28 @@ import java.util.concurrent.*
 import kotlin.test.*
 
 class PeerTest {
+    @Test fun rejectCommandLinePairingLinks() {
+        val error = assertFailsWith<IllegalArgumentException> { main(arrayOf("pair", "sensitive-input")) }
+        assertFalse(error.message.orEmpty().contains("sensitive-input"))
+    }
+
+    @Test fun watchRetriesOnlyTransientFailures() {
+        val delays = mutableListOf<Long>()
+        var attempts = 0
+        assertFailsWith<IllegalStateException> {
+            watch({ delays.add(it) }) {
+                when (++attempts) {
+                    1 -> throw TimeoutException()
+                    2 -> throw ExecutionException(java.io.IOException())
+                    3 -> Unit
+                    else -> error("revoked")
+                }
+            }
+        }
+        assertEquals(listOf(1000L, 2000L, 1000L), delays)
+        assertFailsWith<InterruptedException> { watch { throw InterruptedException() } }
+    }
+
     @Test fun pin() {
         val bytes = "certificate".toByteArray()
         val trust = PinnedTrust(HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes)))

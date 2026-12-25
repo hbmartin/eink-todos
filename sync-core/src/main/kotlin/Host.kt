@@ -22,7 +22,6 @@ import java.security.cert.X509Certificate
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit.SECONDS
-import java.util.concurrent.atomic.AtomicInteger
 import javax.net.ssl.SSLContext
 import javax.net.ssl.X509TrustManager
 
@@ -87,10 +86,24 @@ private val baseClient = OkHttpClient.Builder()
 
 // Each WebSocket has its own TLS session. PIN enrollment sends no credential.
 // The authenticated connection verifies the exact leaf before the upgrade.
-private fun client(trust: PinnedTrust): OkHttpClient {
+// OkHttp cannot parse a scoped IPv6 URL. Give it a private placeholder
+// and resolve only that socket to the literal address with its scope intact.
+internal fun socketUrl(uri: URI): String =
+    if ('%' in uri.host) "wss://scoped.todos.invalid:${uri.port}/" else uri.toString()
+
+private fun client(trust: PinnedTrust, uri: URI): OkHttpClient {
     val context = SSLContext.getInstance("TLS")
     context.init(null, arrayOf(trust), null)
-    return baseClient.newBuilder()
+    val builder = baseClient.newBuilder()
+    if ('%' in uri.host) {
+        val literal = uri.host.removeSurrounding("[", "]")
+        require(':' in literal)
+        builder.proxy(java.net.Proxy.NO_PROXY).dns(object : okhttp3.Dns {
+            override fun lookup(hostname: String): List<java.net.InetAddress> =
+                listOf(java.net.InetAddress.getByName(literal))
+        })
+    }
+    return builder
         .connectionPool(ConnectionPool(0, 1, SECONDS))
         .sslSocketFactory(context.socketFactory, trust)
         .hostnameVerifier { _, session ->
@@ -102,7 +115,7 @@ fun pairWithPin(address: String, device: String, pin: String, remember: Boolean 
     require(pin.matches(Regex("[0-9]{6}")))
     val uri = endpoint(address)
     val trust = PinnedTrust(null, true)
-    val request = Request.Builder().url(uri.toString()).header("X-Todos-Pair", "1").build()
+    val request = Request.Builder().url(socketUrl(uri)).header("X-Todos-Pair", "1").build()
     val result = CompletableFuture<String>()
     val listener = object : WebSocketListener() {
         private lateinit var exchange: PinPairing
@@ -134,7 +147,7 @@ fun pairWithPin(address: String, device: String, pin: String, remember: Boolean 
             result.completeExceptionally(IOException("Pairing window closed"))
         }
     }
-    val socket = client(trust).newWebSocket(request, listener)
+    val socket = client(trust, uri).newWebSocket(request, listener)
     return try { result.get(18, SECONDS) } finally { socket.cancel() }
 }
 
@@ -157,71 +170,122 @@ class HostDialer(
     private val requireFeatures: Boolean = true,
     private val report: (HostEvent, URI?) -> Unit = { _, _ -> },
 ) : Dialer, AutoCloseable {
-    private val sockets = java.util.concurrent.ConcurrentHashMap.newKeySet<WebSocket>()
-    @Volatile private var closed = false
+    private val sockets = mutableSetOf<WebSocket>()
+    private var pending: CompletableFuture<Transport>? = null
+    private var closed = false
+    private var terminal: HostEvent? = null
     override fun getUrl() = "wss://todos-sync.local/"
 
     override fun connect(): CompletableFuture<Transport> {
-        val future = CompletableFuture<Transport>()
         val candidates = addresses().distinct()
-        val remaining = AtomicInteger(candidates.size)
-        if (closed || candidates.isEmpty()) {
-            future.completeExceptionally(IOException("No Mac address"))
-            return future
-        }
-        for (uri in candidates) {
-            if (closed || future.isDone) break
-            val request = Request.Builder().url(endpoint(uri.toString()).toString())
-                .header("Authorization", "Bearer " + pairing.secret)
-                .header("X-Todos-Features", FEATURES).build()
-            val listener = object : WebSocketListener() {
-                private var wire: Transport? = null
-                private fun end(socket: WebSocket, event: HostEvent) {
-                    sockets.remove(socket)
-                    val active = wire
-                    wire = null
-                    if (active != null) {
-                        if (!closed) report(event, uri)
-                        active.onClose()
-                    } else if (remaining.decrementAndGet() == 0 || event != HostEvent.OFFLINE) {
-                        if (future.completeExceptionally(IOException(event.name)) && !closed) report(event, uri)
-                    }
-                    socket.cancel()
-                }
-                override fun onOpen(webSocket: WebSocket, response: Response) {
-                    val state = upgradeResult(101, response.header("X-Todos-Features"), null, requireFeatures)
-                    if (closed || state != HostEvent.CONNECTED) return end(webSocket, state)
-                    val transport = Transport({ bytes ->
-                        if (!webSocket.send(bytes.toByteString())) throw IOException("Socket closed")
-                    }, { webSocket.cancel() })
-                    if (!future.complete(transport)) return end(webSocket, HostEvent.OFFLINE)
-                    wire = transport
-                    report(state, uri)
-                }
-                override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
-                    if (bytes.size > 16 * 1024 * 1024) return end(webSocket, HostEvent.OFFLINE)
-                    val frame = bytes.toByteArray()
-                    val event = runCatching { bridgeMessage(frame, pairing.document.toString()) }
-                        .getOrElse { return end(webSocket, HostEvent.OFFLINE) }
-                    if (event != null) report(event, uri) else wire?.onMessage(frame)
-                }
-                override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-                    end(webSocket, if (code == 4003 && reason == "revoked") HostEvent.REVOKED else HostEvent.OFFLINE)
-                }
-                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                    end(webSocket, upgradeResult(response?.code ?: 0, null, response?.header("X-Todos-Revoked"), requireFeatures))
+        val attempt = Attempt(candidates.size)
+        synchronized(this) {
+            if (closed || terminal != null || candidates.isEmpty() || sockets.isNotEmpty()) {
+                attempt.future.completeExceptionally(IOException(terminal?.name ?: "No available Mac connection"))
+                return attempt.future
+            }
+            pending = attempt.future
+            for (address in candidates) {
+                if (attempt.future.isDone) break
+                try {
+                    val uri = endpoint(address.toString())
+                    val request = Request.Builder().url(socketUrl(uri))
+                        .header("Authorization", "Bearer " + pairing.secret)
+                        .header("X-Todos-Features", FEATURES).build()
+                    val socket = client(PinnedTrust(pairing.fingerprint), uri)
+                        .newWebSocket(request, Candidate(attempt, uri))
+                    sockets.add(socket)
+                } catch (_: Exception) {
+                    // One invalid address must not prevent the others from dialing.
+                    attempt.failed(HostEvent.OFFLINE, address)
                 }
             }
-            val socket = client(PinnedTrust(pairing.fingerprint)).newWebSocket(request, listener)
-            sockets.add(socket)
-            if (closed) socket.cancel()
         }
-        return future
+        return attempt.future
     }
 
-    override fun close() {
+    private fun cancelOthers(keep: WebSocket? = null) {
+        sockets.filter { it !== keep }.forEach {
+            sockets.remove(it)
+            it.cancel()
+        }
+    }
+
+    // All callbacks and the candidate set are serialized on this dialer.
+    private inner class Attempt(var remaining: Int) {
+        val future = CompletableFuture<Transport>()
+        private var failure = HostEvent.OFFLINE
+
+        fun failed(event: HostEvent, uri: URI) {
+            if (future.isDone) return
+            if (event == HostEvent.UPDATE_MAC || failure == HostEvent.OFFLINE) failure = event
+            if (event == HostEvent.REVOKED) failure = event
+            if (--remaining > 0 && failure != HostEvent.REVOKED) return
+            pending = null
+            if (failure != HostEvent.OFFLINE) terminal = failure
+            cancelOthers()
+            if (!closed) report(failure, uri)
+            future.completeExceptionally(IOException(failure.name))
+        }
+    }
+
+    private inner class Candidate(private val attempt: Attempt, private val uri: URI) : WebSocketListener() {
+        private var wire: Transport? = null
+
+        private fun end(socket: WebSocket, event: HostEvent) = synchronized(this@HostDialer) {
+            if (!sockets.remove(socket)) return@synchronized
+            val active = wire
+            wire = null
+            if (active == null) {
+                attempt.failed(event, uri)
+            } else {
+                if (event == HostEvent.REVOKED) terminal = event
+                if (!closed) report(event, uri)
+                active.onClose()
+            }
+            socket.cancel()
+        }
+
+        override fun onOpen(webSocket: WebSocket, response: Response) = synchronized(this@HostDialer) {
+            if (webSocket !in sockets) return@synchronized
+            val event = upgradeResult(response.code, response.header("X-Todos-Features"), null, requireFeatures)
+            if (event != HostEvent.CONNECTED) return@synchronized end(webSocket, event)
+            val transport = Transport({ bytes ->
+                if (!webSocket.send(bytes.toByteString())) throw IOException("Socket closed")
+            }, { webSocket.cancel() })
+            cancelOthers(webSocket)
+            pending = null
+            wire = transport
+            report(event, uri)
+            attempt.future.complete(transport)
+            Unit
+        }
+
+        override fun onMessage(webSocket: WebSocket, bytes: ByteString) = synchronized(this@HostDialer) {
+            if (webSocket !in sockets || wire == null) return@synchronized
+            if (bytes.size > 16 * 1024 * 1024) return@synchronized end(webSocket, HostEvent.OFFLINE)
+            val frame = bytes.toByteArray()
+            val event = runCatching { bridgeMessage(frame, pairing.document.toString()) }
+                .getOrElse { return@synchronized end(webSocket, HostEvent.OFFLINE) }
+            if (event != null) report(event, uri) else wire?.onMessage(frame)
+            Unit
+        }
+
+        override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+            end(webSocket, if (code == 4003 && reason == "revoked") HostEvent.REVOKED else HostEvent.OFFLINE)
+        }
+
+        override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+            val pinned = response?.takeIf { it.handshake != null && it.code != 101 }
+            val marker = pinned?.headers("X-Todos-Revoked")?.singleOrNull()
+            end(webSocket, upgradeResult(pinned?.code ?: 0, null, marker, requireFeatures))
+        }
+    }
+
+    @Synchronized override fun close() {
         closed = true
-        sockets.forEach { it.cancel() }
-        sockets.clear()
+        cancelOthers()
+        pending?.completeExceptionally(IOException("Dialer closed"))
+        pending = null
     }
 }
