@@ -1,0 +1,404 @@
+package me.haroldmartin.einktodos
+
+import android.app.Application
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.os.Build
+import androidx.core.content.edit
+import androidx.glance.appwidget.updateAll
+import androidx.lifecycle.DefaultLifecycleObserver
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.ProcessLifecycleOwner
+import androidx.work.CoroutineWorker
+import androidx.work.ExistingPeriodicWorkPolicy
+import androidx.work.ExistingWorkPolicy
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.PeriodicWorkRequestBuilder
+import androidx.work.WorkManager
+import androidx.work.WorkerParameters
+import me.haroldmartin.todos.sync.EditSession
+import me.haroldmartin.todos.sync.HostEvent
+import me.haroldmartin.todos.sync.LocalState
+import me.haroldmartin.todos.sync.NetworkSession
+import me.haroldmartin.todos.sync.Pairing
+import me.haroldmartin.todos.sync.Replica
+import me.haroldmartin.todos.sync.TodoItem
+import me.haroldmartin.todos.sync.endpoint
+import me.haroldmartin.todos.sync.pairWithPin
+import java.net.URI
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+
+internal val Context.todos get() = checkNotNull(applicationContext as? TodosApplication).repository
+
+class TodosApplication : Application() {
+    internal val repository by lazy { TodoRepository(this) }
+
+    override fun onCreate() {
+        super.onCreate()
+        ProcessLifecycleOwner.get().lifecycle.addObserver(repository)
+    }
+}
+
+internal data class ScreenState(
+    val isReady: Boolean = false,
+    val isPaired: Boolean = false,
+    val pairingRevision: Int = 0,
+    val isPairing: Boolean = false,
+    val local: LocalState = LocalState(),
+    val event: HostEvent = HostEvent.OFFLINE,
+    val isSynced: Boolean = false,
+    val hasWarning: Boolean = false,
+    val isFresh: Boolean = false,
+    val vpn: String = "",
+    val isAccessMissing: Boolean = false,
+    val problem: String? = null,
+    val removing: TodoItem? = null,
+) {
+    val isStopped get() = event in setOf(HostEvent.REVOKED, HostEvent.UPDATE_MAC, HostEvent.REJECTED)
+    val items get() = local.snapshot.items.filter { todo -> local.snapshot.lists.any { it.id == todo.listId } }
+    val status: String
+        get() = when {
+            event == HostEvent.REVOKED -> "Pairing revoked"
+            isAccessMissing -> "Allow local network access"
+            event == HostEvent.UPDATE_MAC -> "Update Todos-Mac"
+            event == HostEvent.REJECTED -> "Pairing rejected. Check your Mac."
+            local.pending > 0 -> "Waiting for Mac"
+            isSynced -> "Synced with Mac"
+            event == HostEvent.CONNECTED -> "Syncing with Mac…"
+            else -> "Waiting for Mac"
+        }
+}
+
+private const val UNDO_MS = 6_000L
+private const val POLL_MS = 1_000L
+private const val WORK_TIMEOUT_MS = 25_000L
+private const val PERIOD_MINUTES = 15L
+
+private const val FP_LENGTH = 12
+private const val REVOKED = "revoked"
+
+// Only the serial dispatcher mutates this process-wide owner of the native document.
+@Suppress("AvoidVarsExceptWithDelegate", "TooManyFunctions")
+internal class TodoRepository(
+    private val app: Application,
+    dispatcher: CoroutineDispatcher = Dispatchers.IO,
+) : DefaultLifecycleObserver {
+    private val io = dispatcher.limitedParallelism(1)
+    private val scope = CoroutineScope(SupervisorJob() + io)
+    private val preferences = app.getSharedPreferences("sync", Context.MODE_PRIVATE)
+    private val store by lazy { PairStore(app) }
+    private val discovery = Discovery(app)
+    val macs = discovery.macs
+    private val mutable = MutableStateFlow(ScreenState())
+    val state = mutable.asStateFlow()
+    private val work by lazy { WorkManager.getInstance(app) }
+    private val alerts = Alerts(app)
+    private var pairing: Pairing? = null
+    private var replica: Replica? = null
+    private var session: NetworkSession? = null
+    private var generation = 0L
+    private var isForeground = false
+    private var removal: kotlinx.coroutines.Job? = null
+    private var workers = 0
+    private val isActive get() = isForeground || workers > 0
+
+    init {
+        scope.launch {
+            runCatching { store.read()?.let { open(it) } }.onFailure {
+                update { copy(problem = "Could not open local data. Your files are still on this device.") }
+            }
+            update { copy(isReady = true) }
+            discovery.macs.collect { found ->
+                if (found.isNotEmpty() && pairing != null && state.value.event == HostEvent.OFFLINE) reconnect()
+            }
+        }
+        val network = app.getSystemService(ConnectivityManager::class.java)
+        network.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                scope.launch { if (isActive) reconnect() }
+            }
+        })
+        scope.launch {
+            while (true) {
+                delay(POLL_MS)
+                if (isActive && session != null) exchange()
+            }
+        }
+    }
+
+    private fun update(block: ScreenState.() -> ScreenState) {
+        mutable.value = state.value.block()
+    }
+
+    // Detekt treats java.nio.file.Path as a mutable collection because it is Iterable.
+    @Suppress("AvoidMutableCollections")
+    private fun path(pair: Pairing, name: String) =
+        app.noBackupFilesDir.resolve(pair.document.toString().removePrefix("automerge:")).resolve(name).toPath()
+
+    @Suppress("AvoidMutableCollections") // java.nio.file.Path
+    private fun open(pair: Pairing) {
+        val local = Replica(path(pair, "local"))
+        disconnect()
+        replica?.close()
+        pairing = pair
+        replica = local
+        update {
+            copy(
+                isPaired = true,
+                pairingRevision = pairingRevision + 1,
+                local = local.state,
+                vpn = preferences.getString("vpn", "").orEmpty(),
+                event = if (preferences.getBoolean(REVOKED, false)) HostEvent.REVOKED else HostEvent.OFFLINE,
+                hasWarning = preferences.getBoolean("warning", false),
+                problem = null,
+            )
+        }
+        val periodic = PeriodicWorkRequestBuilder<SyncWorker>(PERIOD_MINUTES, TimeUnit.MINUTES).build()
+        work.enqueueUniquePeriodicWork("periodic", ExistingPeriodicWorkPolicy.KEEP, periodic)
+        if (local.state.initialized) refreshSurfaces()
+        if (isActive) reconnect()
+    }
+
+    override fun onStart(owner: LifecycleOwner) {
+        scope.launch {
+            isForeground = true
+            reconnect()
+            if (state.value.local.initialized) refreshSurfaces()
+        }
+    }
+
+    override fun onStop(owner: LifecycleOwner) {
+        scope.launch {
+            isForeground = false
+            if (!isActive) disconnect()
+        }
+    }
+
+    private fun disconnect() {
+        generation++
+        session?.close()
+        session = null
+        if (!isActive) discovery.active(false)
+        update {
+            copy(isSynced = false, isFresh = false, event = if (isStopped) event else HostEvent.OFFLINE)
+        }
+    }
+
+    fun retry() {
+        scope.launch {
+            if (state.value.event != HostEvent.REVOKED) update { copy(event = HostEvent.OFFLINE) }
+            reconnect()
+        }
+    }
+
+    @Suppress("AvoidMutableCollections") // java.nio.file.Path
+    private fun reconnect() {
+        disconnect()
+        val isAllowed = app.networkAllowed()
+        update { copy(isAccessMissing = !isAllowed) }
+        if (!isActive || !isAllowed || state.value.isStopped) {
+            discovery.active(false)
+            return
+        }
+        discovery.active(true)
+        val pair = pairing ?: return
+        val token = generation
+        val path = path(pair, "repo")
+        runCatching {
+            session = NetworkSession(pair, path, { candidates(pair) }) { event, uri ->
+                scope.launch { if (generation == token) onHost(event, uri) }
+            }
+        }.onFailure { update { copy(problem = "Could not start sync. Retry in Settings.") } }
+    }
+
+    private fun candidates(pair: Pairing): List<URI> {
+        if (!app.networkAllowed()) return emptyList()
+        val vpn = state.value.vpn
+        val last = preferences.getString("last", null)
+        return buildList {
+            if (last != null) add(endpoint(last))
+            macs.value.filter { it.fingerprint == pair.fingerprint.take(FP_LENGTH) }.forEach { add(it.endpoint) }
+            if (vpn.isNotBlank()) add(endpoint(vpn))
+            pair.remembered?.let { add(it) }
+        }
+    }
+
+    private fun onHost(event: HostEvent, uri: URI?) {
+        when (event) {
+            HostEvent.HEALTHY, HostEvent.ATTENTION -> {
+                val isAttention = event == HostEvent.ATTENTION
+                preferences.edit { putBoolean("warning", isAttention) }
+                update { copy(hasWarning = isAttention, isFresh = true) }
+            }
+            HostEvent.CONNECTED -> {
+                preferences.edit { putString("last", uri.toString()) }
+                update { copy(event = event, isSynced = false, isFresh = false, problem = null) }
+            }
+            HostEvent.REVOKED, HostEvent.REJECTED, HostEvent.UPDATE_MAC, HostEvent.OFFLINE -> {
+                if (event == HostEvent.REVOKED) preferences.edit(commit = true) { putBoolean(REVOKED, true) }
+                update { copy(event = event, isSynced = false, isFresh = false) }
+                if (state.value.isStopped) disconnect()
+            }
+        }
+    }
+
+    private fun exchange() {
+        val local = replica ?: return
+        val live = session ?: return
+        runCatching {
+            val isSent = live.pump(local)
+            val hasChanged = state.value.local !== local.state
+            update { copy(local = local.state, isSynced = isSent && event == HostEvent.CONNECTED) }
+            if (hasChanged) refreshSurfaces()
+        }.onFailure {
+            disconnect()
+            update { copy(problem = "Could not sync. Your saved edits are on this device.") }
+        }
+    }
+
+    private fun refreshSurfaces() {
+        runCatching { alerts.refresh(state.value) }.onFailure {
+            update { copy(problem = "Could not schedule alerts. Check notification permissions.") }
+        }
+        scope.launch {
+            try {
+                TodosWidget().updateAll(app)
+            } catch (_: java.io.IOException) {
+                update { copy(problem = "Widget update failed. Open the app to retry.") }
+            }
+        }
+    }
+
+    fun pair(address: String, pin: String) {
+        scope.launch {
+            if (!app.networkAllowed() || state.value.isPairing) return@launch
+            update { copy(isPairing = true, problem = null) }
+            runCatching {
+                val pair = Pairing(pairWithPin(address.trim(), Build.MODEL, pin))
+                require(pairing == null || pairing?.document == pair.document)
+                store.write(pair)
+                preferences.edit { remove(REVOKED).remove("last") }
+                open(pair)
+            }.onFailure {
+                update { copy(problem = "Pairing failed. Check the Mac address and request a fresh PIN.") }
+            }
+            update { copy(isPairing = false) }
+        }
+    }
+
+    fun unpair() {
+        scope.launch {
+            disconnect()
+            work.cancelUniqueWork("periodic")
+            work.cancelUniqueWork("changes")
+            removal?.cancel()
+            alerts.clear()
+            store.forget()
+            replica?.close()
+            replica = null
+            pairing = null
+            preferences.edit { clear() }
+            mutable.value = ScreenState(isReady = true, isAccessMissing = !app.networkAllowed())
+            discovery.active(isForeground && app.networkAllowed())
+            refreshSurfaces()
+        }
+    }
+
+    fun vpn(value: String) {
+        scope.launch {
+            if (value.isNotBlank() && runCatching { endpoint(value) }.isFailure) {
+                update { copy(problem = "Enter a hostname or host:port.") }
+                return@launch
+            }
+            preferences.edit { putString("vpn", value) }
+            update { copy(vpn = value, problem = null) }
+            if (state.value.event != HostEvent.REVOKED) update { copy(event = HostEvent.OFFLINE) }
+            reconnect()
+        }
+    }
+
+    suspend fun edit(item: TodoItem) = withContext(io) {
+        runCatching { checkNotNull(replica).edit(item) }.getOrNull()
+    }
+
+    suspend fun save(editor: EditSession, value: TodoItem) = mutate { save(editor, value) }
+
+    suspend fun complete(id: String, done: Boolean) = mutate { complete(id, done) }
+
+    fun remove(todo: TodoItem) {
+        scope.launch {
+            if (state.value.removing != null) return@launch
+            update { copy(removing = todo) }
+            removal = scope.launch {
+                delay(UNDO_MS)
+                mutate { delete(todo.id) }
+                update { copy(removing = null) }
+            }
+        }
+    }
+
+    fun undo() {
+        scope.launch {
+            removal?.cancel()
+            update { copy(removing = null) }
+        }
+    }
+
+    private suspend fun mutate(action: Replica.() -> Unit): Boolean = withContext(io) {
+        runCatching {
+            val local = checkNotNull(replica)
+            local.action()
+            if (state.value.local === local.state) return@withContext true
+            update { copy(local = local.state, isSynced = false, problem = null) }
+            refreshSurfaces()
+            runCatching {
+                work.enqueueUniqueWork(
+                    "changes",
+                    ExistingWorkPolicy.REPLACE,
+                    OneTimeWorkRequestBuilder<SyncWorker>().build(),
+                )
+            }.onFailure {
+                update { copy(problem = "Saved locally. Reopen the app to retry sync.") }
+            }
+        }.onFailure {
+            update { copy(problem = "Could not save. Confirm the todo and its list still exist.") }
+        }.isSuccess
+    }
+
+    suspend fun reschedule() = withContext(io) { alerts.refresh(state.value) }
+
+    suspend fun syncOnce(): Boolean {
+        if (!state.first { it.isReady }.isPaired) return true
+        withContext(io) {
+            workers++
+            if (session == null) reconnect()
+        }
+        return try {
+            withTimeoutOrNull(WORK_TIMEOUT_MS) {
+                state.first { it.isSynced || it.isStopped || it.isAccessMissing || !it.isPaired }
+                true
+            } ?: false
+        } finally {
+            withContext(kotlinx.coroutines.NonCancellable + io) {
+                workers--
+                if (!isActive) disconnect()
+            }
+        }
+    }
+}
+
+class SyncWorker(context: Context, parameters: WorkerParameters) : CoroutineWorker(context, parameters) {
+    override suspend fun doWork() = if (applicationContext.todos.syncOnce()) Result.success() else Result.retry()
+}

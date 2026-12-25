@@ -1,0 +1,64 @@
+package me.haroldmartin.einktodos
+
+import android.content.Context
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.AtomicFile
+import me.haroldmartin.todos.sync.Pairing
+import java.io.File
+import java.security.KeyStore
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
+
+private const val KEYSTORE = "AndroidKeyStore"
+private const val ALIAS = "todos-sync"
+private const val IV_SIZE = 12
+private const val TAG_BITS = 128
+
+internal class PairStore(context: Context) {
+    private val file = AtomicFile(File(context.noBackupFilesDir, "pairing"))
+    private val keyStore = KeyStore.getInstance(KEYSTORE).apply { load(null) }
+
+    private fun key(): SecretKey {
+        val existing = keyStore.getKey(ALIAS, null)
+        if (existing is SecretKey) return existing
+        val purposes = KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+        val spec = KeyGenParameterSpec.Builder(ALIAS, purposes)
+            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+            .build()
+        return KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE).run {
+            init(spec)
+            generateKey()
+        }
+    }
+
+    fun read(): Pairing? {
+        if (!file.baseFile.exists()) return null
+        val bytes = file.readFully()
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(TAG_BITS, bytes.copyOf(IV_SIZE)))
+        return Pairing(cipher.doFinal(bytes, IV_SIZE, bytes.size - IV_SIZE).decodeToString())
+    }
+
+    fun write(pair: Pairing) {
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, key())
+        val encrypted = cipher.iv + cipher.doFinal(pair.link.encodeToByteArray())
+        val stream = file.startWrite()
+        try {
+            stream.write(encrypted)
+            file.finishWrite(stream)
+        } catch (error: java.io.IOException) {
+            file.failWrite(stream)
+            throw error
+        }
+    }
+
+    fun forget() {
+        file.delete()
+        keyStore.deleteEntry(ALIAS)
+    }
+}

@@ -14,3 +14,14 @@ tasks.withType<com.github.benmanes.gradle.versions.updates.DependencyUpdatesTask
         }
     }
 }
+
+// The existing CI entry point covers the Android app and both standalone builds.
+tasks.register("test") {
+    group = "verification"
+    description = "Run Android unit tests and the shared sync and JVM peer suites."
+    dependsOn(
+        ":app:test",
+        gradle.includedBuild("sync-core").task(":test"),
+        gradle.includedBuild("jvm-peer").task(":test"),
+    )
+}

@@ -1,22 +1,82 @@
 package me.haroldmartin.einktodos
 
+import android.content.Intent
 import androidx.compose.ui.test.assertIsDisplayed
-import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
 import androidx.compose.ui.test.onNodeWithText
+import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import me.haroldmartin.todos.sync.Replica
+import me.haroldmartin.todos.sync.SyncStatus
+import me.haroldmartin.todos.sync.TodoItem
+import org.automerge.Document
+import org.automerge.ObjectId
+import org.automerge.ObjectType
+import org.automerge.repo.Repo
 import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
+import java.util.Date
+import java.util.UUID
 
 @RunWith(AndroidJUnit4::class)
 class LaunchTest {
     @get:Rule
-    val composeTestRule = createAndroidComposeRule<MainActivity>()
+    val composeTestRule = createEmptyComposeRule()
+
+    private val target get() = InstrumentationRegistry.getInstrumentation().targetContext
 
     @Test
-    fun launchesToAppTitle() {
-        assertEquals("me.haroldmartin.einktodos", composeTestRule.activity.packageName)
-        composeTestRule.onNodeWithText("E-ink Todos").assertIsDisplayed()
+    fun launchesToPairing() {
+        val intent = Intent(target, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        ActivityScenario.launch<MainActivity>(intent).use {
+            composeTestRule.waitUntil(10_000) { target.todos.state.value.isReady }
+            composeTestRule.onNodeWithText("E-ink Todos").assertIsDisplayed()
+            composeTestRule.onNodeWithText("Pair with your Mac").assertIsDisplayed()
+            if (target.networkAllowed()) {
+                composeTestRule.onNodeWithText("Pair device").assertIsNotEnabled()
+            } else {
+                composeTestRule.onNodeWithText("Allow local network").assertIsDisplayed()
+            }
+        }
+    }
+
+    @Test
+    fun restoresNativeDocumentAndDoesNotToggleRepeatedCompletion() {
+        val file = target.cacheDir.resolve(UUID.randomUUID().toString())
+        val id = UUID.randomUUID().toString()
+        val seed = Document()
+        try {
+            seed.startTransaction().use { tx ->
+                tx.set(ObjectId.ROOT, "schemaVersion", 1)
+                val lists = tx.set(ObjectId.ROOT, "lists", ObjectType.MAP)
+                val list = tx.set(lists, id, ObjectType.MAP)
+                tx.set(list, "name", "Travel")
+                tx.set(list, "createdAt", Date())
+                tx.set(list, "ext", ObjectType.MAP)
+                tx.set(ObjectId.ROOT, "todos", ObjectType.MAP)
+                tx.commit()
+            }
+            Repo.load().use { repo ->
+                val status = SyncStatus(repo.create().get().url)
+                Replica(file.toPath()).use { local ->
+                    local.merge(seed, status)
+                    val item = TodoItem("", id, "Pack 🎒")
+                    local.save(local.edit(item), item)
+                }
+            }
+            Replica(file.toPath()).use { local ->
+                val item = local.state.snapshot.items.single()
+                assertEquals("Pack 🎒", item.title)
+                repeat(2) { local.complete(item.id, true) }
+                assertEquals(2, local.state.pending)
+            }
+        } finally {
+            seed.free()
+            file.delete()
+        }
     }
 }

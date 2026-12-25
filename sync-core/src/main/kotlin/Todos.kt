@@ -1,0 +1,126 @@
+package me.haroldmartin.todos.sync
+
+import org.automerge.AmValue
+import org.automerge.Document
+import org.automerge.ObjectId
+import java.time.LocalDate
+import java.time.LocalTime
+import java.time.ZoneId
+import java.util.UUID
+
+data class TodoList(val id: String, val name: String)
+
+enum class Priority { NONE, LOW, MEDIUM, HIGH }
+
+data class DueDate(val date: LocalDate, val time: LocalTime? = null, val zone: String? = null) {
+    fun encode() = dueString(date, time, zone)
+    fun deadline(local: ZoneId): Long? = time?.let {
+        date.atTime(it).atZone(zone?.let(ZoneId::of) ?: local).toInstant().toEpochMilli()
+    }
+
+    companion object {
+        fun parse(input: String): DueDate {
+            val normalized = normalizeDue(input)
+            val date = LocalDate.parse(normalized.take(10))
+            val time = normalized.takeIf { 'T' in it }?.let { LocalTime.parse(it.substring(11, 16)) }
+            val zone = normalized.takeIf { '[' in it }?.substringAfter('[')?.dropLast(1)
+            return DueDate(date, time, zone)
+        }
+    }
+}
+
+data class TodoItem(
+    val id: String,
+    val listId: String,
+    val title: String,
+    val notes: String = "",
+    val completed: Boolean = false,
+    val due: DueDate? = null,
+    val priority: Priority = Priority.NONE,
+)
+
+data class Snapshot(
+    val lists: List<TodoList> = emptyList(),
+    val items: List<TodoItem> = emptyList(),
+    val invalidRows: Int = 0,
+)
+
+fun Document.snapshot(): Snapshot {
+    require((get(ObjectId.ROOT, "schemaVersion").get() as AmValue.Int).value == 1L)
+    val lists = map(ObjectId.ROOT, "lists")
+    val todos = map(ObjectId.ROOT, "todos")
+    val listIds = keys(lists).get()
+    val itemIds = keys(todos).get()
+    val names = listIds.mapNotNull { id ->
+        runCatching {
+            require(UUID.fromString(id).toString() == id)
+            val row = map(lists, id)
+            require(get(row, "createdAt").get() is AmValue.Timestamp)
+            map(row, "ext")
+            TodoList(id, (get(row, "name").get() as AmValue.Str).value)
+        }.getOrNull()
+    }
+    val items = itemIds.mapNotNull { id ->
+        runCatching {
+            validateTodo(id, requireList = false)
+            val row = map(todos, id)
+            fun field(name: String) = get(row, name).get()
+            TodoItem(
+                id, (field("listId") as AmValue.Str).value,
+                text(textId(row, "title")).get(), text(textId(row, "notes")).get(),
+                (field("completed") as AmValue.Bool).value,
+                (field("due") as? AmValue.Str)?.value?.let(DueDate::parse),
+                Priority.entries[(field("priority") as AmValue.Int).value.toInt()],
+            )
+        }.getOrNull()
+    }
+    return Snapshot(names.sortedBy { it.name }, items.sortedBy { it.title.lowercase() },
+        listIds.size + itemIds.size - names.size - items.size)
+}
+
+// The starting objects and heads must outlive the editor, but no transaction stays open.
+class EditSession(val initial: TodoItem, doc: Document?) {
+    internal val isNew = doc == null
+    private val title = doc?.beginTextEdit(initial.id)
+    private val notes = doc?.beginTextEdit(initial.id, "notes")
+
+    fun apply(doc: Document, next: TodoItem): String {
+        require(next.id == initial.id && next.title.isNotBlank())
+        require(next.notes.toByteArray().decodeToString() == next.notes)
+        val due = next.due?.encode()
+        require(doc.snapshot().lists.any { it.id == next.listId })
+        val adding = title == null
+        val id = if (adding) {
+            doc.applyCommand(listOf("add", next.listId, next.title))
+        } else {
+            checkNotNull(title).commit(doc, next.title)
+            checkNotNull(notes).commit(doc, next.notes)
+            initial.id
+        }
+        fun set(command: String, value: String) { doc.applyCommand(listOf(command, id, value)) }
+        if (adding && next.notes.isNotEmpty()) set("notes", next.notes)
+        if (!adding && next.listId != initial.listId) set("move", next.listId)
+        if (adding || next.priority != initial.priority) set("priority", next.priority.ordinal.toString())
+        if (adding || next.due != initial.due) set("due", due ?: "clear")
+        if (adding && next.completed) doc.applyCommand(listOf("complete", id))
+        return id
+    }
+}
+
+data class Drafts(val waiting: List<TodoItem>, val orphaned: List<TodoItem>) {
+    // Never infer delivery from apple.reminders or a partial snapshot. A concurrent
+    // move to another valid list is also a delivery of the original todo ID.
+    fun reconcile(snapshot: Snapshot, confirmed: Boolean): Drafts {
+        if (snapshot.invalidRows != 0) return this
+        val lists = snapshot.lists.mapTo(hashSetOf()) { it.id }
+        val items = snapshot.items.associateBy { it.id }
+        fun present(item: TodoItem) = items[item.id]?.listId in lists
+        val (recover, remaining) = waiting.partition {
+            !present(it) && (it.listId !in lists || confirmed)
+        }
+        return Drafts(
+            remaining.filterNot { confirmed && present(it) },
+            (orphaned.filterNot(::present) + recover).distinctBy { it.id },
+        )
+    }
+}

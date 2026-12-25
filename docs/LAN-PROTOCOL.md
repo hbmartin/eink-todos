@@ -1,0 +1,70 @@
+# Todos-Mac integration for Android
+
+This document specifies the Android client contract. [Todos-Mac 07875fc](https://github.com/hbmartin/Todos-Mac/tree/07875fce20b56ea31da1b6fcd4acdb1759161dc0) implements discovery, enrollment and document exchange. **The capability response, bridge status and revocation signals below still require Swift implementation.** These additions leave [schema v1](SCHEMA.md) and the PIN exchange unchanged.
+
+## Discovery and pairing
+
+Advertise `_todos-sync._tcp.local.` with TXT `version=1`, `name` and `fp` (the first 12 lowercase hex characters of the certificate fingerprint). Use the bound port. The default is TCP 47321, configurable via `TODOS_PORT` or `SyncPort`. If busy, show and advertise the fallback port. Android also accepts a hostname, IPv4 address or bracketed IPv6 address with an optional port. A user can change the VPN endpoint without pairing again.
+
+Android asks for local network access on API 37+ before discovery or dialing. It races the last verified address, matching discovery hints, the configured VPN address and the original pairing endpoint. Keep the user’s VPN setting separate from the winning endpoint. A discovery hint never establishes identity. Re-resolve candidates on each attempt, establish one sync transport, ping every 20 seconds and reconnect on network changes.
+
+Use the [existing binary PIN exchange](https://github.com/hbmartin/Todos-Mac/blob/07875fce20b56ea31da1b6fcd4acdb1759161dc0/docs/LAN-PROTOCOL.md) implemented in [PinPairing.kt](../sync-core/src/main/kotlin/PinPairing.kt). A pairing socket uses a fresh TLS context, `X-Todos-Pair: 1`, and no bearer credential. Keep the actual leaf DER for the exchange. The six ASCII digits, including leading zeros, are valid for one two-minute window. Three failed proofs, Cancel, opening a replacement window or successful use invalidate the window.
+
+Verify the returned link against the observed full certificate fingerprint and port. Persist the credential encrypted using Android Keystore, outside backups. Close the enrollment socket. Android accepts no link or QR input. The CLI also supports link import.
+
+## Authenticated WebSocket upgrade
+
+Use `wss://host:port/` with the exact enrolled SHA-256 leaf certificate digest and a valid certificate period. Pin before sending credentials. Never follow redirects. The Android upgrade request adds a comma-separated capability list.
+
+```http
+Authorization: Bearer <paired secret>
+X-Todos-Features: reminders-v1,revocation-v1
+```
+
+On a successful authenticated upgrade, return the intersection of requested and supported tokens in a single header. For a compatible Mac, the relevant response fields look like this.
+
+```http
+HTTP/1.1 101 Switching Protocols
+X-Todos-Sync-Device: <non-secret device id>
+X-Todos-Features: reminders-v1,revocation-v1
+```
+
+Ignore unknown tokens and whitespace around commas. Clients that omit the request header keep ordinary Automerge behavior. Android closes before joining and shows **Update Todos-Mac** if either capability is absent. The JVM CLI permits the legacy response. Keep the encrypted pairing and existing local changes on upgrade failure.
+
+After upgrade, exchange Automerge Repo v1 `join`, `peer`, `request` and `sync` frames as before. Send one binary CBOR map per WebSocket message, at most 16 MiB, using the bare document ID without `automerge:`. Create fresh peer sync state on reconnect. Save incoming changes on the Mac before advertising those heads. The phone compares the exact set of hashes in incoming request or sync data with its local heads and forgets remote heads on disconnect.
+
+## Reminders status
+
+Extend `RepoWireCodec` and `WebSocketListenerProvider` to send the following dedicated CBOR map only to authenticated peers that negotiated `reminders-v1`. This JSON representation illustrates the fields.
+
+```json
+{"type":"todos-bridge-v1","documentId":"<bare document ID>","state":"attention"}
+```
+
+Send the current state immediately after peering and on each transition. Repeat it after reconnect. Report `attention` while the Reminders bridge has an unresolved problem, including a failed save awaiting retry. Send `healthy` after recovery. Keep error text, diagnostics and list names on the Mac. This is a general report for the paired document. It never increments, decrements or confirms pending actions.
+
+Android consumes these frames before passing other traffic to Automerge. A wrong document ID or unknown state ends that connection without clearing the last warning. A disconnect marks the cached warning stale. Only a valid `healthy` report clears it. **Synced with Mac** and **Check Reminders on your Mac** can appear together.
+
+## Confirmed revocation
+
+Record revocation before closing connections. Keep a persistent record keyed by the same credential digest used for lookup. Retain it across restarts while this host identity is in service so an offline phone can learn about the revocation. Discard the active authorization and stop serving the document. Never store raw bearer tokens for this purpose.
+
+- For each connected client that negotiated `revocation-v1`, send a WebSocket close frame with code `4003` and exact reason `revoked`. Flush the close frame before dropping the transport.
+- On a later pinned upgrade with a known revoked credential and `revocation-v1` requested, reject before upgrade with the following response. The listener needs control over rejection headers. If its current WebSocket API cannot emit them, implement that response in the HTTP upgrade layer.
+
+```http
+HTTP/1.1 403 Forbidden
+X-Todos-Revoked: 1
+Content-Length: 0
+```
+
+Unknown credentials get a generic rejection without the marker. Android treats a generic 400, 401 or 403 as rejection. A timeout, lost network, certificate mismatch or any other close reason cannot confirm revocation. Only either explicit signal from the pinned Mac produces **Pairing revoked**. Android remembers the revocation across restarts, stops using the credential, retains the local document and offers a new PIN pairing for the same document.
+
+## Acceptance checks
+
+1. Run `scripts/interop-test.sh` against the current Swift test host. Verify wrong, correct and consumed PINs, a fresh process using the saved credential, a Kotlin edit to “Swift seed” and a fresh replica reading the Mac’s completion.
+2. For the optional Android interoperability test, start a fresh `todos-sync-host` with a private temporary directory. Forward its bound port with `adb reverse tcp:PORT tcp:PORT`. Install the isolated debug and instrumentation APKs. Run `SwiftHostTest` with instrumentation arguments `testPort` and `testPin` from that temporary host. It must pair, read the Keystore-backed record and see **Update Todos-Mac** on 07875fc. Remove the forwarding and test packages afterwards.
+3. `SessionTest` exercises a simulated compatible Mac over TLS, including recovery, reconnect, live revocation and a subsequent rejected upgrade. It does not establish real Reminders compatibility.
+4. **Before v1 release**, pair a physical Android device with the updated Mac. Verify both directions through Apple Reminders, recurring completion, Mac restart, Wi-Fi changes, Tailscale and port fallback. Cause a real bridge failure, check the simultaneous delivery and warning messages, then resolve it and observe recovery.
+5. Revoke once while connected and once with the phone offline. Restart the Mac before the second reconnect. Both paths must stop retries and preserve unsent edits. Test sleep, generic rejection and denied network access separately. None should show revocation.
+6. Add from both Android surfaces offline, force-stop, unlink the list on the Mac, and follow the [recovery checks](SCHEMA.md). Verify notification denial, screen-off delivery, reboot, clock and time-zone changes, single and grouped late alerts and both notification actions.
