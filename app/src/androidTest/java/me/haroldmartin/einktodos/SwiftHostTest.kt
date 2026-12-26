@@ -10,6 +10,7 @@ import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -144,7 +145,8 @@ class SwiftHostTest {
             assertTrue(!prefs.getString("pairing-id", null).isNullOrBlank())
             compose.onNodeWithText("Swift seed").performClick()
             compose.onAllNodes(hasSetTextAction())[0].performTextInput(" draft")
-            compose.onNodeWithText("Priority · NONE").performClick()
+            compose.onNodeWithText("Priority · NONE").performScrollTo().performClick()
+            compose.onNodeWithText("Priority · LOW").assertIsDisplayed()
             compose.onNodeWithText("Settings").performClick()
             compose.onAllNodes(hasSetTextAction())[0].performTextInput("studio-mac:47322")
             activity.recreate()
@@ -153,8 +155,8 @@ class SwiftHostTest {
             compose.onNodeWithText("Back").performClick()
             activity.recreate()
             compose.onNodeWithText("draft", substring = true).assertIsDisplayed()
-            compose.onNodeWithText("Priority · LOW").assertIsDisplayed()
-            compose.onNodeWithText("Cancel").performClick()
+            compose.onNodeWithText("Priority · LOW").performScrollTo().assertIsDisplayed()
+            compose.onNodeWithText("Cancel").performScrollTo().performClick()
             val session = runBlocking { checkNotNull(repository.edit(seed)) }
             val draft = seed.copy(title = "From Kotlin")
             repository.remove(seed)
