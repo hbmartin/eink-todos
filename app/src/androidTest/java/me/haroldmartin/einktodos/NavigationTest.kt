@@ -395,6 +395,42 @@ class NavigationTest {
         }
     }
 
+    @Test fun unreadableDocumentCanBeRestoredWithoutDiscardingActions() {
+        phone.interruptSave("Bread")
+        assertTrue(runBlocking { phone.repository.complete(call.id, true) })
+        phone.kill()
+        phone.isCheckpointBroken = false
+        val credential = phone.target.noBackupFilesDir.resolve("pairing")
+        val saved = credential.readBytes()
+        val journal = phone.actions.readBytes()
+        val local = phone.directory.resolve("local")
+        val broken = byteArrayOf(1, 2, 3)
+        local.writeBytes(broken)
+        phone.start()
+        phone.target.startActivity(intent())
+        awaitText("Retry")
+        assertTrue(!isShown("Unpair"))
+        click("Retry")
+        phone.awaitStorage()
+        click("Restore from Mac")
+        click("Cancel")
+        assertTrue(local.readBytes().contentEquals(broken))
+        click("Restore from Mac")
+        click("Confirm restore")
+        phone.await { it.isPaired && it.startupBlock == null }
+        assertTrue(!local.exists() && !phone.state.local.initialized)
+        assertTrue(credential.readBytes().contentEquals(saved))
+        assertTrue(phone.actions.readBytes().contentEquals(journal))
+        val backup = phone.directory.listFiles()!!.single { it.name.startsWith("local.unreadable-") }
+        assertTrue(backup.readBytes().contentEquals(broken))
+        phone.sync()
+        assertTrue(phone.state.items.single { it.id == call.id }.completed)
+        phone.start()
+        assertTrue(phone.state.items.single { it.id == call.id }.completed)
+        assertEquals(1, phone.state.local.pending)
+        assertTrue(backup.readBytes().contentEquals(broken))
+    }
+
     @Test fun unreadablePairingCanBeDiscardedOnlyAfterConfirmation() {
         phone.repository.remove(call)
         phone.await { it.removing.isNotEmpty() }

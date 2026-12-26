@@ -32,7 +32,8 @@ class Replica internal constructor(private val file: Path, private val checkpoin
         private set
 
     init {
-        if (Files.exists(file)) load()
+        // Only a confirmed absence may start a new local document.
+        if (!Files.notExists(file)) load()
     }
 
     private fun load() {

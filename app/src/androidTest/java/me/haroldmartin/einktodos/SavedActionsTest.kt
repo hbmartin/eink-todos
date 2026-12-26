@@ -570,6 +570,32 @@ class SavedActionsTest {
         }
     }
 
+    @Test fun keyDeletionFailureDoesNotBlockCleanupOrReuseOfTheDocument() {
+        val milk = phone.add("Milk")
+        phone.install()
+        phone.start()
+        swipe(milk)
+        val prefs = phone.target.getSharedPreferences("sync", android.content.Context.MODE_PRIVATE)
+        val oldId = checkNotNull(prefs.getString("pairing-id", null))
+        val archive = phone.actions.resolveSibling("actions.archive-old").also { it.writeText("private") }
+        val temporary = phone.actions.resolveSibling("actions.recovery-old.tmp").also { it.writeText("old") }
+        phone.isKeyDeletionBlocked = true
+        phone.repository.unpair()
+        assertEquals(null, phone.await { !it.isPaired }.startupBlock)
+        assertFalse(archive.exists() || temporary.exists() || phone.actions.exists())
+        assertTrue(prefs.all.isEmpty())
+        assertEquals(null, PairStore(phone.target).read())
+        phone.start()
+        assertEquals(null, phone.state.startupBlock)
+        assertTrue(phone.keyDeletionAttempts >= 2)
+        phone.install()
+        phone.now += 10_000
+        phone.start()
+        assertTrue(phone.state.isPaired && !phone.state.isSaveBlocked)
+        assertEquals(listOf("Milk"), titles())
+        assertTrue(checkNotNull(prefs.getString("pairing-id", null)) != oldId)
+    }
+
     @Test fun failedCleanupIsRetriedOnlyWhenCredentialsAreAbsent() {
         val milk = phone.add("Milk")
         phone.install()
@@ -633,6 +659,126 @@ class SavedActionsTest {
         retry()
         assertFalse(isCompleted(tea))
         assertEquals(0, phone.state.local.pending)
+    }
+
+    @Test fun restoreKeepsTheOriginalWhenItBecomesReadableAgain() {
+        phone.add("Tea")
+        phone.install()
+        phone.start()
+        phone.interruptSave("Bread")
+        phone.kill()
+        phone.isCheckpointBroken = false
+        val local = phone.directory.resolve("local")
+        val saved = local.readBytes()
+        local.writeBytes(byteArrayOf(0))
+        phone.start()
+        assertEquals(StartupBlock.DOCUMENT, phone.state.startupBlock)
+        local.writeBytes(saved)
+        phone.repository.restoreFromMac()
+        phone.await { it.isPaired }
+        assertTrue("Bread" in titles())
+        assertTrue(local.readBytes().contentEquals(saved))
+        assertTrue(phone.directory.listFiles()!!.none { it.name.startsWith("local.unreadable-") })
+    }
+
+    @Test fun restoreWaitsForMacBeforeReviewingADamagedJournal() {
+        val milk = phone.add("Milk")
+        phone.install()
+        phone.start()
+        swipe(milk)
+        phone.kill()
+        phone.directory.resolve("local").writeBytes(byteArrayOf(0))
+        phone.actions.appendBytes(byteArrayOf(0))
+        val original = phone.actions.readBytes()
+        phone.now += 10_000
+        phone.start()
+        phone.repository.restoreFromMac()
+        phone.await { it.isPaired }
+        phone.start()
+        assertFalse(phone.state.isSaveBlocked || phone.state.local.initialized)
+        assertFalse(runBlocking { phone.repository.complete(milk.id, true) })
+        assertTrue(phone.actions.readBytes().contentEquals(original))
+        phone.sync()
+        assertEquals(SavePause.JOURNAL, phone.state.pause)
+        assertTrue(phone.state.local.initialized && !phone.state.isSynced)
+        phone.repository.retryLocalSave()
+        val review = checkNotNull(phone.await { it.review != null }.review)
+        assertEquals(milk.id, review.items.single().todo.id)
+        phone.repository.finishReview(review, emptySet())
+        phone.await { !it.isSaveBlocked }
+        assertEquals(listOf("Milk"), titles())
+    }
+
+    @Test fun retryRestoresDirectoryCompletionsWithoutAnotherTap() {
+        val tea = phone.add("Tea")
+        val milk = phone.add("Milk")
+        phone.install()
+        phone.start()
+        phone.isJournalDirectoryBroken = true
+        phone.start()
+        assertEquals(SavePause.DIRECTORY, phone.state.pause)
+        for (todo in listOf(tea, milk)) assertTrue(runBlocking { phone.repository.complete(todo.id, true) })
+        assertTrue(phone.actions.delete())
+        phone.isJournalDirectoryBroken = false
+        retry()
+        repeat(2) {
+            assertTrue(isCompleted(tea) && isCompleted(milk))
+            assertEquals(2, phone.state.local.pending)
+            phone.start()
+        }
+    }
+
+    @Test fun missingJournalCannotTurnAFailedCompletionIntoADeletion() {
+        val milk = phone.add("Milk")
+        val tea = phone.add("Tea")
+        val eggs = phone.add("Eggs")
+        phone.install()
+        phone.start()
+        phone.interruptSave("Bread")
+        swipe(milk)
+        swipe(tea)
+        assertTrue(runBlocking { phone.repository.complete(eggs.id, true) })
+        assertTrue(phone.actions.delete())
+        assertFalse(runBlocking { phone.repository.complete(milk.id, true) })
+        assertEquals(SavePause.JOURNAL, phone.state.pause)
+        phone.now += 10_000
+        retry()
+        repeat(2) {
+            assertTrue("Milk" in titles())
+            assertFalse(isCompleted(milk))
+            assertTrue(isCompleted(eggs))
+            assertFalse("Tea" in titles())
+            assertEquals(3, phone.state.local.pending)
+            phone.start()
+        }
+        swipe(milk)
+        phone.now += 10_000
+        phone.start()
+        assertFalse("Milk" in titles())
+    }
+
+    @Test fun failedReopenCancelsOnlyItsSwipeWhenTheJournalReturns() {
+        val tea = phone.add("Tea")
+        val milk = phone.add("Milk")
+        phone.mac.applyCommand(listOf("complete", tea.id))
+        phone.install()
+        phone.start()
+        swipe(tea)
+        swipe(milk)
+        phone.isJournalDirectoryBroken = true
+        phone.start()
+        assertEquals(SavePause.DIRECTORY, phone.state.pause)
+        val original = phone.actions.readBytes()
+        assertTrue(phone.actions.delete())
+        assertFalse(runBlocking { phone.repository.complete(tea.id, false) })
+        phone.now += 10_000
+        phone.actions.writeBytes(original)
+        phone.isJournalDirectoryBroken = false
+        retry()
+        phone.start()
+        assertEquals(listOf("Tea"), titles())
+        assertTrue(isCompleted(tea))
+        assertEquals(1, phone.state.local.pending)
     }
 
     @Test fun missingJournalDuringCheckpointRetryPreservesTheQueue() {

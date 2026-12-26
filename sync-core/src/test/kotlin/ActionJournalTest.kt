@@ -747,6 +747,39 @@ class ActionJournalTest {
         assertTrue(offline().apply { confirm() }.actions.isEmpty())
     }
 
+    @Test fun retryChecksForLossEvenWhenNothingTriedToAppend() {
+        val installed = journal()
+        installed.confirm()
+        val swipe = installed.record("milk", Change.DELETE, now + 100)
+        var blocked = true
+        val paused = ActionJournal(file, "doc", "first", syncDirectory = {
+            if (blocked) throw IOException("directory")
+        })
+        paused.confirm()
+        val tea = paused.record("tea", Change.COMPLETE)
+        val eggs = paused.record("eggs", Change.REOPEN)
+        Files.delete(file)
+        assertFailsWith<IOException> { paused.restoreMissing(null) }
+        assertTrue(Files.notExists(file))
+        blocked = false
+        paused.restoreMissing(null)
+        assertFailsWith<IOException> { offline().confirm() }
+        val reopened = journal()
+        reopened.confirm()
+        assertEquals(listOf(swipe, tea, eggs), reopened.actions)
+        assertEquals(setOf(swipe.id), reopened.expired(now + 100))
+    }
+
+    @Test fun retryCannotRestoreUnverifiedCandidatesWhenADamagedFileDisappears() {
+        journal().record("milk", Change.DELETE, now)
+        Files.write(file, byteArrayOf(0), StandardOpenOption.APPEND)
+        val damaged = journal()
+        assertTrue(damaged.candidates.isNotEmpty())
+        Files.delete(file)
+        damaged.restoreMissing(null)
+        assertTrue(Files.notExists(file))
+    }
+
     @Test fun onlyRetryCanRestoreAVanishedJournalWithoutTheCanceledSwipeOrOldProof() {
         val actions = journal()
         actions.confirm()

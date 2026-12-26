@@ -4,6 +4,7 @@ import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.AtomicFile
+import android.util.Log
 import me.haroldmartin.todos.sync.Pairing
 import java.io.File
 import java.nio.file.Files
@@ -18,7 +19,10 @@ private const val ALIAS = "todos-sync"
 private const val IV_SIZE = 12
 private const val TAG_BITS = 128
 
-internal class PairStore(context: Context) {
+internal class PairStore(
+    context: Context,
+    private val deleteKey: (KeyStore, String) -> Unit = KeyStore::deleteEntry,
+) {
     private val file = AtomicFile(File(context.noBackupFilesDir, "pairing"))
     private val keyStore by lazy { KeyStore.getInstance(KEYSTORE).apply { load(null) } }
 
@@ -77,6 +81,10 @@ internal class PairStore(context: Context) {
     // Key cleanup may fail independently after the credential is gone.
     fun clearKey() {
         check(isAbsent())
-        keyStore.deleteEntry(ALIAS)
+        // A refused alias deletion must not strand the journal or block a
+        // fresh pairing. Unpaired startup and PIN preflight both try again.
+        runCatching { deleteKey(keyStore, ALIAS) }.onFailure {
+            Log.w("PairStore", "Could not delete the unused pairing key. Will retry when unpaired.")
+        }
     }
 }
