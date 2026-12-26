@@ -21,8 +21,28 @@ One serialized repository serves the activity, widget, workers and notification 
 
 If directory sync fails after replacement, retry the directory sync once and reopen the visible checkpoint. Verify its heads, pending count and journal against the submitted change. If recovery still fails, suspend edits and merges until **Retry local save** succeeds. Never replay an addition or overwrite the new file from the previous in-memory document.
 
+### Accepted actions
+
+A second private file holds swipes that wait for **Undo** and completions that arrive while edits are suspended. It must accept writes while the checkpoint cannot, so append to it and flush it in place. Never replace it. Each record has a checksum and contains an action ID, the document, a pairing ID, the todo ID, the intended change and the **Undo** deadline. A failed or incomplete record counts as never accepted.
+
+- Record a swipe before hiding its row, a cancellation before showing the row again, and a completion before the receiver returns. If the write fails, or the pairing ID is not yet on disk, leave the todo unchanged and report it.
+- Keep the original deadline across restarts. Offer **Undo** only for the time left. While the app runs, each swipe has its own timer, so a clock change cannot end another swipe early.
+- On startup and **Retry local save**, verify the visible checkpoint and sync its directory. Then apply each action whose time is over in the order received, before reconnecting or accepting an edit. A failure keeps the remaining actions and suspends edits.
+- Completion sets an explicit state. Skip a missing todo or one that already has that state, so a repeated action changes neither the pending count nor `completedAt`. Retire an action only after its change is durable.
+- Unpairing discards every action and the pairing ID. Actions never apply to another document or to a later pairing with the same document. Saved edits stay in the checkpoint.
+
 Track every new Android todo by document, todo ID and destination until the pinned Mac reports matching heads with the todo in a valid list. An Apple identifier is unnecessary. Each local action counts once even if several Automerge transactions implement it. An outage leaves all changes in the existing list.
 
-If a valid merged snapshot loses the destination, keep the unconfirmed addition under **Needs a list**. Use the surviving row's latest list and fields before removing that row. Fall back to the journal when the row is gone. A confirmed deletion from a surviving list retires the journal entry. Preserve title, notes, completion, priority and deadline. Wait for a user-selected shared destination and issue one new todo. A repeated save of the same recovered draft must fail safely. Never recreate the old list or a previously delivered todo. An incomplete snapshot cannot establish removal.
+If a valid merged snapshot loses the destination, keep the unconfirmed addition under **Needs a list**. Use the surviving row's latest list and fields before removing that row. Fall back to the journal when the row is gone. A confirmed deletion from a surviving list retires the journal entry. Preserve title, notes, completion, priority and deadline. Wait for a user-selected shared destination and issue one new todo. A repeated save of the same recovered draft must fail safely. A swipe that ends after the list is gone discards the recovered draft too. Never recreate the old list or a previously delivered todo. An incomplete snapshot cannot establish removal.
+
+### Open editors
+
+An editor keeps its original heads and text object IDs while its row can still take the edit. If the row loses its list, continue from the recovered draft. Compare the text when the editor opened, the unsaved Android text and the latest recovered text, separately for title and notes.
+
+- Combine changes to different words. Keep an identical change once.
+- If both devices changed the same words, or two additions have no certain order, show both versions of that field. Block **Save** until the person chooses one. They can edit the choice before saving.
+- Take the recovered value of a list, deadline or priority that the editor did not change.
+
+Back, a repeated tap, a widget row and **Needs a list** all return to the same editor and run this check. Saving creates one new todo in the chosen list. A todo that was deleted on the Mac without losing its list cannot be saved again. The editor keeps the text so that it can be copied.
 
 To verify, use a shared list containing a previously delivered item. Go offline, add one item from the app and one from the widget, then restart the app. Stop sharing that list on the Mac and reconnect. Both additions should survive another restart under **Needs a list**. The old item should remain gone. Reassign both to another list and reconnect repeatedly. Only two new items should appear on the Mac.

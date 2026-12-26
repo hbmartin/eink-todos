@@ -11,11 +11,14 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -34,6 +37,7 @@ import me.haroldmartin.riso.RisoButtonEmphasis
 import me.haroldmartin.riso.RisoCheckbox
 import me.haroldmartin.riso.RisoTheme
 import me.haroldmartin.todos.sync.EditSession
+import me.haroldmartin.todos.sync.LocalState
 import me.haroldmartin.todos.sync.Priority
 import me.haroldmartin.todos.sync.TodoItem
 import me.haroldmartin.todos.sync.TodoList
@@ -56,9 +60,13 @@ internal class LaunchTarget(
     val missed: Set<String> = emptySet(),
 )
 
+// The first page is the list that the person is browsing. Widgets and notifications open pages above
+// it, so Back always returns to that list and filter. A quick add from the home screen has none beneath.
 internal class BrowserModel : ViewModel() {
-    private var current by mutableStateOf<Browse?>(null)
+    @Suppress("AvoidMutableCollections")
+    private val pages = mutableStateListOf<Browse>()
     var pending by mutableStateOf<LaunchTarget?>(null)
+    val hasPrevious get() = pages.size > 1
 
     fun receive(intent: Intent) {
         // Recents restarts a finished task with the intent from its last tap.
@@ -74,95 +82,117 @@ internal class BrowserModel : ViewModel() {
         intent.removeExtra(MISSED)
     }
 
-    fun page(revision: Int): Browse = current?.takeIf { it.revision == revision }
-        ?: Browse(revision, viewModelScope).also { current = it }
+    fun page(revision: Int): Browse {
+        val top = pages.lastOrNull()
+        if (top?.revision == revision) return top
+        pages.clear()
+        return Browse(revision, viewModelScope).also { pages.add(it) }
+    }
 
     fun show(target: LaunchTarget, revision: Int, session: EditSession?) {
         if (pending !== target) return
         pending = null
-        val old = current?.takeIf { it.revision == revision }
-        val beneath = if (old?.editor?.isDirty == true) old else old?.previous
-        val isResumed = old != null && resume(top = old, id = target.item, session = session, beneath = beneath)
-        if (isResumed || (session == null && target.missed.isEmpty())) return
-        // A quick add returns to the screen it covered, but replaces an untouched quick add.
-        val isCovering = target.quickList != null && old?.isQuickAdd == false
-        val page = Browse(
-            revision = revision,
-            scope = viewModelScope,
-            isQuickAdd = target.quickList != null,
-            missed = target.missed,
-            previous = if (isCovering) old else beneath,
-        )
+        if (pages.lastOrNull()?.revision != revision) pages.clear()
+        if (resume(target.item) || (session == null && target.missed.isEmpty())) return
+        val kind = when {
+            target.quickList != null -> PageKind.QUICK_ADD
+            target.missed.isNotEmpty() -> PageKind.MISSED
+            else -> PageKind.TODO
+        }
+        if (kind == PageKind.QUICK_ADD) {
+            // A quick add returns to the screen it covered, but replaces an untouched quick add.
+            pages.lastOrNull()?.takeIf { it.kind == kind && it.isUntouched }?.let { pages.remove(it) }
+        } else {
+            leaveUntouched()
+            if (pages.isEmpty()) page(revision)
+        }
+        val page = Browse(revision = revision, scope = viewModelScope, kind = kind, missed = target.missed)
         session?.let(page::open)
-        current = page
+        pages.add(page)
     }
 
     fun open(page: Browse, session: EditSession) {
-        if (current !== page) return
-        val isResumed = resume(top = page, id = session.initial.id, session = session, beneath = page)
-        if (!isResumed) page.open(session)
+        if (pages.lastOrNull() !== page) return
+        val source = pages.lastOrNull { it.editor?.isDraftOf(session.initial.id) == true }
+        if (source == null) page.open(session) else page.editor = take(source)
     }
 
-    // Return to an unsaved draft with its original heads. Saving a second
-    // editor for the same todo would splice its text twice.
-    private fun resume(top: Browse, id: String?, session: EditSession?, beneath: Browse?): Boolean {
-        val source = generateSequence(top) { it.previous }.find { it.editor?.isDraftOf(id) == true }
-        source?.run { editor = editor?.continueWith(session) }
-        if (source != null && source !== top) bringForward(source, beneath)
-        return source != null
-    }
-
-    private fun bringForward(source: Browse, beneath: Browse?) {
-        val page = Browse(revision = source.revision, scope = viewModelScope, previous = beneath)
-        page.editor = source.editor
-        source.editor = null
-        // As in back(), only a missed group or the first page has a list to return to.
-        if (source.missed.isEmpty() && source.previous != null) {
-            generateSequence(page) { it.previous }.find { it.previous === source }?.previous = source.previous
+    // Return to an unsaved draft. A second editor for the same todo would splice its text twice.
+    private fun resume(id: String?): Boolean {
+        val source = pages.lastOrNull { it.editor?.isDraftOf(id) == true } ?: return false
+        leaveUntouched()
+        if (pages.lastOrNull() !== source) {
+            val page = Browse(source.revision, viewModelScope, PageKind.TODO)
+            page.editor = take(source)
+            pages.add(page)
         }
-        current = page
+        return true
+    }
+
+    private fun take(source: Browse): EditorDraft? {
+        val draft = source.editor
+        source.editor = null
+        if (source.isUntouched) pages.remove(source)
+        return draft
+    }
+
+    // A new target replaces earlier ones without edits. The list beneath keeps its filter and position.
+    private fun leaveUntouched() {
+        pages.removeAll { it.isUntouched }
+        pages.lastOrNull()?.run { if (editor?.isUnsaved == false) editor = null }
     }
 
     fun back(page: Browse) {
-        if (current !== page) return
+        if (pages.lastOrNull() !== page) return
         when {
             page.isPicking -> page.isPicking = false
-            page.editor != null && page.missed.isNotEmpty() -> page.editor = null
-            page.previous != null -> current = page.previous
+            page.editor != null && page.hasList -> page.editor = null
+            hasPrevious -> pages.remove(page)
             else -> page.editor = null
         }
     }
 }
 
+internal enum class PageKind { LISTS, MISSED, TODO, QUICK_ADD }
+
 internal class Browse(
     val revision: Int,
     private val scope: kotlinx.coroutines.CoroutineScope,
-    val isQuickAdd: Boolean = false,
+    val kind: PageKind = PageKind.LISTS,
     val missed: Set<String> = emptySet(),
-    previous: Browse? = null,
 ) {
-    var previous by mutableStateOf(previous)
-    var listId by mutableStateOf(if (missed.isEmpty()) null else MISSED)
+    var listId by mutableStateOf(if (kind == PageKind.MISSED) MISSED else null)
+        private set
     var isPicking by mutableStateOf(false)
     var filter by mutableStateOf(Filter.ACTIVE)
     var editor by mutableStateOf<EditorDraft?>(null)
+    var scroll by mutableStateOf(LazyListState())
+        private set
+
+    val hasList get() = kind == PageKind.LISTS || kind == PageKind.MISSED
+
+    // A missed group becomes an ordinary list page once the person picks another list in it.
+    val isUntouched
+        get() = kind != PageKind.LISTS && editor?.isUnsaved != true && (kind != PageKind.MISSED || listId == MISSED)
 
     fun open(session: EditSession) {
         editor = EditorDraft(session, scope)
     }
 
     fun select(id: String?) {
+        if (id != listId) scroll = LazyListState()
         listId = id
         isPicking = false
     }
 
     fun visible(state: ScreenState): List<TodoItem> {
-        if (listId == DRAFTS) return state.local.drafts.orphaned
+        val removing = state.removing.map { it.todo.id }.toSet()
+        if (listId == DRAFTS) return state.local.drafts.orphaned.filter { it.id !in removing }
         val list = state.local.snapshot.lists.find { it.id == listId }
         return state.items.filter { todo ->
             val isMatch = filter == Filter.ALL || todo.completed == (filter == Filter.COMPLETED)
             val isInScope = if (listId == MISSED) todo.id in missed else list == null || todo.listId == list.id
-            isMatch && isInScope && state.removing.none { it.id == todo.id }
+            isMatch && isInScope && todo.id !in removing
         }
     }
 }
@@ -170,17 +200,17 @@ internal class Browse(
 @Composable
 internal fun TodosScreen(repository: TodoRepository, state: ScreenState, browser: BrowserModel) {
     val page = browser.page(state.pairingRevision)
-    val lists = state.local.snapshot.lists
     val activity = LocalActivity.current
+    val isQuickAdd = page.kind == PageKind.QUICK_ADD
     val back: () -> Unit = {
-        if (page.isQuickAdd && page.previous == null) activity?.finish() else browser.back(page)
+        if (isQuickAdd && !browser.hasPrevious) activity?.finish() else browser.back(page)
     }
-    BackHandler(page.editor != null || page.isPicking || page.previous != null, back)
+    BackHandler(page.editor != null || page.isPicking || browser.hasPrevious, back)
     Column {
         val selected = page.editor
         when {
-            selected != null && page.isQuickAdd -> WidgetAdd(selected, lists, repository) { back() }
-            selected != null -> Details(selected, lists, repository) { back() }
+            selected != null && isQuickAdd -> WidgetAdd(selected, state.local, repository) { back() }
+            selected != null -> key(selected) { Details(selected, state.local, repository) { back() } }
             page.isPicking -> ListPicker(state, page)
             else -> TodoListView(state, page, repository) { browser.open(page, it) }
         }
@@ -200,11 +230,11 @@ private fun ListPicker(state: ScreenState, page: Browse) {
 }
 
 @Composable
-private fun WidgetAdd(editor: EditorDraft, lists: List<TodoList>, repository: TodoRepository, close: () -> Unit) {
+private fun WidgetAdd(editor: EditorDraft, local: LocalState, repository: TodoRepository, close: () -> Unit) {
     Dialog(onDismissRequest = close) {
         Surface(color = RisoTheme.colors.background) {
             Column(Modifier.padding(horizontal = 18.dp)) {
-                Details(editor, lists, repository) { close() }
+                key(editor) { Details(editor, local, repository) { close() } }
             }
         }
     }
@@ -225,15 +255,8 @@ private fun TodoListView(
     Column {
         Summary(state)
         ListControls(state.local.snapshot.lists, page, open)
-        LazyColumn(Modifier.heightIn(max = 180.dp)) {
-            items(state.removing, key = { it.id }) { todo ->
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("Removed “${todo.title}”", Modifier.weight(1f), maxLines = 1)
-                    RisoButton(onClick = { repository.undo(todo.id) }) { Text("Undo") }
-                }
-            }
-        }
-        LazyColumn {
+        Removals(state, repository)
+        LazyColumn(state = page.scroll) {
             if (drafts.isNotEmpty() && !isDraft) {
                 item { ListOption("Needs a list (${drafts.size})") { page.select(DRAFTS) } }
             }
@@ -254,6 +277,18 @@ private fun TodoListView(
                     onComplete = { scope.launch { repository.complete(todo.id, !todo.completed) } },
                     onRemove = { repository.remove(todo) },
                 )
+            }
+        }
+    }
+}
+
+@Composable
+internal fun Removals(state: ScreenState, repository: TodoRepository) {
+    LazyColumn(Modifier.heightIn(max = 180.dp)) {
+        items(state.removing.filter { it.isUndoable }, key = { it.todo.id }) { removal ->
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Removed “${removal.todo.title}”", Modifier.weight(1f), maxLines = 1)
+                RisoButton(onClick = { repository.undo(removal.todo.id) }) { Text("Undo") }
             }
         }
     }

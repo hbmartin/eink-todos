@@ -23,13 +23,13 @@ If discovery fails, check local network permission and try a typed address. If a
 ## Work offline
 
 - Choose a list, then **All**, **Active** or **Completed**. Use **＋ Add** and **Add details** for notes, priority and due dates. Tap a title to edit or move it. The checkbox completes or reopens the item.
-- Swipe left to delete. Each swipe has its own six-second **Undo** window. Syncing a deletion can also delete the reminder in iCloud.
-- If a list stops being shared before the Mac confirms an addition, open **Needs a list** and choose another destination. Previously delivered items removed with the list stay removed. Manage lists and recurring schedules on the Mac.
+- Swipe left to delete. Each swipe has its own six-second **Undo** window. If Android stops the app during that time, the next start offers only the time that is left. After that the deletion is saved, even offline. Syncing a deletion can also delete the reminder in iCloud.
+- If a list stops being shared before the Mac confirms an addition, open **Needs a list** and choose another destination. An open editor keeps your text and combines it with separate changes from the Mac. If both devices changed the same words, the editor shows both versions. Choose one for each field and edit it if needed before you save. Previously delivered items removed with the list stay removed. Manage lists and recurring schedules on the Mac.
 - Add a widget and choose a list for that instance. Tap the list name to change it, the checkbox to complete an item, or **＋ Add** to save into that list.
 - Enable notifications in **Settings**. Only timed incomplete todos alert. One late reminder offers **Open** and **Complete**. A group of missed reminders opens a filtered list. The initial overdue backlog stays silent. Android can delay alerts without exact alarm access.
 - Sync stays live in the foreground. WorkManager requests a retry after a change and periodic sync at 15-minute intervals. Android can defer background work. Scheduled alerts for locally available reminders work while the Mac sleeps.
-- If Android shows **Local save interrupted**, check available storage and tap **Retry local save**. The app verifies the saved file before resuming editing and sync. You can retry while offline or after revocation. Pending deletions and widget or notification completions wait for the retry.
-- Opening a notification or widget row while editing another todo keeps the unfinished draft. Press Back or open that todo again to return to it. An unsaved VPN address also survives rotation in Settings.
+- If Android shows **Local save interrupted**, check available storage and tap **Retry local save**. The app verifies the saved file before resuming editing and sync. You can retry while offline or after revocation. Pending deletions and widget or notification completions are recorded separately. They survive a restart and finish after a successful retry, before editing and sync resume. If a change cannot be recorded, the app tells you and leaves the todo as it was. **Unpair** discards changes that are still waiting for a retry or for **Undo** to end, and keeps saved edits.
+- Opening a notification or widget row keeps the list, filter and scroll position beneath it. Press Back to return. A new notification or row replaces the last one if you changed nothing in it. An unfinished draft stays open beneath. Press Back or open that todo again to return to it. An unsaved VPN address also survives rotation in Settings.
 
 ## Build and test
 
@@ -63,12 +63,13 @@ For a connected Android device, build `todos-sync-host` separately from Todos-Ma
 
 ```sh
 scripts/android-interop.py --legacy /path/to/legacy/todos-sync-host --current /path/to/main/todos-sync-host
+scripts/android-interop.py --case baseline
 python3 -B -m unittest discover -s scripts
 semgrep --test config/semgrep
 semgrep scan --error --config config/semgrep/todos.yaml sync-core/src/main/kotlin jvm-peer/src/main/kotlin
 ```
 
-The runner uses a temporary directory per host and a separate Android sandbox. It stops if that package is already installed. It grants permissions to the test app, forwards the bound port over USB and removes its packages and forwarding on exit. Add `--case strict --late-pin` to wait 95 seconds in the PIN form.
+The runner uses a temporary directory per host and a separate Android sandbox. It stops if that package is already installed. It grants permissions to the test app, forwards the bound port over USB and removes its packages and forwarding on exit. Without `--case` it runs the legacy, baseline, strict, live and offline cases, with a restart after the last two. The baseline case needs no Mac or Swift fixture. It covers navigation, draft recovery, saved swipes and an interrupted save across process restarts. Each case fails if a required test is missing, skipped or stops early. Add `--case strict --late-pin` to wait 95 seconds in the PIN form.
 
 See the [device test results and open release checks](docs/ANDROID-ACCEPTANCE.md), [wire contract](docs/LAN-PROTOCOL.md) and [offline recovery rules](docs/SCHEMA.md).
 

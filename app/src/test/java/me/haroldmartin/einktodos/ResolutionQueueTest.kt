@@ -139,6 +139,116 @@ class ResolutionQueueTest {
         assertNull(queue.next())
     }
 
+    private data class Found(val name: String, val address: String, val network: String = "wifi")
+
+    private val macs = ResolutionQueue<Found>(network = { it.network }, key = { it.name })
+    private val old = Found("Studio", "10.0.0.2")
+    private val moved = Found("Studio", "192.168.1.2")
+
+    @Test
+    fun lateAnswerCannotReplaceANewerAddress() {
+        macs.add(old)
+        val stale = checkNotNull(macs.next())
+        macs.add(moved)
+        assertNull(macs.next())
+        assertTrue(macs.timedOut(stale))
+        val fresh = checkNotNull(macs.next())
+        assertEquals(moved, fresh.value)
+        assertTrue(macs.finished(fresh))
+        assertFalse(macs.finished(stale))
+        assertNull(macs.next())
+    }
+
+    @Test
+    fun replacedRecordIsStaleWheneverItsAnswerArrives() {
+        // The old answer arrives first, while its own lookup still holds the slot.
+        macs.add(old)
+        val active = checkNotNull(macs.next())
+        macs.add(moved)
+        assertFalse(macs.finished(active))
+        assertTrue(macs.finished(checkNotNull(macs.next())))
+
+        // The old record waits for another turn when the Mac is found again.
+        macs.reset()
+        macs.add(old)
+        val waiting = checkNotNull(macs.next())
+        assertTrue(macs.timedOut(waiting))
+        macs.add(moved)
+        val fresh = checkNotNull(macs.next())
+        assertFalse(macs.finished(waiting))
+        assertTrue(macs.finished(fresh))
+        assertNull(macs.next())
+    }
+
+    @Test
+    fun repeatedDiscoveryKeepsTheNewestRecordAndItsLongerDeadline() {
+        macs.add(old)
+        val first = checkNotNull(macs.next())
+        assertTrue(macs.timedOut(first))
+        repeat(3) { macs.add(moved) }
+        val retry = checkNotNull(macs.next())
+        assertEquals(moved, retry.value)
+        assertEquals(1, retry.service.timeouts)
+        assertTrue(macs.timedOut(retry))
+        val last = checkNotNull(macs.next())
+        assertSame(retry.service, last.service)
+        assertEquals(2, last.service.timeouts)
+        // A slow reply to an earlier attempt still counts, because the record is current.
+        assertTrue(macs.finished(retry))
+        assertFalse(macs.finished(last))
+        assertFalse(macs.finished(first))
+        assertNull(macs.next())
+        // A new discovery after success starts again with the normal deadline.
+        macs.add(moved)
+        assertEquals(0, macs.next()?.service?.timeouts)
+    }
+
+    @Test
+    fun busyRetryUsesTheNewestRecord() {
+        macs.add(old)
+        val busy = checkNotNull(macs.next())
+        assertTrue(macs.busy(busy))
+        macs.add(moved)
+        assertNull(macs.next())
+        macs.resume(busy)
+        val fresh = checkNotNull(macs.next())
+        assertEquals(moved, fresh.value)
+        macs.add(old)
+        // A replaced record does not hold the slot for a retry of its own.
+        assertFalse(macs.busy(fresh))
+        assertEquals(old, macs.next()?.value)
+        assertFalse(macs.finished(busy))
+        assertFalse(macs.finished(fresh))
+    }
+
+    @Test
+    fun scanResetAndLossRejectEveryEarlierLookup() {
+        macs.add(old)
+        val before = checkNotNull(macs.next())
+        assertTrue(macs.timedOut(before))
+        macs.reset()
+        macs.add(moved)
+        val after = checkNotNull(macs.next())
+        assertFalse(macs.finished(before))
+        assertTrue(macs.lost(moved))
+        assertFalse(macs.finished(after))
+        macs.add(old)
+        assertFalse(macs.finished(after))
+        assertTrue(macs.finished(checkNotNull(macs.next())))
+    }
+
+    @Test
+    fun losingTheOldNetworkKeepsTheMacFoundOnTheNewOne() {
+        macs.add(old)
+        assertTrue(macs.finished(checkNotNull(macs.next())))
+        macs.add(moved.copy(network = "home"))
+        assertFalse(macs.lost(old))
+        assertTrue(macs.finished(checkNotNull(macs.next())))
+        assertTrue(macs.lost(moved.copy(network = "home")))
+        // Before Android 13 the platform does not name the network.
+        assertTrue(queue.lost("unknown"))
+    }
+
     @Test
     fun networkChangeWhileRevokedKeepsDiscoveryWithoutDialing() {
         val state = ScreenState(isPaired = true, event = HostEvent.REVOKED)

@@ -31,13 +31,17 @@ private const val STOP_RESOLUTION_EXTENSION = 7
 
 // Legacy NSD permits one pending resolve per client and cannot cancel it. Keep
 // each service until it resolves, fails or is lost, so slow Macs still appear.
-// Retire a lost service immediately, but keep the slot until its callback or deadline.
+// Retire a lost or replaced service immediately, but keep the slot until its callback or deadline.
 @Suppress("AvoidVarsExceptWithDelegate", "AvoidMutableCollections")
-internal class ResolutionQueue<T : Any>(private val key: (T) -> Any) {
-    @Suppress("UseDataClass") // A rediscovered service has a distinct identity even under the same name.
-    class Service<T>(val value: T) {
-        var isObsolete = false
-        var timeouts = 0
+internal class ResolutionQueue<T : Any>(
+    private val network: (T) -> Any? = { null },
+    private val key: (T) -> Any,
+) {
+    // One discovery of a name. A Mac found again can have moved, so each discovery is a separate record.
+    @Suppress("UseDataClass")
+    class Service<T>(val value: T, earlierTimeouts: Int) {
+        var isFinished = false
+        var timeouts = earlierTimeouts
         var busyReplies = 0
     }
 
@@ -47,13 +51,19 @@ internal class ResolutionQueue<T : Any>(private val key: (T) -> Any) {
         val value get() = service.value
     }
 
+    // The newest record under each name. Every answer for an older record is stale.
+    private val current = mutableMapOf<Any, Service<T>>()
     private val queue = ArrayDeque<Service<T>>()
     private var active: Attempt<T>? = null
     private var blocked: Attempt<T>? = null
 
     fun add(value: T) {
-        discard(value)
-        queue.add(Service(value))
+        val old = current[key(value)]
+        queue.remove(old)
+        // A slow Mac that is found again keeps the longer deadline it has earned.
+        val service = Service(value, earlierTimeouts = old?.takeUnless { it.isFinished }?.timeouts ?: 0)
+        current[key(value)] = service
+        queue.add(service)
     }
 
     fun next(): Attempt<T>? {
@@ -62,33 +72,33 @@ internal class ResolutionQueue<T : Any>(private val key: (T) -> Any) {
         return active
     }
 
-    // An answer after the deadline still counts. It also means the platform's slot is free.
+    // An answer after the deadline still counts for the newest record. It also means the platform's slot is free.
     fun finished(attempt: Attempt<T>): Boolean {
         val service = attempt.service
-        val isCurrent = !service.isObsolete
+        val isWanted = isWanted(service)
         if (active?.service === service) active = null
         queue.remove(service)
-        service.isObsolete = true
+        service.isFinished = true
         blocked = null
-        return isCurrent
+        return isWanted
     }
 
     // A failure after the deadline only frees the slot. The service keeps its next turn.
     fun failed(attempt: Attempt<T>) {
-        if (release(attempt)) attempt.service.isObsolete = true
+        if (release(attempt)) attempt.service.isFinished = true
         blocked = null
     }
 
     fun timedOut(attempt: Attempt<T>): Boolean {
         if (!release(attempt)) return false
         attempt.service.timeouts++
-        if (!attempt.service.isObsolete) queue.add(attempt.service)
+        if (isWanted(attempt.service)) queue.add(attempt.service)
         return true
     }
 
     // Every service shares the busy slot. Hold them all until resume or a late answer.
     fun busy(attempt: Attempt<T>): Boolean {
-        if (!release(attempt) || attempt.service.isObsolete) return false
+        if (!release(attempt) || !isWanted(attempt.service)) return false
         attempt.service.busyReplies++
         queue.addFirst(attempt.service)
         blocked = attempt
@@ -99,28 +109,29 @@ internal class ResolutionQueue<T : Any>(private val key: (T) -> Any) {
         if (blocked === attempt) blocked = null
     }
 
-    fun lost(value: T) {
-        discard(value)
-        active?.let { if (key(it.value) == key(value)) it.service.isObsolete = true }
+    // After a change of Wi-Fi, the old network can report its loss once the new one has found the
+    // same Mac. Return whether the Mac is gone.
+    fun lost(value: T): Boolean {
+        val old = current[key(value)]
+        val networks = setOfNotNull(old?.run { network(this.value) }, network(value))
+        if (networks.size > 1) return false
+        queue.remove(old)
+        current.remove(key(value))
+        return true
     }
 
     fun reset() {
-        queue.forEach { it.isObsolete = true }
         queue.clear()
-        active?.run { service.isObsolete = true }
+        current.clear()
         blocked = null
     }
+
+    private fun isWanted(service: Service<T>) = !service.isFinished && current[key(service.value)] === service
 
     private fun release(attempt: Attempt<T>): Boolean {
         if (active !== attempt) return false
         active = null
         return true
-    }
-
-    // The platform can still answer a queued service that timed out earlier.
-    private fun discard(value: T) {
-        queue.filter { key(it.value) == key(value) }.forEach { it.isObsolete = true }
-        queue.removeAll { it.isObsolete }
     }
 }
 
@@ -132,7 +143,10 @@ internal class Discovery(private val context: Context) {
     private val results = MutableStateFlow<List<Mac>>(emptyList())
     val macs = results.asStateFlow()
     private var search: Scan? = null
-    private val queue = ResolutionQueue<NsdServiceInfo> { it.serviceName }
+    private val queue = ResolutionQueue<NsdServiceInfo>(
+        network = { if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) it.network else null },
+        key = { it.serviceName },
+    )
 
     fun active(enabled: Boolean) {
         main.post {
@@ -243,8 +257,7 @@ internal class Discovery(private val context: Context) {
 
         override fun onServiceLost(serviceInfo: NsdServiceInfo) {
             main.post {
-                if (search === this) {
-                    queue.lost(serviceInfo)
+                if (search === this && queue.lost(serviceInfo)) {
                     results.value = macs.value.filterNot { it.name == serviceInfo.serviceName }
                 }
             }

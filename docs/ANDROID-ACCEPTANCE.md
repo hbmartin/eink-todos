@@ -1,5 +1,25 @@
 # Android integration results
 
+## Recovery, navigation and test runner, 26 December 2026
+
+These changes cover drafts that lose their list, swipes and completions during an interrupted save, navigation under widgets and notifications, rediscovered Macs and the test runner itself. Each problem was first reproduced on Android `432c5ab`.
+
+| Device | Case | Result |
+| --- | --- | --- |
+| Android 17 emulator (API 37, software emulation) | `--case baseline` | Passed on `7a18fa5`: 19 tests and four restart phases. Time limits were five times longer because the emulator had no hardware acceleration. |
+| Android 17 emulator | Legacy, strict, live and offline with Swift fixtures | **Not run.** The build machine was not a Mac. |
+| BOOX Note Air4 C | All cases | **Not run.** The device was not available. |
+
+The baseline case uses no Mac. It opened real notification intents and widget row intents over **Work · Completed**, rotated the screen, returned from the background and pressed Back. It interrupted a save by making the directory sync fail, queued a tap from a bound widget, a notification action and a swipe, then stopped the app before and after **Retry local save**. The pending count stayed the same after repeated taps and another restart.
+
+Host checks: 36 Android unit tests, 38 shared library tests, five JVM peer tests and 14 Python runner tests passed. The debug and release builds, Detekt, three Semgrep rule tests, the source scan and the release check passed. Android lint reported four dependency updates and zero errors.
+
+Before release, run the full command on both devices and record each result here with both host revisions. The legacy host must still show **Update Todos-Mac**. The strict host must negotiate both features and complete the sync, bridge, revocation and restart cases. The [live checks](#open-release-checks) with the signed Mac app are separate.
+
+```sh
+scripts/android-interop.py --legacy /path/to/07875fc/todos-sync-host --current /path/to/main/todos-sync-host
+```
+
 ## Review follow-up, 26 December 2026
 
 Android `221be96` ran against Swift hosts [07875fc](https://github.com/hbmartin/Todos-Mac/commit/07875fce20b56ea31da1b6fcd4acdb1759161dc0) and [d00c98f](https://github.com/hbmartin/Todos-Mac/commit/d00c98f57df06e7667f0bcd0cc977011d117b2b6). Tests used the isolated sandbox package on a physical BOOX Note Air4 C (Android 13, API 33) and an Android 17 emulator (API 37), with ADB reverse forwarding to temporary Swift hosts.

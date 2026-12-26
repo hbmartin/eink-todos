@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Run the Android client against two real Swift fixtures over USB."""
+"""Run the Android tests on a USB device, including the client against two real Swift fixtures."""
 import argparse
 import json
 import os
+import re
 import selectors
 from contextlib import ExitStack
 from pathlib import Path
@@ -13,19 +14,52 @@ import time
 ROOT = Path(__file__).resolve().parent.parent
 PACKAGE = "me.haroldmartin.einktodos.sandbox"
 TEST = PACKAGE + ".test"
-CLASS = "me.haroldmartin.einktodos.SwiftHostTest"
-CASES = {
-    "legacy": "pairsAndRequiresMacUpgrade",
-    "strict": "pairsWithBothFeaturesAndExchangesEdits",
-    "live": "bridgeAndLiveRevocation",
-    "offline": "offlineRevocation",
-    "restart": "reopensRevokedWithDraft",
+SOURCE = "me.haroldmartin.einktodos."
+MODES = ("legacy", "baseline", "strict", "live", "offline")
+FIXTURE_TESTS = {
+    "legacy": "SwiftHostTest#pairsAndRequiresMacUpgrade",
+    "strict": "SwiftHostTest#pairsWithBothFeaturesAndExchangesEdits",
+    "live": "SwiftHostTest#bridgeAndLiveRevocation",
+    "offline": "SwiftHostTest#offlineRevocation",
+    "restart": "SwiftHostTest#reopensRevokedWithDraft",
 }
+# These have to pass without a Mac. Other tests in the same classes may be added at any time.
+BASELINE_TESTS = {
+    "LaunchTest#launchesToPairing",
+    "LaunchTest#recentsDoesNotReplayTheLastTap",
+    "LaunchTest#restoresNativeDocumentAndDoesNotToggleRepeatedCompletion",
+    "LaunchTest#retainedPageConsumesLaunchExtrasOnce",
+    "GroupedAlertsTest#groupTracksOnlyItsOutstandingDeadlines",
+    "GroupedAlertsTest#upgradeKeepsLegacyGroupUntilReplaced",
+    "NavigationTest#conflictingDraftAsksForAVersionBeforeItCanBeSaved",
+    "NavigationTest#quickAddReturnsToTheFilteredList",
+    "NavigationTest#repeatedWidgetTapsKeepEditsAndTheList",
+    "NavigationTest#rotationAndRecentsKeepTheOpenReminderAndTheList",
+    "NavigationTest#singleAndGroupedRemindersReturnToTheFilteredList",
+    "NavigationTest#widgetRecoveryNoticeOpensTheAppWithoutAnAdd",
+    "SavedActionsTest#actionsNeverReachAnotherDocument",
+    "SavedActionsTest#changeIsNotAcceptedUntilItIsRecorded",
+    "SavedActionsTest#clockChangeDoesNotEndAnotherUndoEarly",
+    "SavedActionsTest#failedRecoveryKeepsQueuedActionsForTheNextRetry",
+    "SavedActionsTest#swipeIsNotAcceptedUntilItsPairingIdIsSaved",
+    "SavedActionsTest#swipesKeepTheirUndoTimeWhenTheProcessStops",
+    "SavedActionsTest#unpairForgetsAcceptedActionsAndKeepsSavedEdits",
+}
+# One interrupted save. The app stops after each phase.
+RESTART_TESTS = {
+    "prepare": "ProcessRestartTest#prepare",
+    "interrupt": "ProcessRestartTest#interruptWithQueuedTaps",
+    "retry": "ProcessRestartTest#retryAfterRestart",
+    "finished": "ProcessRestartTest#nothingRepeatsAfterAnotherRestart",
+}
+# Status codes from androidx.test and the final Activity.RESULT_OK.
+STARTED, PASSED, FINISHED = 1, 0, -1
+OUTCOMES = {-1: "error", -2: "failed", -3: "ignored", -4: "skipped by an assumption"}
 
 
-def adb(*args, check=True, **kwargs):
+def adb(*args, check=True, timeout=90, **kwargs):
     result = subprocess.run(["adb", *args], check=check, capture_output=True, text=True,
-                            timeout=90, **kwargs)
+                            timeout=timeout, **kwargs)
     return result.stdout.strip()
 
 
@@ -101,45 +135,102 @@ def enable_tests():
         adb("shell", "pm", "enable", package)
 
 
-def baseline():
+def check_results(output, required):
+    """Every required test has to pass. Extra tests may pass, but nothing may fail, be skipped or stop early."""
+    fields, started, outcomes = {}, [], {}
+    expected = final = None
+    problems = []
+    for line in output.splitlines():
+        if match := re.fullmatch(r"INSTRUMENTATION_STATUS: (\w+)=(.*)", line):
+            fields[match[1]] = match[2]
+        elif match := re.fullmatch(r"INSTRUMENTATION_STATUS_CODE: (-?\d+)", line):
+            test = fields.get("class", "").removeprefix(SOURCE) + "#" + fields.get("test", "")
+            expected = fields.get("numtests", expected)
+            if int(match[1]) == STARTED:
+                started.append(test)
+            else:
+                outcomes.setdefault(test, []).append(int(match[1]))
+            fields = {}
+        elif match := re.fullmatch(r"INSTRUMENTATION_CODE: (-?\d+)", line):
+            final = int(match[1])
+        elif line.startswith(("INSTRUMENTATION_RESULT: shortMsg=", "INSTRUMENTATION_FAILED", "INSTRUMENTATION_ABORTED")):
+            problems.append(line)
+    for test, codes in outcomes.items():
+        problems += [f"{test} {OUTCOMES.get(code, code)}" for code in codes if code != PASSED]
+    problems += [f"{test} did not finish" for test in started if test not in outcomes]
+    problems += [f"{test} did not run" for test in sorted(set(required) - set(outcomes) - set(started))]
+    if str(len(outcomes)) != expected:
+        problems.append(f"{len(outcomes)} of {expected} tests reported a result")
+    if final != FINISHED:
+        problems.append("Instrumentation did not finish cleanly")
+    if problems:
+        raise RuntimeError("\n".join([*problems, "", output]))
+
+
+def run_tests(selection, required, *arguments, timeout=120, poll=lambda: None):
+    enable_tests()
+    with ExitStack() as stack:
+        # A full pipe would block the tests, so keep the output in a file.
+        output = stack.enter_context(tempfile.TemporaryFile("w+"))
+        test = subprocess.Popen([
+            "adb", "shell", "am", "instrument", "-w", "-r", *arguments,
+            "-e", "class", ",".join(SOURCE + name for name in selection),
+            TEST + "/androidx.test.runner.AndroidJUnitRunner",
+        ], stdout=output, stderr=subprocess.STDOUT)
+        stack.callback(stop, test)
+        deadline = time.monotonic() + timeout
+
+        def text():
+            output.seek(0)
+            return output.read()
+
+        while test.poll() is None:
+            if time.monotonic() > deadline:
+                raise TimeoutError(text())
+            poll()
+            time.sleep(.2)
+        if test.returncode:
+            raise RuntimeError(text())
+        check_results(text(), required)
+
+
+def reset(*permissions):
+    # Only our fresh test package is cleared.
     if adb("shell", "pm", "clear", PACKAGE) != "Success":
         raise RuntimeError("Sandbox reset failed")
-    if int(adb("shell", "getprop", "ro.build.version.sdk")) >= 33:
-        adb("shell", "pm", "grant", PACKAGE, "android.permission.POST_NOTIFICATIONS")
-    enable_tests()
-    names = ",".join("me.haroldmartin.einktodos." + case for case in ("LaunchTest", "GroupedAlertsTest"))
-    output = adb("shell", "am", "instrument", "-w", "-e", "class", names,
-                 TEST + "/androidx.test.runner.AndroidJUnitRunner")
-    if "OK (5 tests)" not in output or "ignored" in output.lower():
-        raise RuntimeError(output)
-    print("Passed launch, persistence and grouped alerts", flush=True)
+    api = int(adb("shell", "getprop", "ro.build.version.sdk"))
+    for permission, first in [("POST_NOTIFICATIONS", 33), ("ACCESS_LOCAL_NETWORK", 37)]:
+        if permission in permissions and api >= first:
+            adb("shell", "pm", "grant", PACKAGE, "android.permission." + permission)
+
+
+def baseline():
+    reset("POST_NOTIFICATIONS")
+    classes = sorted({test.partition("#")[0] for test in BASELINE_TESTS})
+    run_tests(classes, BASELINE_TESTS, timeout=600)
+    print("Passed launch, navigation, saved actions and grouped alerts", flush=True)
+    reset("POST_NOTIFICATIONS")
+    for phase, test in RESTART_TESTS.items():
+        run_tests([test], [test], "-e", "phase", phase)
+        adb("shell", "am", "force-stop", PACKAGE)
+    print("Passed interrupted save across restarts", flush=True)
 
 
 def instrument(mode, port, host, late_pin=False):
-    enable_tests()
     print(f"Running {mode} on port {port}", flush=True)
-    with ExitStack() as stack:
-        test = subprocess.Popen([
-            "adb", "shell", "am", "instrument", "-w", "-e", "fixture", mode,
-            "-e", "latePin", str(late_pin).lower(), "-e", "testPort", port,
-            "-e", "class", CLASS + "#" + CASES[mode],
-            TEST + "/androidx.test.runner.AndroidJUnitRunner",
-        ], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        stack.callback(stop, test)
-        deadline = time.monotonic() + (220 if late_pin else 120)
-        while test.poll() is None:
-            if time.monotonic() > deadline:
-                raise TimeoutError(mode)
-            if mode in ("live", "offline"):
-                action = adb("shell", "run-as", PACKAGE, "cat", "cache/host-action", check=False)
-                if action:
-                    control(host, action)
-                    adb("shell", "run-as", PACKAGE, "rm", "cache/host-action")
-            time.sleep(.2)
-        output = test.stdout.read()
-        if test.returncode or "OK (1 test)" not in output:
-            raise RuntimeError(output)
-        print(f"Passed {mode}", flush=True)
+
+    def poll():
+        if mode not in ("live", "offline"):
+            return
+        action = adb("shell", "run-as", PACKAGE, "cat", "cache/host-action", check=False)
+        if action:
+            control(host, action)
+            adb("shell", "run-as", PACKAGE, "rm", "cache/host-action")
+
+    test = FIXTURE_TESTS[mode]
+    run_tests([test], [test], "-e", "fixture", mode, "-e", "latePin", str(late_pin).lower(),
+              "-e", "testPort", port, timeout=220 if late_pin else 120, poll=poll)
+    print(f"Passed {mode}", flush=True)
 
 
 def fixture(mode, path, late_pin):
@@ -162,14 +253,8 @@ def fixture(mode, path, late_pin):
         tcp = "tcp:" + port
         adb("reverse", "--no-rebind", tcp, tcp)
         stack.callback(adb, "reverse", "--remove", tcp, check=False)
-        # Only our fresh test package is cleared. Never pass a PIN on the command line.
-        if adb("shell", "pm", "clear", PACKAGE) != "Success":
-            raise RuntimeError("Sandbox reset failed")
-        api = int(adb("shell", "getprop", "ro.build.version.sdk"))
-        if api >= 33 and mode == "live":
-            adb("shell", "pm", "grant", PACKAGE, "android.permission.POST_NOTIFICATIONS")
-        if api >= 37:
-            adb("shell", "pm", "grant", PACKAGE, "android.permission.ACCESS_LOCAL_NETWORK")
+        reset("ACCESS_LOCAL_NETWORK", *(["POST_NOTIFICATIONS"] if mode == "live" else []))
+        # Never pass a PIN on the command line.
         adb("shell", "-T", f"run-as {PACKAGE} sh -c 'mkdir -p cache && cat > cache/test-pin'",
             input=(directory / "pin").read_text())
         instrument(mode, port, host, late_pin and mode == "strict")
@@ -180,11 +265,16 @@ def fixture(mode, path, late_pin):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--legacy", type=executable, required=True, help="07875fc todos-sync-host")
-    parser.add_argument("--current", type=executable, required=True, help="main todos-sync-host")
-    parser.add_argument("--case", choices=list(CASES)[:-1], action="append")
+    parser.add_argument("--legacy", type=executable, help="07875fc todos-sync-host")
+    parser.add_argument("--current", type=executable, help="main todos-sync-host")
+    parser.add_argument("--case", choices=MODES, action="append",
+                        help="Run only this case. The baseline case needs no Swift fixture.")
     parser.add_argument("--late-pin", action="store_true", help="Wait 95s in the Android pairing form")
     args = parser.parse_args()
+    modes = args.case or MODES
+    hosts = {mode: args.legacy if mode == "legacy" else args.current for mode in modes if mode != "baseline"}
+    if None in hosts.values():
+        parser.error("Give both fixtures with --legacy and --current, or select cases that need only one")
     model = adb("shell", "getprop", "ro.product.model")
     print("Android device", model, flush=True)
     for package in (PACKAGE, TEST):
@@ -198,7 +288,7 @@ def main():
             apk = ROOT / "app/build/outputs/apk" / path
             if json.loads(apk.with_name("output-metadata.json").read_text())["applicationId"] != package:
                 raise RuntimeError("APK is not the isolated test build")
-            if "Success" not in adb("install", str(apk)):
+            if "Success" not in adb("install", str(apk), timeout=600):
                 raise RuntimeError("Installation failed")
             stack.callback(adb, "uninstall", package, check=False)
         # Wait for the BOOX post-install freezer before enabling either
@@ -209,10 +299,11 @@ def main():
                 if len(adb("shell", "pm", "list", "packages", "-d", PACKAGE).splitlines()) == 2:
                     break
                 time.sleep(.25)
-        for mode in args.case or list(CASES)[:-1]:
-            fixture(mode, args.legacy if mode == "legacy" else args.current, args.late_pin)
-            if mode == "legacy" and not args.case:
+        for mode in modes:
+            if mode == "baseline":
                 baseline()
+            else:
+                fixture(mode, hosts[mode], args.late_pin)
 
 
 if __name__ == "__main__":

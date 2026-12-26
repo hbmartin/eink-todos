@@ -1,5 +1,6 @@
 package me.haroldmartin.einktodos
 
+import android.annotation.SuppressLint
 import android.app.Application
 import android.content.Context
 import android.net.ConnectivityManager
@@ -21,6 +22,8 @@ import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
+import me.haroldmartin.todos.sync.ActionJournal
+import me.haroldmartin.todos.sync.Change
 import me.haroldmartin.todos.sync.EditSession
 import me.haroldmartin.todos.sync.HostEvent
 import me.haroldmartin.todos.sync.LocalState
@@ -31,6 +34,8 @@ import me.haroldmartin.todos.sync.TodoItem
 import me.haroldmartin.todos.sync.endpoint
 import me.haroldmartin.todos.sync.pairWithPin
 import java.net.URI
+import java.nio.file.Path
+import java.util.UUID
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -47,13 +52,21 @@ import kotlinx.coroutines.withTimeoutOrNull
 internal val Context.todos get() = checkNotNull(applicationContext as? TodosApplication).repository
 
 class TodosApplication : Application() {
-    internal val repository by lazy { TodoRepository(this) }
+    private val main by lazy { TodoRepository(this) }
+
+    /** Device tests use a repository whose storage and clock they control. */
+    @Suppress("AvoidVarsExceptWithDelegate")
+    internal var testRepository: TodoRepository? = null
+    internal val repository get() = testRepository ?: main
 
     override fun onCreate() {
         super.onCreate()
         ProcessLifecycleOwner.get().lifecycle.addObserver(repository)
     }
 }
+
+/** A swiped todo. Its row stays hidden after the Undo time, until the deletion is saved. */
+internal data class Removal(val todo: TodoItem, val isUndoable: Boolean)
 
 internal data class ScreenState(
     val isReady: Boolean = false,
@@ -69,7 +82,7 @@ internal data class ScreenState(
     val isAccessMissing: Boolean = false,
     val isSaveBlocked: Boolean = false,
     val problem: String? = null,
-    val removing: List<TodoItem> = emptyList(),
+    val removing: List<Removal> = emptyList(),
 ) {
     val isStopped get() = event in setOf(HostEvent.REVOKED, HostEvent.UPDATE_MAC, HostEvent.REJECTED)
     val items get() = local.snapshot.items.filter { todo -> local.snapshot.lists.any { it.id == todo.listId } }
@@ -112,13 +125,25 @@ private val connected by lazy {
 
 private const val FP_LENGTH = 12
 private const val REVOKED = "revoked"
+private const val PAIRING_ID = "pairing-id"
+
+/** Device tests replace these to interrupt a save or move the clock. */
+@Suppress("AvoidMutableCollections") // java.nio.file.Path
+internal data class Storage(
+    val now: () -> Long = System::currentTimeMillis,
+    val replica: (Path) -> Replica = { Replica(it) },
+    val journal: (Path, Pairing, String) -> ActionJournal = { file, pair, id ->
+        ActionJournal(file, pair.document.toString(), id)
+    },
+)
 
 // Only the serial dispatcher mutates this process-wide owner of the native document.
 @Suppress("AvoidVarsExceptWithDelegate", "TooManyFunctions")
 internal class TodoRepository(
     private val app: Application,
     dispatcher: CoroutineDispatcher = Dispatchers.IO,
-) : DefaultLifecycleObserver {
+    private val storage: Storage = Storage(),
+) : DefaultLifecycleObserver, TodoStore {
     private val io = dispatcher.limitedParallelism(1)
     private val scope = CoroutineScope(SupervisorJob() + io)
     private val preferences = app.getSharedPreferences("sync", Context.MODE_PRIVATE)
@@ -131,12 +156,17 @@ internal class TodoRepository(
     private val alerts = Alerts(app)
     private var pairing: Pairing? = null
     private var replica: Replica? = null
+    private var journal: ActionJournal? = null
     private var session: NetworkSession? = null
     private var generation = 0L
     private var isForeground = false
 
+    // The Undo timer of each accepted swipe, and the swipes whose time is over but not yet applied.
     @Suppress("AvoidMutableCollections")
     private val removals = mutableMapOf<String, kotlinx.coroutines.Job>()
+
+    @Suppress("AvoidMutableCollections")
+    private val expired = mutableSetOf<String>()
     private var workers = 0
     private val isActive get() = isForeground || workers > 0
 
@@ -175,11 +205,17 @@ internal class TodoRepository(
 
     @Suppress("AvoidMutableCollections") // java.nio.file.Path
     private fun open(pair: Pairing) {
-        val local = Replica(path(pair, "local"))
+        val actions = storage.journal(app.noBackupFilesDir.resolve("actions").toPath(), pair, pairingId())
+        val local = storage.replica(path(pair, "local"))
         disconnect()
         replica?.close()
         pairing = pair
         replica = local
+        journal = actions
+        // Opening the replica verified the visible checkpoint. Finish what the app had already accepted.
+        val opened = local.state
+        expired.addAll(actions.expired(storage.now()) - removals.keys)
+        val isSettled = runCatching { replay(local) }.isSuccess
         update {
             copy(
                 isPaired = true,
@@ -188,11 +224,11 @@ internal class TodoRepository(
                 vpn = preferences.getString("vpn", "").orEmpty(),
                 event = if (preferences.getBoolean(REVOKED, false)) HostEvent.REVOKED else HostEvent.OFFLINE,
                 hasWarning = preferences.getBoolean("warning", false),
-                // The new replica reopened the visible checkpoint, so nothing awaits recovery.
-                isSaveBlocked = false,
+                isSaveBlocked = !isSettled,
                 problem = null,
             )
         }
+        watchRemovals()
         if (state.value.event == HostEvent.REVOKED) {
             cancelSyncWork()
         } else {
@@ -202,9 +238,21 @@ internal class TodoRepository(
                 .build()
             work.enqueueUniquePeriodicWork(PERIODIC, ExistingPeriodicWorkPolicy.UPDATE, periodic)
         }
-        if (local.state.initialized) refreshSurfaces()
+        when {
+            isSettled && local.state !== opened -> publishSave(local)
+            local.state.initialized -> refreshSurfaces()
+        }
         if (isActive) reconnect()
     }
+
+    // Accepted actions belong to one pairing. A new pairing for the same document gets a new ID.
+    private fun pairingId() = preferences.getString(PAIRING_ID, null)
+        ?: UUID.randomUUID().toString().also { preferences.edit(commit = true) { putString(PAIRING_ID, it) } }
+
+    // A failed write leaves the new value in memory. Committing it again writes only what the disk still lacks.
+    // The KTX function drops the result.
+    @SuppressLint("UseKtx")
+    private fun isPairingIdSaved() = preferences.edit().putString(PAIRING_ID, pairingId()).commit()
 
     override fun onStart(owner: LifecycleOwner) {
         scope.launch {
@@ -316,6 +364,10 @@ internal class TodoRepository(
         runCatching { alerts.refresh(state.value) }.onFailure {
             update { copy(problem = "Could not schedule alerts. Check notification permissions.") }
         }
+        refreshWidgets()
+    }
+
+    private fun refreshWidgets() {
         scope.launch {
             try {
                 TodosWidget().updateAll(app)
@@ -333,7 +385,10 @@ internal class TodoRepository(
                 val pair = Pairing(pairWithPin(address.trim(), Build.MODEL, pin))
                 require(pairing == null || pairing?.document == pair.document)
                 store.write(pair)
-                preferences.edit { remove(REVOKED).remove("last") }
+                preferences.edit {
+                    remove(REVOKED).remove("last")
+                    if (pairing == null) remove(PAIRING_ID)
+                }
                 open(pair)
             }.onFailure {
                 update { copy(problem = "Pairing failed. Check the Mac address and request a fresh PIN.") }
@@ -346,8 +401,10 @@ internal class TodoRepository(
         scope.launch {
             disconnect()
             cancelSyncWork()
-            removals.values.forEach { it.cancel() }
-            removals.clear()
+            // Forget accepted actions first. They must not return with a later pairing.
+            journal?.clear()
+            journal = null
+            watchRemovals()
             alerts.clear()
             store.forget()
             replica?.close()
@@ -381,44 +438,90 @@ internal class TodoRepository(
         runCatching { checkNotNull(replica).edit(item) }.getOrNull()
     }
 
-    suspend fun save(editor: EditSession, value: TodoItem) = mutate(waitForRecovery = true) { save(editor, value) }
+    /** Open a todo by ID, including one that waits under Needs a list. */
+    suspend fun open(id: String) = withContext(io) { runCatching { replica?.open(id) }.getOrNull() }
 
-    // Widget and notification taps must return promptly, so finish them after recovery.
+    override suspend fun resume(editor: EditSession) = withContext(io) {
+        runCatching { replica?.resume(editor) }.getOrNull()
+    }
+
+    override suspend fun save(editor: EditSession, value: TodoItem) =
+        mutate(waitForRecovery = true) { save(editor, value) }
+
+    // Widget and notification taps must return promptly. Record them to finish after recovery.
     suspend fun complete(id: String, done: Boolean): Boolean = withContext(io) {
         if (state.value.isSaveBlocked) {
-            scope.launch {
-                awaitRecovery()
-                mutate { complete(id, done) }
+            accept("Could not record the change. Check device storage and tap the todo again.") {
+                record(id, if (done) Change.COMPLETE else Change.REOPEN)
             }
-            false
         } else {
             mutate { complete(id, done) }
         }
     }
 
     fun remove(todo: TodoItem) {
+        val deadline = storage.now() + UNDO_MS
         scope.launch {
-            if (todo.id in removals) return@launch
-            update { copy(removing = removing + todo) }
-            removals[todo.id] = scope.launch {
-                delay(UNDO_MS)
-                awaitRecovery()
-                if (state.value.items.any { it.id == todo.id }) mutate { delete(todo.id) }
-                finishRemoval(todo.id)
+            accept("Could not remove “${todo.title}”. Check device storage and swipe again.") {
+                record(todo.id, Change.DELETE, deadline)
             }
         }
     }
 
-    private fun finishRemoval(id: String) {
-        removals.remove(id)
-        update { copy(removing = removing.filterNot { it.id == id }) }
-    }
-
     fun undo(id: String) {
         scope.launch {
-            removals[id]?.cancel()
-            finishRemoval(id)
+            val swipe = journal?.run { actions.find { it.todo == id && it.change == Change.DELETE } }
+            if (swipe == null || swipe.id in expired) return@launch
+            accept("Could not undo. Check device storage and tap Undo again.") { retire(swipe.id) }
         }
+    }
+
+    // Report a change as accepted only once the journal holds it under an ID that the next start will find.
+    private fun accept(problem: String, change: ActionJournal.() -> Unit): Boolean {
+        val actions = journal ?: return false
+        return runCatching {
+            if (!isPairingIdSaved()) throw java.io.IOException("Could not save the pairing ID")
+            actions.change()
+        }
+            .onSuccess { watchRemovals() }
+            .onFailure { update { copy(problem = problem) } }
+            .isSuccess
+    }
+
+    // Offer Undo for the time that each swipe has left, including after a restart.
+    private fun watchRemovals() {
+        val swipes = journal?.actions.orEmpty().filter { it.change == Change.DELETE }
+        val ids = swipes.map { it.id }.toSet()
+        (removals.keys - ids).forEach { removals.remove(it)?.cancel() }
+        expired.retainAll(ids)
+        for (swipe in swipes.filter { it.id !in removals }) {
+            val left = (swipe.deadline ?: 0) - storage.now()
+            removals[swipe.id] = scope.launch {
+                delay(left.coerceIn(0, UNDO_MS))
+                expired.add(swipe.id)
+                settle()
+            }
+        }
+        val local = replica?.state ?: LocalState()
+        val todos = (local.drafts.orphaned + local.snapshot.items).associateBy { it.id }
+        update {
+            copy(removing = swipes.mapNotNull { todos[it.todo]?.let { todo -> Removal(todo, it.id !in expired) } })
+        }
+    }
+
+    private fun settle() {
+        val local = replica ?: return
+        val before = local.state
+        if (!state.value.isSaveBlocked) {
+            runCatching { replay(local) }
+                .onSuccess { if (local.state !== before) publishSave(local) }
+                .onFailure { pauseForRecovery() }
+        }
+        watchRemovals()
+    }
+
+    private fun replay(local: Replica) {
+        journal?.replay(local, expired)
     }
 
     private suspend fun awaitRecovery() {
@@ -428,14 +531,20 @@ internal class TodoRepository(
     private fun pauseForRecovery() {
         disconnect()
         update { copy(isSaveBlocked = true, problem = null) }
+        refreshWidgets()
     }
 
+    // Finish accepted actions before an edit or the Mac can change the same todos.
     fun retryLocalSave() {
         scope.launch {
             val local = replica ?: return@launch
-            if (!local.needsRecovery) return@launch
-            runCatching { local.retryCheckpoint() }.onSuccess {
+            if (!state.value.isSaveBlocked) return@launch
+            runCatching {
+                if (local.needsRecovery) local.retryCheckpoint()
+                replay(local)
+            }.onSuccess {
                 publishSave(local)
+                watchRemovals()
                 if (isActive) reconnect()
             }.onFailure {
                 update { copy(problem = "Still unable to save. Check device storage and retry.") }
@@ -463,7 +572,7 @@ internal class TodoRepository(
         action: Replica.() -> Unit,
     ): Boolean = withContext(io) {
         val local = replica ?: return@withContext false
-        if (local.needsRecovery) return@withContext false
+        if (state.value.isSaveBlocked || local.needsRecovery) return@withContext false
         runCatching { local.action() }.fold(
             onSuccess = {
                 if (state.value.local !== local.state) publishSave(local)
