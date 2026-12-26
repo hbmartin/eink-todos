@@ -17,10 +17,14 @@ fun mergeText(start: String, mine: String, theirs: String): String? {
     val base = words(start)
     val local = changes(base, words(mine))
     val remote = changes(base, words(theirs)) - local.toSet()
-    if (local.any { change -> remote.any { !change.isIndependentOf(it) } }) return null
+    val included = mutableSetOf<TextChange>()
+    for (left in local) for (right in remote) {
+        if (!left.isIndependentOf(right)) return null
+        if (!left.checkEdge(right, included) || !right.checkEdge(left, included)) return null
+    }
     var copied = 0
     return buildString {
-        for (change in (local + remote).sortedWith(compareBy({ it.from }, { it.end }))) {
+        for (change in (local + remote - included).sortedWith(compareBy({ it.from }, { it.end }))) {
             base.subList(copied, change.from).forEach(::append)
             change.text.forEach(::append)
             copied = change.end
@@ -38,6 +42,26 @@ private data class TextChange(val from: Int, val removed: Int, val text: List<St
     private val isInsertion get() = removed == 0
 
     fun isIndependentOf(other: TextChange) = isBefore(other) || other.isBefore(this)
+
+    // "milk" -> "bread today" is one replacement. A concurrent " today"
+    // is already there. A different suffix has no agreed order. An ordinary
+    // one-word substitution ("milk" -> "bread") still combines with additions.
+    fun checkEdge(replacement: TextChange, included: MutableSet<TextChange>): Boolean {
+        if (!isInsertion || replacement.isInsertion || replacement.text.size <= replacement.removed) return true
+        val matches = when {
+            from == replacement.end -> replacement.text.takeLast(text.size) == text
+            from + slack == replacement.from -> {
+                // An insertion normalized across a space must be compared in
+                // the orientation it has at the rightmost equivalent position.
+                val rotation = slack % text.size
+                replacement.text.take(text.size) == text.drop(rotation) + text.take(rotation)
+            }
+            else -> return true
+        }
+        if (!matches || replacement.text.size <= text.size) return false
+        included.add(this)
+        return true
+    }
 
     private fun isBefore(other: TextChange): Boolean {
         // Two insertions at one point have no natural order.
