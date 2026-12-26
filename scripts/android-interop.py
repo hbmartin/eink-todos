@@ -54,6 +54,7 @@ BASELINE_TESTS = {
     "SavedActionsTest#failedRecoveryKeepsQueuedActionsForTheNextRetry",
     "SavedActionsTest#failedUndoStopsOfferingRetryWhenTheSwipeExpires",
     "SavedActionsTest#macCompletionRetiresOnlyApplicableWarnings",
+    "SavedActionsTest#missingJournalDuringCheckpointRetryPreservesTheQueue",
     "SavedActionsTest#partialReplayRebuildsTimersEvenAfterAnotherFailure",
     "SavedActionsTest#previouslyConfirmedQueueAcceptsTapsDuringDirectoryFailure",
     "SavedActionsTest#restartConfirmsCheckpointEvenBeforeAnyActionIsDue",

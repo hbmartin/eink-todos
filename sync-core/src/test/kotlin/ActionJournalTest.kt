@@ -718,4 +718,26 @@ class ActionJournalTest {
         confirmed.retire(next.id)
         assertTrue(offline().apply { confirm() }.actions.isEmpty())
     }
+
+    @Test fun onlyRetryCanRestoreAVanishedJournalWithoutTheCanceledSwipeOrOldProof() {
+        val actions = journal()
+        actions.confirm()
+        val milk = actions.record("milk", Change.DELETE, now)
+        val tea = actions.record("tea", Change.DELETE, now + 5_000)
+        val eggs = actions.record("eggs", Change.COMPLETE)
+        Files.delete(file)
+        assertFailsWith<IOException> { actions.undo(milk) }
+        assertTrue(actions.uncertain && Files.notExists(file))
+        assertFailsWith<IOException> { actions.record("tea", Change.COMPLETE) }
+        actions.restoreMissing(milk)
+        assertFailsWith<IOException> { offline().confirm() }
+        val reopened = journal()
+        reopened.confirm()
+        assertEquals(listOf(tea, eggs), reopened.actions)
+        assertTrue(reopened.expired(now).isEmpty())
+        reopened.undo(tea)
+        // A late Retry must never overwrite a file that has returned.
+        actions.restoreMissing(milk)
+        assertEquals(listOf(eggs), journal().actions)
+    }
 }

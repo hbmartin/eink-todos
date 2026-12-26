@@ -692,10 +692,19 @@ internal class TodoRepository(
         }
     }
 
+    private fun retryActions(selected: Set<String>?): ActionJournal {
+        if (state.value.pause == SavePause.CHECKPOINT) return checkNotNull(journal)
+        if (selected == null) {
+            journal?.restoreMissing(uncertainUndo)
+        } else {
+            checkNotNull(journal).recover(selected)
+        }
+        return loadActions()
+    }
+
     private fun recover(local: Replica, selected: Set<String>? = null) {
         runCatching {
-            if (selected != null) checkNotNull(journal).recover(selected)
-            val actions = if (state.value.pause == SavePause.CHECKPOINT) checkNotNull(journal) else loadActions()
+            val actions = retryActions(selected)
             if (local.needsRecovery) local.retryCheckpoint()
             if (actions.needsReview) {
                 if (local.state.initialized) local.confirm()

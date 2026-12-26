@@ -160,6 +160,10 @@ internal class Sandbox : AutoCloseable {
         app.testRepository = null
     }
 
+    // A failed cleanup can leave the state unchanged. Wait for the serial
+    // worker to finish before removing the test obstruction.
+    fun awaitStorage() = runBlocking { withContext(checkNotNull(process)) { Unit } }
+
     fun await(predicate: (ScreenState) -> Boolean): ScreenState = runBlocking {
         try {
             withTimeout(30_000) { repository.state.first(predicate) }

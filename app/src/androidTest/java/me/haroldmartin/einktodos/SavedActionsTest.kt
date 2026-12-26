@@ -620,4 +620,25 @@ class SavedActionsTest {
         assertFalse(isCompleted(tea))
         assertEquals(0, phone.state.local.pending)
     }
+
+    @Test fun missingJournalDuringCheckpointRetryPreservesTheQueue() {
+        val milk = phone.add("Milk")
+        val tea = phone.add("Tea")
+        phone.install()
+        phone.start()
+        phone.interruptSave("Bread")
+        for (todo in listOf(milk, tea)) assertTrue(runBlocking { phone.repository.complete(todo.id, true) })
+        assertTrue(phone.actions.delete())
+        phone.isCheckpointBroken = false
+        phone.repository.retryLocalSave()
+        val failed = phone.await { it.message?.startsWith("Still unable") == true }
+        assertEquals(SavePause.JOURNAL, failed.pause)
+        assertFalse(phone.actions.exists())
+        retry()
+        repeat(2) {
+            assertTrue(isCompleted(milk) && isCompleted(tea))
+            assertEquals(3, phone.state.local.pending)
+            phone.start()
+        }
+    }
 }

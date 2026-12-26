@@ -37,6 +37,8 @@ After confirming the journal file, its directory and the saved pairing ID, appen
 
 If only the journal directory check fails, require a readable, undamaged file with matching proof. Check that file again before accepting a completion or Undo, including a duplicate tap. Flush new actions in place without creating a file. Keep replay, editing and sync paused until Retry confirms the directory. A failed file check, missing proof or unresolved cancellation blocks new completions.
 
+If an existing journal vanishes before an append or retirement, stop using that handle. Only an explicit Retry can rebuild the missing file from the accepted actions still in memory. Omit any known Undo and preserve the original swipe deadlines. Never overwrite a file that has reappeared. Confirm the replacement independently. A process restart cannot restore records that are absent from disk.
+
 When the queue empties, retain a leading confirmation record. In a migrated file, proof may follow older actions. Keep all later cancellations until the empty queue can be confirmed, truncated and marked again. A queue with only proof has no pending changes.
 
 ### Journal integrity and review
