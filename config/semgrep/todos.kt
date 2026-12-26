@@ -11,3 +11,19 @@ fun main(args: Array<String>) {
     // ruleid: checkpoint-outside-writer
     Files.move(tmp, file, ATOMIC_MOVE)
 }
+
+class Checkpoint {
+    private var uncertain = false
+
+    fun unsafeRetry() {
+        // ruleid: checkpoint-recovery-barrier
+        uncertain = false
+    }
+
+    fun confirmReplacement(reopen: () -> Unit) {
+        syncDirectory(directory)
+        reopen()
+        // ok: checkpoint-recovery-barrier
+        uncertain = false
+    }
+}

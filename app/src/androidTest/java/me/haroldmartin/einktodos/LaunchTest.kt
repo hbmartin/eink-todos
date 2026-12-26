@@ -33,20 +33,27 @@ class LaunchTest {
     fun retainedPageConsumesLaunchExtrasOnce() {
         val browser = BrowserModel()
         val missed = Intent().putExtra(MISSED, arrayOf("a"))
-        val page = browser.page(missed, 1)
+        browser.receive(missed)
+        browser.show(checkNotNull(browser.pending), 1, null)
+        val page = browser.page(1)
         assertEquals(MISSED, page.listId)
         assertEquals(false, missed.hasExtra(MISSED))
         page.filter = Filter.ALL
         page.select("home")
-        assertEquals(Filter.ALL, browser.page(Intent(), 1).filter)
-        assertEquals("home", browser.page(Intent(), 1).listId)
+        browser.receive(missed)
+        assertEquals(null, browser.pending)
+        assertEquals(Filter.ALL, browser.page(1).filter)
+        assertEquals("home", browser.page(1).listId)
         page.open(me.haroldmartin.todos.sync.EditSession(TodoItem("a", "home", "Call"), null))
-        assertEquals(null, browser.page(Intent(), 2).editor)
+        assertEquals(null, browser.page(2).editor)
 
         val quick = Intent().putExtra(QUICK_ADD, "home")
         val widget = BrowserModel()
-        widget.page(quick, 1)
-        assertEquals(true, widget.page(Intent(), 1).isQuickAdd)
+        widget.receive(quick)
+        assertEquals(false, quick.hasExtra(QUICK_ADD))
+        val session = me.haroldmartin.todos.sync.EditSession(TodoItem("", "home", ""), null)
+        widget.show(checkNotNull(widget.pending), 1, session)
+        assertEquals(true, widget.page(1).isQuickAdd)
     }
 
     @Test

@@ -33,6 +33,40 @@ class DialerTest {
 
     private fun expect(event: HostEvent) = assertEquals(event, events.poll(6, SECONDS))
 
+    @Test fun dialerShutdownClosesWinnerExactlyOnceEvenBeforeAttachment() {
+        server().use { mac ->
+            for (attachFirst in listOf(true, false)) {
+                mac.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {})
+                    .addHeader("X-Todos-Features", FEATURES))
+                val dialer = HostDialer(pairing(), { listOf(address(mac)) }) { event, _ -> events.offer(event) }
+                val transport = dialer.connect().get(6, SECONDS)
+                expect(HostEvent.CONNECTED)
+                val closed = java.util.concurrent.atomic.AtomicInteger()
+                fun attach() = transport.connect({}, { closed.incrementAndGet() })
+                if (attachFirst) attach()
+                dialer.close()
+                if (!attachFirst) attach()
+                dialer.close()
+                assertEquals(1, closed.get())
+                assertTrue(transport.send(byteArrayOf()).isCompletedExceptionally)
+                assertTrue(events.isEmpty())
+            }
+        }
+    }
+
+    @Test fun shutdownCancelsPendingAttempts() {
+        server().use { mac ->
+            mac.enqueue(MockResponse().setSocketPolicy(okhttp3.mockwebserver.SocketPolicy.NO_RESPONSE))
+            val dialer = HostDialer(pairing(), { listOf(address(mac)) }) { event, _ -> events.offer(event) }
+            val future = dialer.connect()
+            assertNotNull(mac.takeRequest(6, SECONDS))
+            dialer.close()
+            assertTrue(future.isCompletedExceptionally)
+            assertTrue(dialer.connect().isCompletedExceptionally)
+            assertTrue(events.isEmpty())
+        }
+    }
+
     @Test fun slowerCompatibleCandidateWins() {
         server().use { bad ->
             server().use { good ->

@@ -18,7 +18,7 @@ fun schedule(
         val deadline = date.deadline(zone) ?: continue
         val key = item.id + "/" + date.encode()
         // Older clients recorded UTC and GMT under the floating wall time.
-        val legacyAlert = (date.zone == "UTC" || date.zone == "GMT") &&
+        val legacyAlert = deadline <= now && (date.zone == "UTC" || date.zone == "GMT") &&
             delivered != null && item.id + "/" + date.copy(zone = null).encode() in delivered
         if (legacyAlert || (delivered != null && key in delivered)) {
             seen.add(key)

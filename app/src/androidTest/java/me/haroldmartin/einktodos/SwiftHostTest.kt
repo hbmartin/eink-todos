@@ -1,9 +1,13 @@
 package me.haroldmartin.einktodos
 
+import android.app.ActivityOptions
+import android.app.NotificationManager
 import android.content.Intent
+import android.os.Build
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextInput
@@ -11,6 +15,7 @@ import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.work.WorkManager
+import me.haroldmartin.todos.sync.DueDate
 import me.haroldmartin.todos.sync.HostEvent
 import me.haroldmartin.todos.sync.NetworkSession
 import me.haroldmartin.todos.sync.Pairing
@@ -23,6 +28,8 @@ import org.junit.Assume.assumeTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
+import java.time.LocalDate
+import java.time.LocalTime
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.async
@@ -79,8 +86,9 @@ class SwiftHostTest {
         }
     }
 
-    private fun launch(quickAdd: String? = null): ActivityScenario<MainActivity> {
-        val intent = Intent(target, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    private fun launch(quickAdd: String? = null, identifier: String? = null): ActivityScenario<MainActivity> {
+        val intent = Intent(target, MainActivity::class.java).setIdentifier(identifier)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         if (quickAdd != null) intent.putExtra(QUICK_ADD, quickAdd)
         return ActivityScenario.launch(intent)
     }
@@ -115,6 +123,10 @@ class SwiftHostTest {
             compose.onAllNodes(hasSetTextAction())[0].performTextInput(" draft")
             compose.onNodeWithText("Priority · NONE").performClick()
             compose.onNodeWithText("Settings").performClick()
+            compose.onAllNodes(hasSetTextAction())[0].performTextInput("studio-mac:47322")
+            activity.recreate()
+            compose.onNodeWithText("studio-mac:47322").assertIsDisplayed()
+            assertEquals("", repository.state.value.vpn)
             compose.onNodeWithText("Back").performClick()
             activity.recreate()
             compose.onNodeWithText("draft", substring = true).assertIsDisplayed()
@@ -130,11 +142,22 @@ class SwiftHostTest {
             assertEquals(address, PairStore(target).read()?.remembered?.authority)
         }
         val list = repository.state.value.local.snapshot.lists.single().id
-        launch(list).use { activity ->
+        val item = repository.state.value.items.single()
+        // ActivityScenario tracks lifecycle events by the original intent's filter identity.
+        launch(list, item.id).use { activity ->
             compose.waitUntil(5_000) { compose.onAllNodes(hasSetTextAction()).fetchSemanticsNodes().isNotEmpty() }
             compose.onAllNodes(hasSetTextAction())[0].performTextInput("widget draft")
             activity.recreate()
             compose.onNodeWithText("widget draft").assertIsDisplayed()
+            repeat(2) {
+                val open = Intent(target, MainActivity::class.java).setIdentifier(item.id)
+                    .putExtra(OPEN_ITEM, item.id).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                target.startActivity(open)
+                compose.waitUntil(5_000) { compose.onAllNodes(hasSetTextAction()).fetchSemanticsNodes().size == 2 }
+                compose.onNodeWithText(item.title).assertIsDisplayed()
+                activity.onActivity { it.onBackPressedDispatcher.onBackPressed() }
+                compose.onNodeWithText("widget draft").assertIsDisplayed()
+            }
         }
     }
 
@@ -151,6 +174,50 @@ class SwiftHostTest {
         val item = TodoItem("", repository.state.value.local.snapshot.lists.single().id, title)
         assertTrue(repository.save(checkNotNull(repository.edit(item)), item))
         repository.state.value.items.single { it.title == title }
+    }
+
+    // Post real sandbox notifications without changing the shared deadlines.
+    private fun openMissedGroups(first: TodoItem, second: TodoItem) {
+        val service = target.getSystemService(NotificationManager::class.java)
+        val alerts = Alerts(target)
+        val state = repository.state.value
+        val seed = state.items.single { it.title == "Swift seed" }
+        val options = ActivityOptions.makeBasic()
+        if (Build.VERSION.SDK_INT >= 36) {
+            options.setPendingIntentBackgroundActivityStartMode(ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOW_IF_VISIBLE)
+        } else if (Build.VERSION.SDK_INT >= 34) {
+            @Suppress("DEPRECATION")
+            options.setPendingIntentBackgroundActivityStartMode(ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED)
+        }
+        fun tap(daysAgo: Long, vararg items: TodoItem) {
+            val due = DueDate(LocalDate.now().minusDays(daysAgo), LocalTime.NOON)
+            val snapshot = state.local.snapshot.copy(items = items.map { it.copy(due = due) })
+            alerts.refresh(state.copy(local = state.local.copy(snapshot = snapshot)))
+            val keys = items.map { it.id + "/" + due.encode() }.toSet()
+            val notice = runBlocking {
+                withTimeout(5_000) {
+                    while (true) {
+                        val group = service.activeNotifications.singleOrNull { it.tag == MISSED }?.notification
+                        if (group != null && group.extras.getStringArray(MISSED)?.toSet() == keys) break
+                        delay(50)
+                    }
+                    service.activeNotifications.single { it.tag == MISSED }.notification
+                }
+            }
+            notice.contentIntent.send(target, 0, null, null, null, null, options.toBundle())
+        }
+        fun visible(text: String) = compose.onAllNodesWithText(text).fetchSemanticsNodes().isNotEmpty()
+        try {
+            tap(2, seed, first)
+            compose.waitUntil(5_000) { visible("Missed reminders ▾") && visible(seed.title) }
+            tap(1, first, second)
+            compose.waitUntil(5_000) { visible(second.title) && !visible(seed.title) }
+            tap(1, second)
+            compose.waitUntil(5_000) { visible("Todo details") && visible(second.title) }
+        } finally {
+            alerts.clear()
+            alerts.refresh(state)
+        }
     }
 
     @Test
@@ -172,7 +239,7 @@ class SwiftHostTest {
             worker.cancelAndJoin()
         }
         await { it.event == HostEvent.OFFLINE && !it.isFresh }
-        launch().use {
+        launch(identifier = MISSED).use {
             await { it.hasWarning && it.isFresh && it.isSynced }
             command("healthy")
             await { !it.hasWarning && it.isFresh && it.isSynced }
@@ -180,6 +247,7 @@ class SwiftHostTest {
             await { it.event == HostEvent.REVOKED }
             val first = saveLocal("Unsent one")
             val second = saveLocal("Unsent two")
+            openMissedGroups(first, second)
             repository.remove(first)
             repository.remove(second)
             await { it.removing.size == 2 }

@@ -63,10 +63,12 @@ internal class Alerts(private val app: Context) {
         val ids = active.map { it.id }.toSet()
         noticesByTag.keys.filterNotNull().filter { it != MISSED && it !in ids }.forEach { notices.cancel(it, NOTICE) }
         val group = noticesByTag[MISSED]?.notification
-        val prior = group?.extras?.getStringArray(MISSED).orEmpty().toSet()
-        val remaining = active.filter { it.alertKey in prior }
-        if (group != null && remaining.isEmpty()) notices.cancel(MISSED, NOTICE)
-        if (app.notificationsAllowed()) updateGroup(prior.size, remaining, schedule.missed)
+        // Legacy groups have no membership keys. The seen set also contains
+        // silently imported deadlines, so it cannot reconstruct those groups.
+        val prior = group?.extras?.getStringArray(MISSED)?.toSet()
+        val remaining = active.filter { it.alertKey in prior.orEmpty() }
+        if (prior != null && remaining.isEmpty()) notices.cancel(MISSED, NOTICE)
+        if (app.notificationsAllowed()) updateGroup(prior.orEmpty().size, remaining, schedule.missed)
         if (schedule.next == null) alarms.cancel(wake) else arm(checkNotNull(schedule.next))
         history.edit(commit = true) { putStringSet("seen", schedule.delivered) }
     }

@@ -22,3 +22,25 @@ rules:
         - '**/jvm-peer/**'
         - '**/app/**'
     pattern: Files.move(...)
+  - id: checkpoint-recovery-barrier
+    languages: [kotlin]
+    severity: ERROR
+    message: Clear checkpoint uncertainty only after syncing the directory and verifying the replacement.
+    paths:
+      include:
+        - '**/Checkpoint.kt'
+        - '**/todos.kt'
+    patterns:
+      - pattern-inside: |
+          fun $FUNC(...) {
+            ...
+          }
+      - pattern: uncertain = false
+      - pattern-not-inside: |
+          fun confirmReplacement(...) {
+            ...
+            syncDirectory(directory)
+            reopen()
+            uncertain = false
+            ...
+          }

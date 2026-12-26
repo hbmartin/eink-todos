@@ -24,15 +24,38 @@ class ReplicaTest {
             val due = DueDate.parse("2026-03-08T02:30[$zone]")
             assertEquals(java.time.Instant.parse("2026-03-08T02:30:00Z").toEpochMilli(), due.deadline(phone))
         }
-        val offset = DueDate.parse("2026-07-01T09:00[+02:00]")
-        assertEquals(DueDate.parse("2026-07-01T09:00").deadline(phone), offset.deadline(phone))
-        assertEquals("2026-07-01T09:00", offset.encode())
+        for (id in listOf("+02:00", "UTC+02:00", "GMT+0200", "SystemV/EST5")) {
+            val offset = DueDate.parse("2026-07-01T09:00[$id]")
+            assertNull(offset.zone)
+            assertEquals(DueDate.parse("2026-07-01T09:00").deadline(phone), offset.deadline(phone))
+            assertEquals("2026-07-01T09:00", offset.encode())
+            assertEquals("2026-07-02T09:00", offset.copy(date = offset.date.plusDays(1)).encode())
+        }
+        assertEquals("2026-07-01T09:00[Etc/GMT-2]", normalizeDue("2026-07-01T09:00[Etc/GMT-2]"))
         val eastern = DueDate.parse("2026-07-01T09:00[US/Eastern]")
         assertEquals("2026-07-01T09:00[US/Eastern]", eastern.encode())
         assertEquals(java.time.Instant.parse("2026-07-01T13:00:00Z").toEpochMilli(), eastern.deadline(phone))
         val utc = DueDate.parse("2026-03-08T02:30[UTC]")
         assertEquals("2026-03-09T02:30[Etc/UTC]", utc.copy(date = utc.date.plusDays(1)).encode())
         assertNull(DueDate.parse("2026-03-08T02:30[Invalid/Zone]").zone)
+    }
+
+    @Test fun legacyWallTimeCannotSilenceFutureUtcAlarm() {
+        val tokyo = ZoneId.of("Asia/Tokyo")
+        val now = java.time.Instant.parse("2026-07-01T01:00:00Z").toEpochMilli()
+        val deadline = java.time.Instant.parse("2026-07-01T09:00:00Z").toEpochMilli()
+        val floating = TodoItem("call", work, "Call", due = DueDate.parse("2026-07-01T09:00"))
+        val history = schedule(listOf(floating), now, emptySet(), tokyo).delivered
+        for (zone in listOf("UTC", "GMT")) {
+            val item = floating.copy(due = DueDate.parse("2026-07-01T09:00[$zone]"))
+            val upgraded = schedule(listOf(item), now, history, tokyo)
+            assertEquals(deadline, upgraded.next)
+            assertTrue(upgraded.delivered.isEmpty())
+            val fired = schedule(listOf(item), deadline, upgraded.delivered, tokyo)
+            assertEquals(listOf(item), fired.missed)
+            assertNull(schedule(listOf(item), now, fired.delivered, tokyo).next)
+            assertTrue(schedule(listOf(item), deadline, fired.delivered, tokyo).missed.isEmpty())
+        }
     }
 
     @Test fun migrateLegacyAlarmHistoryOnce() {
@@ -164,6 +187,52 @@ class ReplicaTest {
         }
     }
 
+    @Test fun movedToRemovedListKeepsMergedFieldsAcrossCleanup() {
+        val directory = Files.createTempDirectory("moved")
+        val path = directory.resolve("local")
+        val remote = seed()
+        try {
+            Repo.load().use { repo ->
+                val status = SyncStatus(repo.create().get().url)
+                val moved = Replica(path).use { phone ->
+                    phone.merge(remote, status)
+                    val item = TodoItem("", work, "Original", "notes", priority = Priority.HIGH)
+                    phone.save(phone.edit(item), item)
+                    phone.merge(remote, status)
+                    val id = remote.snapshot().items.single().id
+                    remote.applyCommand(listOf("move", id, home))
+                    remote.applyCommand(listOf("edit", id, "Updated"))
+                    remote.applyCommand(listOf("complete", id))
+                    val latest = remote.snapshot().items.single()
+                    val waiting = phone.state.drafts
+                    assertTrue(waiting.reconcile(remote.snapshot(), true).orphaned.isEmpty())
+                    remote.startTransaction().use { tx ->
+                        tx.delete(tx.map(ObjectId.ROOT, "lists"), home)
+                        tx.commit()
+                    }
+                    assertEquals(latest, waiting.reconcile(remote.snapshot(), true).orphaned.single())
+                    phone.merge(remote, status)
+                    assertTrue(remote.snapshot().items.isEmpty())
+                    latest
+                }
+                Replica(path).use { phone ->
+                    repeat(2) { phone.merge(remote, status) }
+                    assertEquals(moved, phone.state.drafts.orphaned.single())
+                    assertTrue(phone.state.drafts.waiting.isEmpty())
+                    val editor = phone.edit(moved)
+                    phone.save(editor, moved.copy(listId = work))
+                    assertFails { phone.save(editor, moved.copy(listId = work)) }
+                    repeat(2) { phone.merge(remote, status) }
+                    val saved = remote.snapshot().items.single()
+                    assertEquals(moved.copy(id = saved.id, listId = work), saved)
+                }
+            }
+        } finally {
+            remote.free()
+            directory.toFile().deleteRecursively()
+        }
+    }
+
     @Test fun idempotentCompletionAndReopen() {
         val document = seed()
         try {
@@ -256,7 +325,8 @@ class ReplicaTest {
         try {
             Repo.load().use { repo ->
                 Replica(file, checkpoint).use { local ->
-                    local.merge(remote, SyncStatus(repo.create().get().url))
+                    val status = SyncStatus(repo.create().get().url)
+                    local.merge(remote, status)
                     assertEquals(listOf(directory, file.parent), flushed)
                     val baseline = local.state
                     assertFailsWith<java.io.IOException> {
@@ -268,10 +338,67 @@ class ReplicaTest {
                     assertFailsWith<java.io.IOException> { local.save(local.edit(item), item) }
                     assertEquals(baseline, local.state)
                     assertFailsWith<IllegalStateException> { local.save(local.edit(item), item) }
+                    assertTrue(local.needsRecovery)
+                    assertFailsWith<IllegalStateException> { local.merge(remote, status) }
+                    assertFailsWith<java.io.IOException> { local.retryCheckpoint() }
+                    fail = false
+                    val visible = Files.readAllBytes(file)
+                    // An older checkpoint can have the same heads but different pending metadata.
+                    val wrong = visible.clone()
+                    java.nio.ByteBuffer.wrap(wrong).putInt(4, 0)
+                    Files.write(file, wrong)
+                    assertFailsWith<IllegalStateException> { local.retryCheckpoint() }
+                    assertTrue(local.needsRecovery)
+                    assertEquals(baseline, local.state)
+                    Files.write(file, visible)
+                    local.retryCheckpoint()
+                    assertFalse(local.needsRecovery)
+                    assertEquals("Offline", local.state.snapshot.items.single().title)
+                    assertFailsWith<IllegalStateException> { local.retryCheckpoint() }
                 }
                 Replica(file).use {
                     assertEquals(1, it.state.pending)
                     assertEquals("Offline", it.state.drafts.waiting.single().title)
+                }
+            }
+        } finally {
+            remote.free()
+            directory.toFile().deleteRecursively()
+        }
+    }
+
+    @Test fun transientDirectoryFailureRecoversMutationAndChangedMergeOnce() {
+        val directory = Files.createTempDirectory("retry")
+        val path = directory.resolve("local")
+        val remote = seed()
+        var failOnce = false
+        val checkpoint = Checkpoint(path) {
+            if (failOnce) {
+                failOnce = false
+                throw java.io.IOException("transient")
+            }
+        }
+        try {
+            Repo.load().use { repo ->
+                val status = SyncStatus(repo.create().get().url)
+                Replica(path, checkpoint).use { local ->
+                    local.merge(remote, status)
+                    val item = TodoItem("", work, "Only once")
+                    failOnce = true
+                    local.save(local.edit(item), item)
+                    val saved = local.state.snapshot.items.single()
+                    assertEquals(1, local.state.pending)
+                    local.complete(saved.id, true)
+                    remote.applyCommand(listOf("add", home, "From Mac"))
+                    failOnce = true
+                    local.merge(remote, status)
+                    assertFalse(failOnce)
+                    assertEquals(2, local.state.snapshot.items.size)
+                    assertTrue(local.state.drafts.waiting.single().completed)
+                    assertEquals(2, local.state.pending)
+                    local.delete(saved.id)
+                    assertEquals("From Mac", local.state.snapshot.items.single().title)
+                    Replica(path).use { assertEquals(local.state, it.state) }
                 }
             }
         } finally {

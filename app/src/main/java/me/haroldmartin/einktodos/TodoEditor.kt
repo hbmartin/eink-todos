@@ -62,16 +62,20 @@ internal class EditorDraft(private val session: EditSession, private val scope: 
     var isSaved by mutableStateOf(false)
         private set
 
+    val isDirty get() = isSaving || value() != item
+
+    private fun value() = item.copy(
+        title = title.text.toString(),
+        notes = notes.text.toString(),
+        listId = list,
+        due = due,
+        priority = priority,
+    )
+
     fun save(repository: TodoRepository) {
         if (isSaving || isSaved) return
         isSaving = true
-        val next = item.copy(
-            title = title.text.toString(),
-            notes = notes.text.toString(),
-            listId = list,
-            due = due,
-            priority = priority,
-        )
+        val next = value()
         scope.launch {
             isSaved = repository.save(session, next)
             isSaving = false

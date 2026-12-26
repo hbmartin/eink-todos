@@ -172,6 +172,7 @@ class HostDialer(
 ) : Dialer, AutoCloseable {
     private val sockets = mutableSetOf<WebSocket>()
     private var pending: CompletableFuture<Transport>? = null
+    private var active: Transport? = null
     private var closed = false
     private var terminal: HostEvent? = null
     override fun getUrl() = "wss://todos-sync.local/"
@@ -234,20 +235,21 @@ class HostDialer(
     }
 
     private inner class Candidate(private val attempt: Attempt, private val uri: URI) : WebSocketListener() {
-        private var wire: Transport? = null
-
-        private fun end(socket: WebSocket, event: HostEvent) = synchronized(this@HostDialer) {
-            if (!sockets.remove(socket)) return@synchronized
-            val active = wire
-            wire = null
-            if (active == null) {
-                attempt.failed(event, uri)
-            } else {
-                if (event == HostEvent.REVOKED) terminal = event
-                if (!closed) report(event, uri)
-                active.onClose()
+        private fun end(socket: WebSocket, event: HostEvent) {
+            val transport = synchronized(this@HostDialer) {
+                if (!sockets.remove(socket)) return
+                val winner = active
+                active = null
+                if (winner == null) {
+                    attempt.failed(event, uri)
+                } else {
+                    if (event == HostEvent.REVOKED) terminal = event
+                    if (!closed) report(event, uri)
+                }
+                winner
             }
             socket.cancel()
+            transport?.onClose()
         }
 
         override fun onOpen(webSocket: WebSocket, response: Response) = synchronized(this@HostDialer) {
@@ -259,20 +261,24 @@ class HostDialer(
             }, { webSocket.cancel() })
             cancelOthers(webSocket)
             pending = null
-            wire = transport
+            active = transport
             report(event, uri)
             attempt.future.complete(transport)
             Unit
         }
 
-        override fun onMessage(webSocket: WebSocket, bytes: ByteString) = synchronized(this@HostDialer) {
-            if (webSocket !in sockets || wire == null) return@synchronized
-            if (bytes.size > 16 * 1024 * 1024) return@synchronized end(webSocket, HostEvent.OFFLINE)
-            val frame = bytes.toByteArray()
-            val event = runCatching { bridgeMessage(frame, pairing.document.toString()) }
-                .getOrElse { return@synchronized end(webSocket, HostEvent.OFFLINE) }
-            if (event != null) report(event, uri) else wire?.onMessage(frame)
-            Unit
+        override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+            synchronized(this@HostDialer) {
+                if (webSocket !in sockets) return
+                val transport = active ?: return
+                if (bytes.size > 16 * 1024 * 1024) return@synchronized
+                val frame = bytes.toByteArray()
+                val event = runCatching { bridgeMessage(frame, pairing.document.toString()) }
+                    .getOrElse { return@synchronized }
+                if (event != null) report(event, uri) else transport.onMessage(frame)
+                return
+            }
+            end(webSocket, HostEvent.OFFLINE)
         }
 
         override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
@@ -286,10 +292,19 @@ class HostDialer(
         }
     }
 
-    @Synchronized override fun close() {
-        closed = true
-        cancelOthers()
-        pending?.completeExceptionally(IOException("Dialer closed"))
-        pending = null
+    override fun close() {
+        // Claim the winner before cancelling sockets. Their late callbacks
+        // are intentionally ignored once membership has been cleared.
+        val (attempt, transport) = synchronized(this) {
+            if (closed) return
+            closed = true
+            val detached = pending to active
+            pending = null
+            active = null
+            cancelOthers()
+            detached
+        }
+        attempt?.completeExceptionally(IOException("Dialer closed"))
+        transport?.onClose()
     }
 }

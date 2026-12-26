@@ -1,5 +1,6 @@
 package me.haroldmartin.todos.sync
 
+import org.automerge.ChangeHash
 import org.automerge.Document
 import org.automerge.ObjectId
 import java.io.DataInputStream
@@ -17,24 +18,49 @@ data class LocalState(
 // Repo's storage queue is asynchronous. Commit a checkpoint with the local action
 // count and draft journal before acknowledging a write to any Android surface.
 // Call on one serial executor, including merge and close.
-class Replica internal constructor(file: Path, private val checkpoint: Checkpoint) : AutoCloseable {
+class Replica internal constructor(private val file: Path, private val checkpoint: Checkpoint) : AutoCloseable {
     constructor(file: Path) : this(file, Checkpoint(file))
 
     private var current: Document? = null
+    private class Replacement(val heads: Set<ChangeHash>, val pending: Int, val drafts: Drafts)
+    private var replacement: Replacement? = null
+    val needsRecovery get() = checkpoint.needsRecovery
     var state = LocalState()
         private set
 
     init {
-        if (Files.exists(file)) {
-            DataInputStream(Files.newInputStream(file).buffered()).use { input ->
-                require(input.readInt() == 1)
-                val count = input.readInt()
-                val drafts = Drafts(input.items(), input.items())
-                val doc = Document.load(input.readBytes())
-                state = LocalState(doc.snapshot(), drafts, count, true)
+        if (Files.exists(file)) load()
+    }
+
+    private fun load() {
+        DataInputStream(Files.newInputStream(file).buffered()).use { input ->
+            require(input.readInt() == 1)
+            val count = input.readInt()
+            require(count >= 0)
+            val drafts = Drafts(input.items(), input.items())
+            val doc = Document.load(input.readBytes())
+            try {
+                replacement?.let {
+                    check(doc.heads.toSet() == it.heads && count == it.pending && drafts == it.drafts) {
+                        "Local checkpoint does not match the interrupted save"
+                    }
+                }
+                val next = LocalState(doc.snapshot(), drafts, count, true)
+                current?.free()
                 current = doc
+                state = next
+            } finally {
+                if (doc !== current) doc.free()
             }
         }
+    }
+
+    // After a successful rename, retry the directory barrier and reload the
+    // visible checkpoint. Replaying the original command could duplicate an add.
+    fun retryCheckpoint() {
+        checkNotNull(replacement)
+        checkpoint.confirmReplacement(::load)
+        replacement = null
     }
 
     fun edit(item: TodoItem): EditSession {
@@ -86,6 +112,7 @@ class Replica internal constructor(file: Path, private val checkpoint: Checkpoin
     }
 
     private fun change(block: (Document) -> Drafts) {
+        check(!needsRecovery)
         val branch = checkNotNull(current).fork()
         try {
             val drafts = block(branch)
@@ -97,16 +124,19 @@ class Replica internal constructor(file: Path, private val checkpoint: Checkpoin
 
     // Called within DocHandle.withDocument. Never retain the borrowed handle.
     fun merge(remote: Document, status: SyncStatus): Boolean {
+        check(!needsRecovery)
         val local = current
+        var drafts = state.drafts
         val changed = local == null || !local.heads.contentEquals(remote.heads)
         if (changed && local != null) {
             remote.merge(local)
             // A concurrent add can outlive its parent. Only remove our journaled
             // unacknowledged rows, inside the same serialized handle operation.
             val snapshot = remote.snapshot()
-            val recovery = state.drafts.reconcile(snapshot, false).orphaned
+            // Carry the latest list and fields across removal of the merged row.
+            drafts = drafts.reconcile(snapshot, false)
             if (snapshot.invalidRows == 0) {
-                recovery.filter { draft -> snapshot.items.any { it.id == draft.id } }.forEach {
+                drafts.orphaned.filter { draft -> snapshot.items.any { it.id == draft.id } }.forEach {
                     remote.applyCommand(listOf("delete", it.id))
                 }
             }
@@ -117,7 +147,7 @@ class Replica internal constructor(file: Path, private val checkpoint: Checkpoin
         if (changed || needsConfirmation) {
             val branch = remote.fork()
             try {
-                commit(branch, state.drafts, if (synced) 0 else state.pending, synced)
+                commit(branch, drafts, if (synced) 0 else state.pending, synced)
             } finally {
                 if (branch !== current) branch.free()
             }
@@ -128,12 +158,22 @@ class Replica internal constructor(file: Path, private val checkpoint: Checkpoin
     private fun commit(doc: Document, drafts: Drafts, pending: Int, confirmed: Boolean = false) {
         val snapshot = doc.snapshot()
         val next = LocalState(snapshot, drafts.reconcile(snapshot, confirmed), pending, true)
-        checkpoint.write { output ->
-            output.writeInt(1)
-            output.writeInt(pending)
-            output.items(next.drafts.waiting)
-            output.items(next.drafts.orphaned)
-            output.write(doc.save())
+        try {
+            checkpoint.write { output ->
+                output.writeInt(1)
+                output.writeInt(pending)
+                output.items(next.drafts.waiting)
+                output.items(next.drafts.orphaned)
+                output.write(doc.save())
+            }
+        } catch (failure: Exception) {
+            if (!needsRecovery) throw failure
+            // Journal dates use canonical spellings even when the shared
+            // document still has a legacy alias such as UTC.
+            fun canonical(item: TodoItem) = item.copy(due = item.due?.let { DueDate.parse(it.encode()) })
+            val journal = Drafts(next.drafts.waiting.map(::canonical), next.drafts.orphaned.map(::canonical))
+            replacement = Replacement(doc.heads.toSet(), pending, journal)
+            return retryCheckpoint()
         }
         current?.free()
         current = doc
