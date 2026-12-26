@@ -20,7 +20,7 @@ private const val TAG_BITS = 128
 
 internal class PairStore(context: Context) {
     private val file = AtomicFile(File(context.noBackupFilesDir, "pairing"))
-    private val keyStore = KeyStore.getInstance(KEYSTORE).apply { load(null) }
+    private val keyStore by lazy { KeyStore.getInstance(KEYSTORE).apply { load(null) } }
 
     private fun key(): SecretKey {
         val existing = keyStore.getKey(ALIAS, null)
@@ -69,8 +69,13 @@ internal class PairStore(context: Context) {
         return Files.notExists(base.toPath()) && Files.notExists(File(base.path + ".bak").toPath())
     }
 
-    fun forget() {
+    fun removeCredential() {
         file.delete()
+        check(isAbsent())
+    }
+
+    // Key cleanup may fail independently after the credential is gone.
+    fun clearKey() {
         check(isAbsent())
         keyStore.deleteEntry(ALIAS)
     }

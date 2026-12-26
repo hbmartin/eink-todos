@@ -71,6 +71,7 @@ internal class Sandbox : AutoCloseable {
     @Volatile var isCheckpointBroken = false
     @Volatile var checkpointChecksLeft = Int.MAX_VALUE
     @Volatile var isJournalBroken = false
+    @Volatile var isAppendFull = false
     @Volatile var isRollbackBroken = false
     @Volatile var isJournalDirectoryBroken = false
     @Volatile var isJournalUnavailable = false
@@ -110,9 +111,9 @@ internal class Sandbox : AutoCloseable {
         TodoItem(mac.applyCommand(listOf("add", list, title)), list, title)
 
     /** Write what an earlier run of the app left on the device. */
-    fun install() {
+    fun install(revoked: Boolean = true) {
         PairStore(target).write(pairing)
-        target.getSharedPreferences("sync", Context.MODE_PRIVATE).edit(commit = true) { putBoolean("revoked", true) }
+        target.getSharedPreferences("sync", Context.MODE_PRIVATE).edit(commit = true) { putBoolean("revoked", revoked) }
         Replica(directory.resolve("local").toPath()).use { it.merge(mac, status) }
     }
 
@@ -142,6 +143,7 @@ internal class Sandbox : AutoCloseable {
                         FileChannel.open(it).use { dir -> dir.force(true) }
                     },
                 ) {
+                    if (isAppendFull && it.size() > 0) throw IOException("No space left on device")
                     if (isJournalBroken) throw IOException("Test journal failure")
                     it.force(true)
                 }
@@ -206,7 +208,10 @@ internal class Sandbox : AutoCloseable {
     fun reset() {
         kill()
         Alerts(target).clear()
-        PairStore(target).forget()
+        PairStore(target).run {
+            removeCredential()
+            clearKey()
+        }
         target.getSharedPreferences("sync", Context.MODE_PRIVATE).edit(commit = true) { clear() }
         ActionJournal.forget(actions.toPath())
         directory.deleteRecursively()

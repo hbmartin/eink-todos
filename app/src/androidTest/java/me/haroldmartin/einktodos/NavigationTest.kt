@@ -394,4 +394,47 @@ class NavigationTest {
             blocker.delete()
         }
     }
+
+    @Test fun unreadablePairingCanBeDiscardedOnlyAfterConfirmation() {
+        phone.repository.remove(call)
+        phone.await { it.removing.isNotEmpty() }
+        phone.kill()
+        val credential = phone.target.noBackupFilesDir.resolve("pairing")
+        val journal = phone.actions.readBytes()
+        credential.writeBytes(byteArrayOf(0))
+        phone.start()
+        phone.target.startActivity(intent())
+        awaitText("Could not open local data")
+        assertTrue(isShown("Unpair"))
+        click("Retry")
+        phone.awaitStorage()
+        click("Unpair")
+        click("Cancel")
+        assertTrue(credential.exists() && phone.actions.readBytes().contentEquals(journal))
+        assertTrue(!isShown("Pair device"))
+        click("Unpair")
+        click("Confirm unpair")
+        awaitText("Pair with your Mac")
+        assertTrue(!credential.exists() && !phone.actions.exists())
+        phone.install()
+        phone.now += 10_000
+        phone.start()
+        assertTrue(phone.state.items.any { it.id == call.id })
+    }
+
+    @Test fun directoryPauseOffersRetryAndConfirmedUnpair() {
+        phone.isJournalDirectoryBroken = true
+        phone.start()
+        assertEquals(SavePause.DIRECTORY, phone.state.pause)
+        phone.target.startActivity(intent())
+        awaitText("Retry local save")
+        assertTrue(isShown("Unpair"))
+        click("Unpair")
+        click("Cancel")
+        assertTrue(phone.state.isPaired && phone.actions.exists())
+        click("Unpair")
+        click("Confirm unpair")
+        awaitText("Pair with your Mac")
+        assertTrue(!phone.actions.exists())
+    }
 }

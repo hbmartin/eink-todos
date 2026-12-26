@@ -54,12 +54,13 @@ internal fun RetryStartup(block: StartupBlock, repository: TodoRepository) {
     Form {
         if (block == StartupBlock.CLEANUP) {
             Heading("Finish unpairing")
-            Text("Could not remove private recovery files. Check device storage and retry before pairing.")
+            Text("Could not finish removing private pairing data. Check device storage and retry before pairing.")
         } else {
             Heading("Could not open local data")
             Text("Your files are still on this device. Retry to open your saved pairing.")
         }
         RisoButton(onClick = repository::retryStartup) { Text("Retry") }
+        if (block == StartupBlock.READ) UnpairControls(repository)
     }
 }
 
@@ -108,7 +109,9 @@ internal fun PausedSave(state: ScreenState, repository: TodoRepository) {
                 }
             }
             RisoButton(onClick = repository::retryLocalSave) { Text("Retry local save") }
-            if (state.pause == SavePause.JOURNAL) UnpairControls(repository)
+            if (state.pause == SavePause.JOURNAL || state.pause == SavePause.DIRECTORY) {
+                UnpairControls(repository)
+            }
         }
     }
 }

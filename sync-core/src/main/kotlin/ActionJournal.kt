@@ -83,12 +83,21 @@ class ActionJournal(
         directoryPending = false
         if (needsReview || uncertain) return
         if (waiting.isEmpty()) reset(confirmed = true)
-        if (pairingSaved && !records.hasProof) {
-            val prefix = records.end == 0L
+        if (pairingSaved && !records.hasProof) tryRecordProof()
+    }
+
+    // Proof is only needed for a future directory failure. If storage is
+    // full, a clean rollback leaves today's verified queue usable without it.
+    private fun tryRecordProof() {
+        val prefix = records.end == 0L
+        try {
             append(confirmation(document, pairing))
-            records.hasProof = true
-            if (prefix) records.proofPrefix = records.end
+        } catch (failure: IOException) {
+            if (uncertain) throw failure
+            return
         }
+        records.hasProof = true
+        if (prefix) records.proofPrefix = records.end
     }
 
     private fun requireHealthy() {
