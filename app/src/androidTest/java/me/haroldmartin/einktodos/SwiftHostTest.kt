@@ -132,9 +132,14 @@ class SwiftHostTest {
             compose.onNodeWithText("draft", substring = true).assertIsDisplayed()
             compose.onNodeWithText("Priority · LOW").assertIsDisplayed()
             compose.onNodeWithText("Cancel").performClick()
+            val session = runBlocking { checkNotNull(repository.edit(seed)) }
+            val draft = seed.copy(title = "From Kotlin")
+            repository.remove(seed)
+            await { it.removing.singleOrNull()?.todo?.id == seed.id }
             runBlocking {
-                val session = checkNotNull(repository.edit(seed))
-                assertTrue(repository.save(session, seed.copy(title = "From Kotlin")))
+                assertEquals(SaveResult.CHOOSE, repository.save(session, draft))
+                assertTrue(repository.state.value.removing.isEmpty())
+                assertEquals(SaveResult.SAVED, repository.save(session, draft))
             }
             await { it.isSynced && it.local.pending == 0 && it.items.singleOrNull()?.completed == true }
             val file = target.noBackupFilesDir.resolve("pairing")
@@ -172,7 +177,7 @@ class SwiftHostTest {
 
     private fun saveLocal(title: String): TodoItem = runBlocking {
         val item = TodoItem("", repository.state.value.local.snapshot.lists.single().id, title)
-        assertTrue(repository.save(checkNotNull(repository.edit(item)), item))
+        assertEquals(SaveResult.SAVED, repository.save(checkNotNull(repository.edit(item)), item))
         repository.state.value.items.single { it.title == title }
     }
 
@@ -250,8 +255,8 @@ class SwiftHostTest {
             openMissedGroups(first, second)
             repository.remove(first)
             repository.remove(second)
-            await { it.removing.size == 2 }
-            repository.undo(first.id)
+            val swipes = await { it.removing.size == 2 }.removing
+            repository.undo(swipes.single { it.todo.id == first.id })
             await { it.removing.isEmpty() && second !in it.items && first in it.items }
             compose.onNodeWithText("Settings").performClick()
             compose.onNodeWithText("Pair again").assertIsDisplayed()

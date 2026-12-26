@@ -285,10 +285,10 @@ private fun TodoListView(
 @Composable
 internal fun Removals(state: ScreenState, repository: TodoRepository) {
     LazyColumn(Modifier.heightIn(max = 180.dp)) {
-        items(state.removing.filter { it.isUndoable }, key = { it.todo.id }) { removal ->
+        items(state.removing.filter { it.isUndoable }, key = { it.actionId }) { removal ->
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("Removed “${removal.todo.title}”", Modifier.weight(1f), maxLines = 1)
-                RisoButton(onClick = { repository.undo(removal.todo.id) }) { Text("Undo") }
+                RisoButton(onClick = { repository.undo(removal) }) { Text("Undo") }
             }
         }
     }

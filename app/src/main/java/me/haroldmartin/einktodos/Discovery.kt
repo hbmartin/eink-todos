@@ -53,6 +53,12 @@ internal class ResolutionQueue<T : Any>(
 
     // The newest record under each name. Every answer for an older record is stale.
     private val current = mutableMapOf<Any, Service<T>>()
+
+    // A lookup on the new network may still be pending when the previous
+    // network loses its published address. The two records have separate owners.
+    private val published = mutableMapOf<Any, Pair<Service<T>, Mac>>()
+    private val results = MutableStateFlow<List<Mac>>(emptyList())
+    val macs = results.asStateFlow()
     private val queue = ArrayDeque<Service<T>>()
     private var active: Attempt<T>? = null
     private var blocked: Attempt<T>? = null
@@ -73,13 +79,17 @@ internal class ResolutionQueue<T : Any>(
     }
 
     // An answer after the deadline still counts for the newest record. It also means the platform's slot is free.
-    fun finished(attempt: Attempt<T>): Boolean {
+    fun finished(attempt: Attempt<T>, resolved: Mac? = null): Boolean {
         val service = attempt.service
         val isWanted = isWanted(service)
         if (active?.service === service) active = null
         queue.remove(service)
         service.isFinished = true
         blocked = null
+        if (isWanted && resolved != null) {
+            published[key(service.value)] = service to resolved
+            results.value = published.values.map { it.second }
+        }
         return isWanted
     }
 
@@ -110,17 +120,25 @@ internal class ResolutionQueue<T : Any>(
     }
 
     // After a change of Wi-Fi, the old network can report its loss once the new one has found the
-    // same Mac. Return whether the Mac is gone.
+    // same Mac. Invalidate the published address and the current lookup independently.
     fun lost(value: T): Boolean {
-        val old = current[key(value)]
-        val networks = setOfNotNull(old?.run { network(this.value) }, network(value))
-        if (networks.size > 1) return false
+        fun matches(service: Service<T>) = setOfNotNull(network(service.value), network(value)).size <= 1
+        val name = key(value)
+        val owner = published[name]?.first
+        if (owner != null && matches(owner)) {
+            published.remove(name)
+            results.value = published.values.map { it.second }
+        }
+        val old = current[name]
+        if (old != null && !matches(old)) return false
         queue.remove(old)
-        current.remove(key(value))
+        current.remove(name)
         return true
     }
 
     fun reset() {
+        published.clear()
+        results.value = emptyList()
         queue.clear()
         current.clear()
         blocked = null
@@ -135,18 +153,19 @@ internal class ResolutionQueue<T : Any>(
     }
 }
 
+internal fun macResolutionQueue() = ResolutionQueue<NsdServiceInfo>(
+    network = { if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) it.network else null },
+    key = { it.serviceName },
+)
+
 // The queue and search are confined to the main looper.
 @Suppress("DEPRECATION", "AvoidVarsExceptWithDelegate", "AvoidMutableCollections")
 internal class Discovery(private val context: Context) {
     private val nsd = context.getSystemService(NsdManager::class.java)
     private val main = Handler(Looper.getMainLooper())
-    private val results = MutableStateFlow<List<Mac>>(emptyList())
-    val macs = results.asStateFlow()
     private var search: Scan? = null
-    private val queue = ResolutionQueue<NsdServiceInfo>(
-        network = { if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) it.network else null },
-        key = { it.serviceName },
-    )
+    private val queue = macResolutionQueue()
+    val macs = queue.macs
 
     fun active(enabled: Boolean) {
         main.post {
@@ -162,7 +181,6 @@ internal class Discovery(private val context: Context) {
                 }
                 search = null
                 queue.reset()
-                results.value = emptyList()
             }
         }
     }
@@ -223,7 +241,7 @@ internal class Discovery(private val context: Context) {
         private fun resolved(attempt: ResolutionQueue.Attempt<NsdServiceInfo>, info: NsdServiceInfo) {
             main.post {
                 main.removeCallbacksAndMessages(attempt)
-                if (queue.finished(attempt) && search === this) publish(info)
+                queue.finished(attempt, if (search === this) resolvedMac(info) else null)
                 search?.resolveNext()
             }
         }
@@ -243,23 +261,18 @@ internal class Discovery(private val context: Context) {
             }
         }
 
-        private fun publish(info: NsdServiceInfo) {
+        private fun resolvedMac(info: NsdServiceInfo): Mac? {
             val addresses = if (Build.VERSION.SDK_INT >= 34) info.hostAddresses else listOfNotNull(info.host)
             val fp = info.attributes["fp"]?.decodeToString().orEmpty()
             val endpoints = addresses.sortedBy { it.isLinkLocalAddress }.mapNotNull { host ->
                 runCatching { URI("wss", null, host.hostAddress, info.port, "/", null, null) }.getOrNull()
             }
-            if (endpoints.isNotEmpty()) {
-                val mac = Mac(info.serviceName, fp, endpoints)
-                results.value = macs.value.filterNot { it.name == mac.name } + mac
-            }
+            return if (endpoints.isEmpty()) null else Mac(info.serviceName, fp, endpoints)
         }
 
         override fun onServiceLost(serviceInfo: NsdServiceInfo) {
             main.post {
-                if (search === this && queue.lost(serviceInfo)) {
-                    results.value = macs.value.filterNot { it.name == serviceInfo.serviceName }
-                }
+                if (search === this) queue.lost(serviceInfo)
             }
         }
 

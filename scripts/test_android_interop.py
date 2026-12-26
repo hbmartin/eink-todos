@@ -165,13 +165,16 @@ for request in ['healthy', 'attention', 'devices', 'revoke android']:
 
     def test_startup_timeout_cleans_up_host_and_directory(self):
         with tempfile.TemporaryDirectory() as directory:
-            environment = Path(directory) / "python with spaces"
+            # Exercise a directory alias even on systems without macOS's /var alias.
+            environment = Path(directory).resolve() / "python with spaces"
             venv.create(environment, symlinks=True)
-            python = environment / "bin/python"
+            alias = Path(directory) / "alias with spaces"
+            alias.symlink_to(environment, target_is_directory=True)
+            python = alias / "bin/python"
             used = Path(directory) / "used"
             host = write_launcher(Path(directory) / "test host", python, f"""
-import pathlib, sys, time
-pathlib.Path({str(used)!r}).write_text(repr([sys.executable, *sys.argv[2:]]))
+import json, pathlib, sys, time
+pathlib.Path({str(used)!r}).write_text(json.dumps([sys.executable, sys.prefix, *sys.argv[2:]]))
 pathlib.Path(sys.argv[1], 'port').write_text('47321')
 time.sleep(10)
 """)
@@ -181,7 +184,12 @@ time.sleep(10)
                     runner.fixture("live", runner.executable(host), False)
                 process = calls.call_args[0][0]
             # The launcher ran this interpreter and passed on every argument.
-            self.assertEqual(used.read_text(), repr([str(python), "--control"]))
+            executable, prefix, *arguments = json.loads(used.read_text())
+            # Resolving the executable itself would follow the venv's binary symlink.
+            self.assertEqual(Path(executable).parent.resolve(), environment / "bin")
+            self.assertEqual(Path(executable).name, python.name)
+            self.assertEqual(Path(prefix).resolve(), environment)
+            self.assertEqual(arguments, ["--control"])
             self.assertIsNotNone(process.poll())
             self.assertFalse(process.args[1].exists())
 

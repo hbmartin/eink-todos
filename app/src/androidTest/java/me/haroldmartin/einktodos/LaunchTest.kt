@@ -1,6 +1,10 @@
 package me.haroldmartin.einktodos
 
 import android.content.Intent
+import android.net.Network
+import android.net.nsd.NsdServiceInfo
+import android.os.Build
+import android.os.Parcel
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
@@ -114,6 +118,42 @@ class LaunchTest {
         } finally {
             seed.free()
             file.delete()
+        }
+    }
+
+    @Test fun lostNetworkRemovesItsPublishedAddress() {
+        // Supply real NSD event types in the two network callback orders.
+        fun info(id: Int) = NsdServiceInfo().apply {
+            serviceName = "Studio"
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                val parcel = Parcel.obtain()
+                try {
+                    parcel.writeInt(id)
+                    parcel.setDataPosition(0)
+                    network = Network.CREATOR.createFromParcel(parcel)
+                } finally {
+                    parcel.recycle()
+                }
+            }
+        }
+        val queue = macResolutionQueue()
+        val old = info(1)
+        val next = info(2)
+        val mac = Mac("Studio", "fp", listOf(java.net.URI("wss://192.168.1.10:47321/")))
+        queue.add(old)
+        queue.finished(checkNotNull(queue.next()), mac)
+        assertEquals(listOf(mac), queue.macs.value)
+        queue.add(next)
+        val attempt = checkNotNull(queue.next())
+        queue.lost(old)
+        queue.failed(attempt)
+        assertEquals(emptyList<Mac>(), queue.macs.value)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val moved = mac.copy(endpoints = listOf(java.net.URI("wss://192.168.2.10:47321/")))
+            queue.add(next)
+            queue.finished(checkNotNull(queue.next()), moved)
+            queue.lost(old)
+            assertEquals(listOf(moved), queue.macs.value)
         }
     }
 }

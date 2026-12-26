@@ -258,4 +258,35 @@ class ResolutionQueueTest {
         assertEquals(NetworkMode.OFF, state.networkMode(false))
         assertEquals(NetworkMode.SYNC, state.copy(event = HostEvent.OFFLINE).networkMode(true))
     }
+
+    private fun Found.result() = Mac(name, "fp", listOf(java.net.URI("wss://$address:47321/")))
+
+    @Test fun oldPublishedEndpointIsLostEvenIfTheNewNetworkFails() {
+        for (timeout in listOf(false, true)) {
+            macs.reset()
+            macs.add(old)
+            macs.finished(checkNotNull(macs.next()), old.result())
+            assertEquals(old.result(), macs.macs.value.single())
+            macs.add(moved.copy(network = "new"))
+            val replacement = checkNotNull(macs.next())
+            assertFalse(macs.lost(old))
+            assertTrue(macs.macs.value.isEmpty())
+            if (timeout) assertTrue(macs.timedOut(replacement)) else macs.failed(replacement)
+            assertTrue(macs.macs.value.isEmpty())
+        }
+    }
+
+    @Test fun newerPublicationSurvivesOldNetworkLossAndLateAnswer() {
+        macs.add(old)
+        val stale = checkNotNull(macs.next())
+        assertTrue(macs.timedOut(stale))
+        val fresh = moved.copy(network = "new")
+        macs.add(fresh)
+        macs.finished(checkNotNull(macs.next()), fresh.result())
+        macs.lost(old)
+        assertFalse(macs.finished(stale, old.result()))
+        assertEquals(listOf(fresh.result()), macs.macs.value)
+        macs.reset()
+        assertTrue(macs.macs.value.isEmpty())
+    }
 }

@@ -28,13 +28,13 @@ internal class Checkpoint(
 
     val needsRecovery get() = uncertain
 
-    fun write(encode: (DataOutputStream) -> Unit) {
+    fun write(prefix: String = "state", encode: (DataOutputStream) -> Unit) {
         check(!uncertain) { "Reopen the document after a failed directory sync" }
         if (!Files.exists(file)) {
             Files.createDirectories(directory)
             directory.parent?.let(syncDirectory)
         }
-        val tmp = Files.createTempFile(directory, "state", ".tmp")
+        val tmp = Files.createTempFile(directory, prefix, ".tmp")
         try {
             FileOutputStream(tmp.toFile()).use { stream ->
                 val out = DataOutputStream(stream.buffered())

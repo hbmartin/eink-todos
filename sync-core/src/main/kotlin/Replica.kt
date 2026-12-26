@@ -68,7 +68,7 @@ class Replica internal constructor(private val file: Path, private val checkpoin
 
     // The process can stop after a rename but before the directory sync. The next one then opens a
     // checkpoint that a power loss could still undo.
-    internal fun confirm() {
+    fun confirm() {
         check(!needsRecovery)
         checkpoint.confirm()
     }

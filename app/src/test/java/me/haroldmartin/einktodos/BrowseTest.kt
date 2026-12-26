@@ -153,7 +153,7 @@ class BrowseTest {
             runBlocking {
                 draft.refresh(object : TodoStore {
                     override suspend fun resume(editor: EditSession) = fresh
-                    override suspend fun save(editor: EditSession, value: TodoItem) = false
+                    override suspend fun save(editor: EditSession, value: TodoItem) = SaveResult.FAILED
                 })
             }
             assertSame(fresh, draft.session)

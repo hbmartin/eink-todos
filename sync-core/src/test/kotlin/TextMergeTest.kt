@@ -94,4 +94,32 @@ class TextMergeTest {
         assertNull(mergeText(start, mine, start.replace("s1500 ", "")))
         assertEquals("Mac: $mine", mergeText(start, mine, "Mac: $start"))
     }
+
+    @Test fun sharedEdgesCannotClaimTheSameWordTwice() {
+        merges("Milk", "Buy fresh Milk fresh bread", "Buy fresh bread", null)
+        merges("Milk", "Buy Milk today", "Buy bread today", "Buy bread today")
+    }
+
+    @Test fun sentenceEndingsFollowAnExpandedPhrase() {
+        merges("Pack lunch", "Pack lunch.", "Pack a sandwich", "Pack a sandwich.")
+        merges("Pack lunch", "Pack lunch.", "Pack a sandwich.", "Pack a sandwich.")
+        merges("Pack lunch", "Pack lunch.", "Pack a sandwich?", null)
+    }
+
+    @Test fun replacementsCanContainTheSameAdditionOrACompetingOne() {
+        merges("Buy milk", "Buy milk today", "Buy bread today", "Buy bread today")
+        merges("Milk", "Buy Milk", "Buy bread", "Buy bread")
+        merges("Buy milk", "Buy oat milk", "Buy oat bread", "Buy oat bread")
+        merges("Milk", "Get bread", "Buy Milk", null)
+        merges("Call Mom", "Call Mom tomorrow", "Call Dad today", null)
+        merges("Pay rent", "Pay rent on Friday", "Pay bills on Monday", null)
+        merges("Call Mom", "Call Mom 👩‍👧", "Call Dad 👩‍👧", "Call Dad 👩‍👧")
+        merges("Call Mom", "Call Mom now", "Call Dad", "Call Dad now")
+        val random = Random(41)
+        repeat(250) {
+            val suffix = List(random.nextInt(1, 5)) { listOf("now", "then", "later").random(random) }.joinToString(" ")
+            merges("Milk", "Milk $suffix", "Bread $suffix", "Bread $suffix")
+            merges("Milk", "$suffix Milk", "$suffix Bread", "$suffix Bread")
+        }
+    }
 }

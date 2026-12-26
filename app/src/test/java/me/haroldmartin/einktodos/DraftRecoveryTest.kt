@@ -42,7 +42,7 @@ class DraftRecoveryTest {
     private val store = object : TodoStore {
         override suspend fun resume(editor: EditSession) = phone.resume(editor)
         override suspend fun save(editor: EditSession, value: TodoItem) =
-            runCatching { phone.save(editor, value) }.isSuccess
+            runCatching { phone.save(editor, value); SaveResult.SAVED }.getOrDefault(SaveResult.FAILED)
     }
 
     init {
@@ -198,7 +198,7 @@ class DraftRecoveryTest {
             assertEquals(name, "Friday", saved.notes)
             assertNotEquals(item.id, saved.id)
             // A second Save of the same draft must not add another todo.
-            assertFalse(name, runBlocking { store.save(draft.session, item.copy(listId = home)) })
+            assertEquals(name, SaveResult.FAILED, runBlocking { store.save(draft.session, item.copy(listId = home)) })
             restoreWork()
             browser.page(2)
         }
@@ -316,5 +316,38 @@ class DraftRecoveryTest {
         assertFalse(save(draft))
         assertEquals("Oat", draft.notes.text.toString())
         assertTrue(phone.state.snapshot.items.isEmpty())
+    }
+
+    @Test
+    fun sameAdditionWithinAReplacementIsDeliveredOnce() {
+        val item = add("Buy milk")
+        val draft = edit(item)
+        draft.type("Buy milk today")
+        mac.applyCommand(listOf("edit", item.id, "Buy bread today"))
+        removeWork()
+        assertSame(draft, shown())
+        draft.list = home
+        assertFalse(draft.titleReview.isPending)
+        assertTrue(save(draft))
+        assertEquals("Buy bread today", expectOneTodo(item.id).title)
+    }
+
+    @Test
+    fun competingAdditionsWithinAReplacementRequireAChoice() {
+        val item = add("Call Mom", "Milk")
+        val draft = edit(item)
+        draft.type("Call Mom tomorrow", "Buy Milk")
+        mac.applyCommand(listOf("notes", item.id, "Buy bread"))
+        mac.applyCommand(listOf("edit", item.id, "Call Dad today"))
+        removeWork()
+        assertSame(draft, shown())
+        draft.list = home
+        assertFalse("Save was allowed for " + draft.title.text, draft.canSave(phone.state.snapshot.lists))
+        assertEquals("Call Mom tomorrow", draft.titleReview.versions?.local)
+        assertEquals("Call Dad today", draft.titleReview.versions?.mac)
+        assertEquals("Buy bread", draft.notes.text.toString())
+        draft.titleReview.choose("Call Dad today")
+        assertTrue(save(draft))
+        assertEquals("Buy bread", expectOneTodo(item.id).notes)
     }
 }

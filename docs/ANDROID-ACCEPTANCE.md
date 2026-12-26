@@ -1,5 +1,25 @@
 # Android integration results
 
+## Save during Undo and interrupted recovery, 26 December 2026
+
+Tested Android [7e7602c](https://github.com/hbmartin/eink-todos/commit/7e7602cc7163b8bd4df2b3180479482ef490a045) in an isolated debug package on a BOOX Note Air4 C running Android 13 (API 33) and an Android 17 arm64 emulator (API 37). On the merged [PR #8](https://github.com/hbmartin/eink-todos/pull/8) baseline `f6ab45d`, four JVM reproductions and four Android reproductions failed. The original Python launcher test also failed on the default macOS temporary path.
+
+| Case | Result on both devices |
+| --- | --- |
+| Android baseline | All 31 required tests passed. The suite exercised Save after a widget draft was swiped in a missed group, both choices, Back, rotation, a stale Undo tap, individual recovery, canceled and confirmed unpairing during recovery, widget failure feedback, and loss of a discovered address on a simulated network change. |
+| Six restart phases | Passed. After an interrupted checkpoint, widget and reminder completions superseded their swipes and a separate deletion expired. Retry and another restart preserved the results. Stopping the app before answering the Save prompt preserved the last saved version. |
+| Legacy Swift host [07875fc](https://github.com/hbmartin/Todos-Mac/commit/07875fce20b56ea31da1b6fcd4acdb1759161dc0) | Passed. The app showed **Update Todos-Mac**. |
+| Current Swift host [0780faf](https://github.com/hbmartin/Todos-Mac/commit/0780fafd222d3ab21322be716b0d3da0d9d9b987) | Passed. Strict pairing required both `reminders-v1` and `revocation-v1`. The Mac received the edit kept during Undo and Android received the completion. Synthetic attention, stale and healthy status, live and offline revocation, and both restart checks passed. |
+| Delayed PIN | Strict pairing and the two-way edit passed again after 95 seconds in the PIN form. |
+
+The first BOOX run lost the Compose hierarchy during a forced recreation. The prompt test now rotates the device through Android, waits for the new activity and verifies the saved edit after expiry. Both devices passed the full rerun.
+
+The Swift hosts ran on macOS through ADB forwarding. Strict pairing used port 47321 on the BOOX and fallback port 57547 on the emulator. The delayed PIN case used 57550 on the BOOX and 47321 on the emulator. The tests used a bound widget, notification intents and a synthetic Reminders bridge. The [open release checks](#open-release-checks) still require real network transitions, the launcher and a signed Mac app.
+
+After the full run, [6ad1d96](https://github.com/hbmartin/eink-todos/commit/6ad1d969a08c39de6e5236cd1edcdd0e1d645d33) added coverage for an Undo warning after expiry, approving a deletion while its original timer is active and overlapping text additions. Both devices passed the expanded 33-test baseline and all six restart phases.
+
+Local checks for `6ad1d96` passed on JDK 21 with 53 shared tests, 40 Android unit tests and five JVM peer tests. All 14 Python runner tests passed, including the virtual environment alias case. The debug and release builds, release APK checks across four ABIs, Detekt, Android lint, three Semgrep rule tests and source scan passed.
+
 ## Recovery, navigation and test runner, 26 December 2026
 
 These changes cover drafts that lose their list, swipes and completions during an interrupted save, navigation under widgets and notifications, rediscovered Macs and the test runner itself. Each problem was first reproduced on Android `432c5ab`.

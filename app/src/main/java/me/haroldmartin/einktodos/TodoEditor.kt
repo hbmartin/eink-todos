@@ -6,9 +6,11 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
@@ -22,9 +24,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
 import me.haroldmartin.riso.RisoButton
 import me.haroldmartin.riso.RisoButtonEmphasis
 import me.haroldmartin.riso.RisoTextField
+import me.haroldmartin.riso.RisoTheme
 import me.haroldmartin.todos.sync.DueDate
 import me.haroldmartin.todos.sync.EditSession
 import me.haroldmartin.todos.sync.LocalState
@@ -54,11 +58,13 @@ private fun Destination(lists: List<TodoList>, selected: TodoList?, select: (Str
     }
 }
 
+internal enum class SaveResult { SAVED, CHOOSE, FAILED }
+
 /** The document behind an editor. */
 internal interface TodoStore {
     /** Return a session that can save this draft now. Its own session stays while the row is intact. */
     suspend fun resume(editor: EditSession): EditSession?
-    suspend fun save(editor: EditSession, value: TodoItem): Boolean
+    suspend fun save(editor: EditSession, value: TodoItem): SaveResult
 }
 
 /**
@@ -112,9 +118,13 @@ internal class EditorDraft(session: EditSession, private val scope: CoroutineSco
     var isSaved by mutableStateOf(false)
         private set
 
+    var isChoosingRemoval by mutableStateOf(false)
+        private set
+
     // Choosing the Mac's text can leave no edits. The choice itself is still worth keeping.
     val isDirty
-        get() = isSaving || value() != item || titleReview.versions != null || notesReview.versions != null
+        get() = isChoosingRemoval || isSaving || value() != item ||
+            titleReview.versions != null || notesReview.versions != null
     val isUnsaved get() = isDirty && !isSaved
 
     // New todos have no ID, so each one stays a separate draft.
@@ -155,11 +165,30 @@ internal class EditorDraft(session: EditSession, private val scope: CoroutineSco
 
     fun save(lists: List<TodoList>, store: TodoStore) {
         if (!canSave(lists)) return
+        isChoosingRemoval = false
         isSaving = true
         val editing = session
         val next = value()
         scope.launch {
-            isSaved = store.save(editing, next)
+            val result = store.save(editing, next)
+            isSaved = result == SaveResult.SAVED
+            isChoosingRemoval = result == SaveResult.CHOOSE
+            isSaving = false
+        }
+    }
+
+    fun dismissRemoval() {
+        isChoosingRemoval = false
+    }
+
+    fun delete(repository: TodoRepository) {
+        if (isSaving || !isChoosingRemoval) return
+        isChoosingRemoval = false
+        isSaving = true
+        val editing = session
+        val revision = repository.state.value.pairingRevision
+        scope.launch {
+            isSaved = repository.confirmDelete(editing, revision)
             isSaving = false
         }
     }
@@ -176,6 +205,26 @@ internal fun Details(
     LaunchedEffect(editor, local, isSaving) { refresh(repository) }
     val lists = local.snapshot.lists
     val selected = lists.find { it.id == list }
+    if (isChoosingRemoval) {
+        Dialog(onDismissRequest = ::dismissRemoval) {
+            Surface(color = RisoTheme.colors.background) {
+                Column(Modifier.padding(20.dp)) {
+                    Form {
+                        Heading("Keep or delete this todo?")
+                        Text("You swiped away “${item.title}”. The timed deletion has been canceled.")
+                        RisoButton(
+                            onClick = { save(lists, repository) },
+                            enabled = canSave(lists),
+                            modifier = Modifier.fillMaxWidth(),
+                            emphasis = RisoButtonEmphasis.Strong,
+                        ) { Text("Keep and save") }
+                        ListOption("Delete") { delete(repository) }
+                        ListOption("Back to editing", ::dismissRemoval)
+                    }
+                }
+            }
+        }
+    }
     Form {
         Heading(if (item.id.isEmpty()) "Add todo" else "Todo details")
         Reviewed("title", titleReview) {

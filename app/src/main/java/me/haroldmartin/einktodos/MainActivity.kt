@@ -106,14 +106,8 @@ private fun TodosApp(repository: TodoRepository, browser: BrowserModel) {
         state.problem?.let { Text(it, Modifier.padding(vertical = 8.dp), fontWeight = FontWeight.Bold) }
         when {
             !state.isReady -> Text("Opening lists…")
-            state.isSaveBlocked -> Column {
-                Removals(state, repository)
-                Form {
-                    Heading("Local save interrupted")
-                    Text("Your last change may already be on this device. Editing and sync are paused.")
-                    RisoButton(onClick = repository::retryLocalSave) { Text("Retry local save") }
-                }
-            }
+            state.review != null -> ReviewActions(checkNotNull(state.review), repository)
+            state.isSaveBlocked -> PausedSave(state, repository)
             !state.isPaired || isPairAgain -> PairScreen(repository, state)
             isSettings -> SettingsScreen(repository, state) {
                 isSettings = false
@@ -298,7 +292,6 @@ private fun SettingsScreen(repository: TodoRepository, state: ScreenState, pairA
     val vpn = rememberSaveable(state.pairingRevision, state.vpn, saver = TextFieldState.Saver) {
         TextFieldState(state.vpn)
     }
-    var isConfirming by remember { mutableStateOf(false) }
     Form {
         Heading(state.status)
         Text("${state.local.pending} changes waiting")
@@ -329,12 +322,6 @@ private fun SettingsScreen(repository: TodoRepository, state: ScreenState, pairA
         Rule()
         AlertSettings()
         Rule()
-        if (isConfirming) {
-            Text("Remove the saved pairing? Local edits stay on this phone for the same document.")
-            RisoButton(onClick = { repository.unpair() }) { Text("Confirm unpair") }
-            RisoButton(onClick = { isConfirming = false }) { Text("Cancel") }
-        } else {
-            RisoButton(onClick = { isConfirming = true }) { Text("Unpair") }
-        }
+        UnpairControls(repository)
     }
 }

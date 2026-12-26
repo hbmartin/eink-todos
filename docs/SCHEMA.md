@@ -23,13 +23,27 @@ If directory sync fails after replacement, retry the directory sync once and reo
 
 ### Accepted actions
 
-A second private file holds swipes that wait for **Undo** and completions that arrive while edits are suspended. It must accept writes while the checkpoint cannot, so append to it and flush it in place. Never replace it. Each record has a checksum and contains an action ID, the document, a pairing ID, the todo ID, the intended change and the **Undo** deadline. A failed or incomplete record counts as never accepted.
+Android keeps a second private file, `actions`, in `noBackupFilesDir`. It holds swipes during **Undo** and completions or reopenings that must be recorded before the checkpoint can change. Action IDs identify individual requests. Each action names the document, pairing, todo and intended change. Each deletion also stores its original deadline. Undo and retirement records refer to the action ID.
 
-- Record a swipe before hiding its row, a cancellation before showing the row again, and a completion before the receiver returns. If the write fails, or the pairing ID is not yet on disk, leave the todo unchanged and report it.
-- Keep the original deadline across restarts. Offer **Undo** only for the time left. While the app runs, each swipe has its own timer, so a clock change cannot end another swipe early.
-- On startup and **Retry local save**, verify the visible checkpoint and sync its directory. Then apply each action whose time is over in the order received, before reconnecting or accepting an edit. A failure keeps the remaining actions and suspends edits.
-- Completion sets an explicit state. Skip a missing todo or one that already has that state, so a repeated action changes neither the pending count nor `completedAt`. Retire an action only after its change is durable.
-- Unpairing discards every action and the pairing ID. Actions never apply to another document or to a later pairing with the same document. Saved edits stay in the checkpoint.
+- Flush ordinary appends in place so they can succeed while the checkpoint directory cannot be synced. Persist the pairing ID before accepting actions. Hide a row only after its swipe is durable. Show it again only after its cancellation is durable.
+- Opening an editor leaves the timer running. The repository serializes Save, completion and expiry. If Save arrives first, retire the matching swipe before offering **Keep and save** or **Delete**. Back leaves the draft open. Process death before a choice preserves the last saved version. If expiry already deleted the row, the editor keeps the text available to copy.
+- A completion or reopening supersedes an earlier swipe on the same todo in one record. Preserve a later independent swipe. Skip missing rows and repeated state changes so neither the pending count nor `completedAt` changes twice.
+- On startup and **Retry local save**, verify the visible checkpoint and sync its directory even when the queue is empty or nothing is due. A fresh installation can wait for its first document. Apply eligible actions in order before editing and sync resume. Retire each only after its change is durable.
+- After restart, offer only the remaining time in each six-second **Undo** window. Apply expired swipes automatically after recovery, even offline. During one process, independent timers keep a clock change from ending another swipe early. A stale Undo tap cannot cancel a later swipe.
+
+### Journal integrity and review
+
+Read both legacy records and version 2 records. The legacy format stores a positive length, CRC32 and payload. Version 2 starts with `-2`, the length, its bitwise complement and the payload CRC32. Flush the payload before writing and flushing the final commit marker. If a write fails, open an independent handle, truncate to the previous valid boundary, flush and verify the length. If rollback cannot be verified, report an unknown outcome and pause changes until the journal can be reopened.
+
+Inspect the complete history before replay or compaction. Ignore an incomplete final frame only when its protected length establishes that the write stopped early. A bad checksum, invalid record or ambiguous boundary blocks automatic replay. Follow known boundaries to find valid later cancellations. Stop at an unknown boundary. Never guess where another record starts.
+
+After **Retry local save**, offer review if damage persists. Show only matching actions that can change a saved todo in this document and pairing. Omit verified cancellations. Require a single explicit change or **Skip** per todo, including when several requests conflict. No deletion is preselected. Allow recovery with no eligible actions.
+
+Review is the sole exception to in-place appends. Verify the original is unchanged, preserve a byte-for-byte private copy and sync its directory. Verify the copy by digest before atomically installing a clean queue with the checkpoint writer. The queue contains only approved actions, possibly none. Explicitly approved deletions are due immediately. Reopen and verify the queue before replay. An interruption before replacement leaves the old file requiring review. After replacement, only the approved queue can run.
+
+Archives stay local and are never read for replay. Revocation keeps them and the saved edits. Unpairing removes the queue, recovery files and pairing ID. Retry cleanup on an unpaired start. Another pairing cannot inherit the actions, even for the same document.
+
+### Additions awaiting delivery
 
 Track every new Android todo by document, todo ID and destination until the pinned Mac reports matching heads with the todo in a valid list. An Apple identifier is unnecessary. Each local action counts once even if several Automerge transactions implement it. An outage leaves all changes in the existing list.
 
@@ -39,7 +53,7 @@ If a valid merged snapshot loses the destination, keep the unconfirmed addition 
 
 An editor keeps its original heads and text object IDs while its row can still take the edit. If the row loses its list, continue from the recovered draft. Compare the text when the editor opened, the unsaved Android text and the latest recovered text, separately for title and notes.
 
-- Combine changes to different words. Keep an identical change once.
+- Combine changes to different words. Keep an identical change once, including a shared prefix or suffix that one device included in a larger replacement.
 - If both devices changed the same words, or two additions have no certain order, show both versions of that field. Block **Save** until the person chooses one. They can edit the choice before saving.
 - Take the recovered value of a list, deadline or priority that the editor did not change.
 

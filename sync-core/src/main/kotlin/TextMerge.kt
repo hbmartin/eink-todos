@@ -3,6 +3,8 @@ package me.haroldmartin.todos.sync
 // A word keeps its marks and joiners. Everything else goes by grapheme, so no edit can split an emoji.
 private val units = Regex("""[\p{L}\p{M}\p{N}\u200C\u200D]+(?:['’][\p{L}\p{M}\p{N}]+)*|\X""")
 
+private val sentenceEndings = setOf(".", "!", "?", "。", "！", "？")
+
 // Beyond this many comparisons, treat the whole changed passage as one edit.
 private const val MAX_COMPARISONS = 1_000_000L
 
@@ -17,15 +19,55 @@ fun mergeText(start: String, mine: String, theirs: String): String? {
     val base = words(start)
     val local = changes(base, words(mine))
     val remote = changes(base, words(theirs)) - local.toSet()
-    if (local.any { change -> remote.any { !change.isIndependentOf(it) } }) return null
+    val edges = SharedEdges()
+    for (left in local) for (right in remote) {
+        if (!left.isIndependentOf(right)) return null
+        if (!edges.check(left, right) || !edges.check(right, left)) return null
+    }
     var copied = 0
     return buildString {
-        for (change in (local + remote).sortedWith(compareBy({ it.from }, { it.end }))) {
+        for (change in (local + remote - edges.included).sortedWith(compareBy({ it.from }, { it.end }))) {
             base.subList(copied, change.from).forEach(::append)
             change.text.forEach(::append)
             copied = change.end
         }
         base.subList(copied, base.size).forEach(::append)
+    }
+}
+
+private class SharedEdges {
+    val included = mutableSetOf<TextChange>()
+    private val claimed = mutableMapOf<TextChange, Int>()
+
+    // "milk" -> "bread today" is one replacement. A concurrent " today"
+    // is already there. A different suffix has no agreed order. An ordinary
+    // one-word substitution ("milk" -> "bread") still combines with additions.
+    fun check(insertion: TextChange, replacement: TextChange): Boolean = with(insertion) {
+        if (!isInsertion || replacement.isInsertion || replacement.text.size <= replacement.removed) return true
+        val matches = when {
+            from == replacement.end -> {
+                // A sentence ending still belongs after a phrase that replaced one word.
+                // Competing punctuation needs a choice, just like competing words.
+                if (text.singleOrNull() in sentenceEndings &&
+                    replacement.text.last().last().isLetterOrDigit()
+                ) return true
+                replacement.text.takeLast(text.size) == text
+            }
+            from + slack == replacement.from -> {
+                // An insertion normalized across a space must be compared in
+                // the orientation it has at the rightmost equivalent position.
+                val rotation = slack % text.size
+                replacement.text.take(text.size) == text.drop(rotation) + text.take(rotation)
+            }
+            else -> return true
+        }
+        // A prefix and suffix cannot both claim the same word. Leave at
+        // least one token for the replacement itself or ask for a choice.
+        val total = (claimed[replacement] ?: 0) + text.size
+        if (!matches || total >= replacement.text.size) return false
+        claimed[replacement] = total
+        included.add(insertion)
+        true
     }
 }
 
@@ -35,7 +77,7 @@ fun mergeText(start: String, mine: String, theirs: String): String? {
  */
 private data class TextChange(val from: Int, val removed: Int, val text: List<String>, val slack: Int) {
     val end get() = from + removed
-    private val isInsertion get() = removed == 0
+    val isInsertion get() = removed == 0
 
     fun isIndependentOf(other: TextChange) = isBefore(other) || other.isBefore(this)
 

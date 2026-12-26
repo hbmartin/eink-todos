@@ -76,11 +76,16 @@ class ProcessRestartTest {
             repository.save(checkNotNull(repository.edit(item)), item)
         }
         await { it.isSaveBlocked }
+        // Each tap must supersede a different swipe even with the checkpoint blocked.
+        repository.remove(state.todo("Milk"))
+        repository.remove(state.todo("Eggs"))
+        await { it.removing.size == 2 }
         BoundWidget(target).use { widget -> repeat(2) { widget.complete(state.todo("Milk")) } }
         val journal = target.noBackupFilesDir.resolve("actions")
         val recorded = journal.length()
         completeFromNotification(state.todo("Eggs"))
         assertTrue(journal.length() > recorded)
+        assertTrue(repository.state.value.removing.isEmpty())
         repository.remove(state.todo("Tea"))
         await { it.removing.isNotEmpty() }
         assertTrue(repository.state.value.isSaveBlocked)
@@ -106,5 +111,21 @@ class ProcessRestartTest {
         repository.retryLocalSave()
         runBlocking { repository.reschedule() }
         expectFinished(repository.state.value)
+    }
+
+    @Test fun saveWinsBeforeProcessStops() {
+        requirePhase("choose")
+        val item = await { it.isReady }.todo("Bread")
+        repository.remove(item)
+        await { it.removing.isNotEmpty() }
+        val result = runBlocking {
+            repository.save(checkNotNull(repository.open(item.id)), item.copy(title = "Unsaved"))
+        }
+        assertEquals(SaveResult.CHOOSE, result)
+    }
+
+    @Test fun restartBeforeAnswerKeepsSavedVersion() {
+        requirePhase("kept")
+        expectFinished(await { it.isReady })
     }
 }
