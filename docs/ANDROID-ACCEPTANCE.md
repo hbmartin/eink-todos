@@ -1,5 +1,28 @@
 # Android integration results
 
+## Undo, Retry and pairing cleanup, 26 December 2026
+
+All six regression tests first failed against [8bf78b3](https://github.com/hbmartin/eink-todos/commit/8bf78b3153b80b61f900d93f8db1ae1639b372c2) on API 37. The baseline deleted Milk after an uncertain Undo, hid Undo after a failed Retry, lost the widget instructions, kept an obsolete completion warning, offered pairing with recovery files left behind and refused a completion in a previously confirmed journal.
+
+[PR #10](https://github.com/hbmartin/eink-todos/pull/10) merged with the six fixes after both devices passed 43 Android tests and 12 restart phases. GitHub Test and Lint passed on the PR head. The results below include two subsequent fixes on the branch. The isolated 0.1.0 debug build at [a20a007](https://github.com/hbmartin/eink-todos/commit/a20a0075b96e2b2db56738540f2d23b3b88f205e) passed the complete device and Swift suites. Both devices passed the expanded Android tests and restart phases again on [be43c27](https://github.com/hbmartin/eink-todos/commit/be43c27832c831a0edd1c4221c241f99822ada0c).
+
+| Device | Android tests | Legacy port | Strict port | Live revocation port | Offline revocation port | 95-second PIN port |
+| --- | --- | --- | --- | --- | --- | --- |
+| BOOX Note Air4 C, Android 13, API 33, firmware 4.3.1 | 44 passed and 12 restart phases passed | 57580 | 57582 | 57583 | 57584 | 57576 |
+| Android 17 arm64 emulator, API 37, CE2A.260420.051.A3 | 44 passed and 12 restart phases passed | 57575 | 57577 | 57578 | 57579 | 57581 |
+
+Both devices preserved an identifiable Undo through process death while a separate swipe expired. A failed Retry restored the remaining Undo window. The widget opened recovery and preserved an unsaved draft. Repeated bound-widget and notification completions survived a directory failure and two restarts with two pending changes. A failed credential read preserved the journal. Cleanup failures blocked the pairing UI and a direct pairing attempt. The original PIN worked after Retry.
+
+**Follow-up checks.** Removing the journal during checkpoint recovery left Retry stuck on the merged build. On the follow-up build, explicit Retry restored both queued completions and the pending count stayed stable across restarts. A failed repeat of Complete or Reopen now keeps its warning while it can still cancel a swipe. The cleanup test waits for the first failed Retry to finish before allowing the next attempt to succeed.
+
+**Swift test setup.** The [legacy host](https://github.com/hbmartin/Todos-Mac/commit/07875fce20b56ea31da1b6fcd4acdb1759161dc0) produced **Update Todos-Mac**. The stock test executable on [Mac main 0e54e19](https://github.com/hbmartin/Todos-Mac/commit/0e54e196287d31f4e3a52d79db8892384dec28b3) no longer publishes a PIN. For the remaining cases, we compiled those current libraries in a temporary checkout with only the [test entry point from 0780faf](https://github.com/hbmartin/Todos-Mac/blob/0780fafd222d3ab21322be716b0d3da0d9d9b987/Sources/todos-sync-host/main.swift) restored. See the [build instructions](../README.md#mac-interoperability).
+
+Strict pairing required both `reminders-v1` and `revocation-v1`. Both devices exchanged edits, showed synthetic Reminders attention at zero pending changes, marked the report stale on disconnect and cleared it on healthy. Live and offline revocation retained the unsent edit and stopped retries across restart. On the small emulator the priority button initially fell outside the viewport. [898627e](https://github.com/hbmartin/eink-todos/commit/898627e4b61faaa08558a57c2f3bf03f75a648b5) scrolls to it and verifies the choice before and after recreation. The emulator passed the rerun. A separate test brought another app to the foreground during the first 95-second PIN wait on the BOOX. Both devices passed strict pairing after the full delay on the completed runs.
+
+The Swift tests used ADB reverse forwarding and a simulated Reminders bridge. The sandbox packages and test mappings were removed. The [signed Mac and real network checks](#open-release-checks) remain separate.
+
+JDK 21 checks passed with 60 shared tests, 44 Android unit tests and five JVM peer tests. All 15 Python tests passed. Debug, instrumentation and release builds, the four-ABI release check, Android lint, Detekt, three Semgrep rule tests, the source scan, the strict JVM interoperability script and the whitespace check passed.
+
 ## Save during Undo and interrupted recovery, 26 December 2026
 
 Tested Android [7e7602c](https://github.com/hbmartin/eink-todos/commit/7e7602cc7163b8bd4df2b3180479482ef490a045) in an isolated debug package on a BOOX Note Air4 C running Android 13 (API 33) and an Android 17 arm64 emulator (API 37). On the merged [PR #8](https://github.com/hbmartin/eink-todos/pull/8) baseline `f6ab45d`, four JVM reproductions and four Android reproductions failed. The original Python launcher test also failed on the default macOS temporary path.
