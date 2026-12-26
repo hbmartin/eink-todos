@@ -44,6 +44,79 @@ class BrowseTest {
         assertNull(browser.page(2).previous)
     }
 
+    private fun BrowserModel.launch(target: LaunchTarget, item: TodoItem): Browse {
+        pending = target
+        show(target, 1, EditSession(item, null))
+        return page(1)
+    }
+
+    private fun Browse.type(text: String) = checkNotNull(editor).also { it.notes.setTextAndPlaceCursorAtEnd(text) }
+
+    @Test
+    fun repeatedQuickAddReplacesOnlyAnUntouchedDialog() {
+        val blank = TodoItem("", "work", "")
+        val cold = BrowserModel()
+        cold.launch(LaunchTarget(quickList = "work"), blank)
+        assertNull(cold.launch(LaunchTarget(quickList = "work"), blank).previous)
+
+        val browser = BrowserModel()
+        val list = browser.page(1)
+        browser.launch(LaunchTarget(quickList = "work"), blank)
+        val typed = browser.launch(LaunchTarget(quickList = "work"), blank)
+        assertSame(list, typed.previous)
+        typed.type("Friday")
+        val next = browser.launch(LaunchTarget(quickList = "work"), blank)
+        assertSame(typed, next.previous)
+        browser.back(next)
+        browser.back(typed)
+        assertSame(list, browser.page(1))
+    }
+
+    @Test
+    fun reopeningACoveredTodoReturnsToItsDraft() {
+        val call = TodoItem("a", "work", "Call")
+        val milk = TodoItem("b", "home", "Buy milk")
+        val browser = BrowserModel()
+        val list = browser.page(1)
+        list.filter = Filter.ALL
+        list.open(EditSession(call, null))
+        val draft = list.type("Friday")
+
+        browser.launch(LaunchTarget(item = "b"), milk)
+        val first = browser.launch(LaunchTarget(item = "a"), call)
+        assertSame(draft, first.editor)
+        assertSame(list, first.previous)
+        assertNull(list.editor)
+
+        val other = browser.launch(LaunchTarget(item = "b"), milk).type("Oat")
+        val second = browser.launch(LaunchTarget(item = "a"), call)
+        assertSame(draft, second.editor)
+        browser.back(second)
+        assertSame(other, browser.page(1).editor)
+        browser.back(browser.page(1))
+        assertSame(list, browser.page(1))
+        assertEquals(Filter.ALL, list.filter)
+    }
+
+    @Test
+    fun missedListReturnsToACoveredDraft() {
+        val call = TodoItem("a", "work", "Call")
+        val browser = BrowserModel()
+        val list = browser.page(1)
+        list.open(EditSession(call, null))
+        val draft = list.type("Friday")
+        val target = LaunchTarget(missed = setOf("a", "b"))
+        browser.pending = target
+        browser.show(target, 1, null)
+        val missed = browser.page(1)
+        browser.open(missed, EditSession(call, null))
+        assertSame(draft, browser.page(1).editor)
+        browser.back(browser.page(1))
+        assertSame(missed, browser.page(1))
+        browser.open(missed, EditSession(TodoItem("b", "home", "Buy milk"), null))
+        assertEquals("b", missed.editor?.item?.id)
+    }
+
     @Test
     fun retainedEditorOwnsItsTextUntilClosed() = runBlocking {
         val first = TodoItem("a", "work", "Call dentist")

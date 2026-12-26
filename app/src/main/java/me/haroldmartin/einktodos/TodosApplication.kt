@@ -188,6 +188,8 @@ internal class TodoRepository(
                 vpn = preferences.getString("vpn", "").orEmpty(),
                 event = if (preferences.getBoolean(REVOKED, false)) HostEvent.REVOKED else HostEvent.OFFLINE,
                 hasWarning = preferences.getBoolean("warning", false),
+                // The new replica reopened the visible checkpoint, so nothing awaits recovery.
+                isSaveBlocked = false,
                 problem = null,
             )
         }
@@ -381,7 +383,18 @@ internal class TodoRepository(
 
     suspend fun save(editor: EditSession, value: TodoItem) = mutate(waitForRecovery = true) { save(editor, value) }
 
-    suspend fun complete(id: String, done: Boolean) = mutate { complete(id, done) }
+    // Widget and notification taps must return promptly, so finish them after recovery.
+    suspend fun complete(id: String, done: Boolean): Boolean = withContext(io) {
+        if (state.value.isSaveBlocked) {
+            scope.launch {
+                awaitRecovery()
+                mutate { complete(id, done) }
+            }
+            false
+        } else {
+            mutate { complete(id, done) }
+        }
+    }
 
     fun remove(todo: TodoItem) {
         scope.launch {
@@ -389,6 +402,7 @@ internal class TodoRepository(
             update { copy(removing = removing + todo) }
             removals[todo.id] = scope.launch {
                 delay(UNDO_MS)
+                awaitRecovery()
                 if (state.value.items.any { it.id == todo.id }) mutate { delete(todo.id) }
                 finishRemoval(todo.id)
             }
@@ -405,6 +419,10 @@ internal class TodoRepository(
             removals[id]?.cancel()
             finishRemoval(id)
         }
+    }
+
+    private suspend fun awaitRecovery() {
+        state.first { !it.isSaveBlocked }
     }
 
     private fun pauseForRecovery() {
@@ -460,7 +478,7 @@ internal class TodoRepository(
             pauseForRecovery()
             // Resume only the submitting editor. Broadcasts must return promptly.
             if (waitForRecovery) {
-                state.first { !it.isSaveBlocked }
+                awaitRecovery()
                 return replica === local
             }
         } else {

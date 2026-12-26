@@ -29,9 +29,9 @@ class ResolutionQueueTest {
         queue.reset()
         queue.add("new")
         queue.add("last")
-        assertTrue(queue.release(hung))
+        assertTrue(queue.timedOut(hung))
         val next = checkNotNull(queue.next())
-        assertFalse(queue.release(hung))
+        assertFalse(queue.timedOut(hung))
         assertFalse(queue.finished(hung))
         assertNull(queue.next())
         assertTrue(queue.finished(next))
@@ -51,15 +51,64 @@ class ResolutionQueueTest {
     }
 
     @Test
-    fun busyBackendDoesNotStarveOtherServices() {
-        queue.add("busy")
+    fun slowServiceTakesAnotherTurnAfterTheOthers() {
+        queue.add("slow")
         queue.add("other")
-        repeat(3) { index ->
-            val active = checkNotNull(queue.next())
-            assertTrue(queue.finished(active))
-            assertEquals(index < 2, queue.retry(active))
+        val slow = checkNotNull(queue.next())
+        assertTrue(queue.timedOut(slow))
+        assertTrue(queue.finished(checkNotNull(queue.next())))
+        assertSame(slow, queue.next())
+        assertTrue(queue.finished(slow))
+        assertNull(queue.next())
+    }
+
+    @Test
+    fun answerAfterTheDeadlineCountsOnceUnlessTheServiceIsLost() {
+        queue.add("slow")
+        val slow = checkNotNull(queue.next())
+        assertTrue(queue.timedOut(slow))
+        assertTrue(queue.finished(slow))
+        assertFalse(queue.finished(slow))
+        assertNull(queue.next())
+
+        queue.add("gone")
+        val gone = checkNotNull(queue.next())
+        assertTrue(queue.timedOut(gone))
+        queue.lost("gone")
+        assertFalse(queue.finished(gone))
+        assertNull(queue.next())
+    }
+
+    @Test
+    fun busyServicesWaitUntilTheHungRequestFreesItsSlot() {
+        queue.add("hung")
+        queue.add("other")
+        val hung = checkNotNull(queue.next())
+        assertTrue(queue.timedOut(hung))
+        repeat(10) { index ->
+            val other = checkNotNull(queue.next())
+            assertEquals("other", other.value)
+            assertTrue(queue.busy(other))
+            assertEquals(index + 1, other.busyReplies)
+            // Finding another service must not cut the delay short.
+            queue.add("new")
+            assertNull(queue.next())
+            queue.resume(other)
         }
+        assertTrue(queue.busy(checkNotNull(queue.next())))
+        queue.failed(hung)
         assertEquals("other", queue.next()?.value)
+    }
+
+    @Test
+    fun definiteFailureEndsTheAttempt() {
+        queue.add("broken")
+        queue.add("other")
+        val broken = checkNotNull(queue.next())
+        queue.failed(broken)
+        assertFalse(queue.finished(broken))
+        assertTrue(queue.finished(checkNotNull(queue.next())))
+        assertNull(queue.next())
     }
 
     @Test

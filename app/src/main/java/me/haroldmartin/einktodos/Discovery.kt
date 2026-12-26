@@ -25,53 +25,91 @@ internal data class Mac(val name: String, val fingerprint: String, val endpoints
 
 private const val RESOLUTION_TIMEOUT_MS = 10_000L
 private const val RETRY_MS = 1_000L
-private const val MAX_BUSY_RETRIES = 2
+private const val MAX_RETRY_STEPS = 5
 private const val STOP_RESOLUTION_EXTENSION = 7
 
-// Legacy NSD permits one pending resolve per client. Retire a lost service
-// immediately, but keep the slot until its callback or deadline.
+// Legacy NSD permits one pending resolve per client and cannot cancel it. Keep
+// each service until it resolves, fails or is lost, so slow Macs still appear.
+// Retire a lost service immediately, but keep the slot until its callback or deadline.
 @Suppress("AvoidVarsExceptWithDelegate", "AvoidMutableCollections")
 internal class ResolutionQueue<T : Any>(private val key: (T) -> Any) {
-    @Suppress("UseDataClass") // A new attempt has a distinct identity even for the same service.
-    class Attempt<T>(val value: T, val retries: Int = 0) {
+    @Suppress("UseDataClass") // A rediscovered service has a distinct identity even under the same name.
+    class Attempt<T>(val value: T) {
         var isObsolete = false
+        var busyReplies = 0
     }
 
     private val queue = ArrayDeque<Attempt<T>>()
     private var active: Attempt<T>? = null
+    private var blocked: Attempt<T>? = null
 
     fun add(value: T) {
-        queue.removeAll { key(it.value) == key(value) }
+        discard(value)
         queue.add(Attempt(value))
     }
 
     fun next(): Attempt<T>? {
-        if (active != null) return null
+        if (active != null || blocked != null) return null
         return queue.removeFirstOrNull()?.also { active = it }
     }
 
-    fun finished(attempt: Attempt<T>) = release(attempt) && !attempt.isObsolete
+    // An answer after the deadline still counts. It also means the platform's slot is free.
+    fun finished(attempt: Attempt<T>): Boolean {
+        val isCurrent = !attempt.isObsolete
+        release(attempt)
+        queue.remove(attempt)
+        attempt.isObsolete = true
+        blocked = null
+        return isCurrent
+    }
 
-    fun release(attempt: Attempt<T>): Boolean {
+    // A failure after the deadline frees the slot for the attempt already back in the queue.
+    fun failed(attempt: Attempt<T>) {
+        if (release(attempt)) attempt.isObsolete = true
+        blocked = null
+    }
+
+    fun timedOut(attempt: Attempt<T>): Boolean {
+        if (!release(attempt)) return false
+        if (!attempt.isObsolete) queue.add(attempt)
+        return true
+    }
+
+    // Every service shares the busy slot. Hold them all until resume or a late answer.
+    fun busy(attempt: Attempt<T>): Boolean {
+        if (!release(attempt) || attempt.isObsolete) return false
+        attempt.busyReplies++
+        queue.addFirst(attempt)
+        blocked = attempt
+        return true
+    }
+
+    fun resume(attempt: Attempt<T>) {
+        if (blocked === attempt) blocked = null
+    }
+
+    fun lost(value: T) {
+        discard(value)
+        active?.takeIf { key(it.value) == key(value) }?.isObsolete = true
+    }
+
+    fun reset() {
+        queue.forEach { it.isObsolete = true }
+        queue.clear()
+        active?.isObsolete = true
+        blocked = null
+    }
+
+    private fun release(attempt: Attempt<T>): Boolean {
         if (active !== attempt) return false
         active = null
         return true
     }
 
-    fun retry(attempt: Attempt<T>): Boolean {
-        if (attempt.retries >= MAX_BUSY_RETRIES) return false
-        queue.addFirst(Attempt(attempt.value, attempt.retries + 1))
-        return true
-    }
-
-    fun lost(value: T) {
-        queue.removeAll { key(it.value) == key(value) }
-        active?.takeIf { key(it.value) == key(value) }?.isObsolete = true
-    }
-
-    fun reset() {
-        queue.clear()
-        active?.isObsolete = true
+    // The platform can still answer a queued attempt that timed out earlier.
+    private fun discard(value: T) {
+        queue.filter { key(it.value) == key(value) }.forEach { it.isObsolete = true }
+        queue.removeAll { it.isObsolete }
     }
 }
 
@@ -128,16 +166,16 @@ internal class Discovery(private val context: Context) {
                 override fun onResolveFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
                     val isBusy = errorCode == NsdManager.FAILURE_ALREADY_ACTIVE ||
                         errorCode == NsdManager.FAILURE_MAX_LIMIT
-                    resolved(attempt, null, isBusy)
+                    failed(attempt, isBusy)
                 }
 
                 override fun onServiceResolved(serviceInfo: NsdServiceInfo) = resolved(attempt, serviceInfo)
             }
             main.postDelayed({
-                if (queue.release(attempt)) stopResolution(resolver)
+                if (queue.timedOut(attempt)) stopResolution(resolver)
                 search?.resolveNext()
             }, attempt, RESOLUTION_TIMEOUT_MS)
-            runCatching { nsd.resolveService(attempt.value, resolver) }.onFailure { resolved(attempt, null) }
+            runCatching { nsd.resolveService(attempt.value, resolver) }.onFailure { failed(attempt, isBusy = false) }
         }
 
         private fun stopResolution(listener: NsdManager.ResolveListener) {
@@ -155,18 +193,24 @@ internal class Discovery(private val context: Context) {
             }
         }
 
-        private fun resolved(
-            attempt: ResolutionQueue.Attempt<NsdServiceInfo>,
-            info: NsdServiceInfo?,
-            isBusy: Boolean = false,
-        ) {
+        private fun resolved(attempt: ResolutionQueue.Attempt<NsdServiceInfo>, info: NsdServiceInfo) {
             main.post {
                 main.removeCallbacksAndMessages(attempt)
-                val isCurrent = queue.finished(attempt) && search === this
-                if (isCurrent && info != null) publish(info)
-                if (isCurrent && isBusy && queue.retry(attempt)) {
-                    main.postDelayed({ search?.resolveNext() }, RETRY_MS * (attempt.retries + 1))
+                if (queue.finished(attempt) && search === this) publish(info)
+                search?.resolveNext()
+            }
+        }
+
+        private fun failed(attempt: ResolutionQueue.Attempt<NsdServiceInfo>, isBusy: Boolean) {
+            main.post {
+                main.removeCallbacksAndMessages(attempt)
+                if (isBusy && queue.busy(attempt)) {
+                    main.postDelayed({
+                        queue.resume(attempt)
+                        search?.resolveNext()
+                    }, attempt, RETRY_MS * attempt.busyReplies.coerceAtMost(MAX_RETRY_STEPS))
                 } else {
+                    queue.failed(attempt)
                     search?.resolveNext()
                 }
             }

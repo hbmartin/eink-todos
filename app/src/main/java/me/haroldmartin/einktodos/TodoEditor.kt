@@ -64,6 +64,9 @@ internal class EditorDraft(private val session: EditSession, private val scope: 
 
     val isDirty get() = isSaving || value() != item
 
+    // New todos have no ID, so each one stays a separate draft.
+    fun isDraftOf(id: String?) = !id.isNullOrEmpty() && item.id == id && isDirty && !isSaved
+
     private fun value() = item.copy(
         title = title.text.toString(),
         notes = notes.text.toString(),

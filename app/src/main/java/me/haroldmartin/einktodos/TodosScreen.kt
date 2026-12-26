@@ -61,6 +61,9 @@ internal class BrowserModel : ViewModel() {
     var pending by mutableStateOf<LaunchTarget?>(null)
 
     fun receive(intent: Intent) {
+        // Recents restarts a finished task with the intent from its last tap.
+        val isReplay = intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0
+        if (isReplay) return
         val item = intent.getStringExtra(OPEN_ITEM)
         val quick = intent.getStringExtra(QUICK_ADD)
         val missed = intent.getStringArrayExtra(MISSED).orEmpty().toSet()
@@ -78,18 +81,42 @@ internal class BrowserModel : ViewModel() {
         if (pending !== target) return
         pending = null
         val old = current?.takeIf { it.revision == revision }
-        val editor = old?.editor
-        val isSameDraft = editor != null && editor.item.id == target.item && editor.isDirty
-        if (isSameDraft || (session == null && target.missed.isEmpty())) return
-        val isRetained = editor?.isDirty == true || target.quickList != null
+        val beneath = if (old?.editor?.isDirty == true) old else old?.previous
+        val isResumed = old != null && resume(old, target.item, beneath)
+        if (isResumed || (session == null && target.missed.isEmpty())) return
+        // A quick add returns to the screen it covered, but replaces an untouched quick add.
+        val isCovering = target.quickList != null && old?.isQuickAdd == false
         val page = Browse(
             revision = revision,
             scope = viewModelScope,
             isQuickAdd = target.quickList != null,
             missed = target.missed,
-            previous = if (isRetained) old else old?.previous,
+            previous = if (isCovering) old else beneath,
         )
         session?.let(page::open)
+        current = page
+    }
+
+    fun open(page: Browse, session: EditSession) {
+        if (current === page && !resume(page, session.initial.id, page)) page.open(session)
+    }
+
+    // Return to an unsaved draft with its original heads. Saving a second
+    // editor for the same todo would splice its text twice.
+    private fun resume(top: Browse, id: String?, beneath: Browse?): Boolean {
+        val source = generateSequence(top) { it.previous }.find { it.editor?.isDraftOf(id) == true }
+        if (source != null && source !== top) bringForward(source, beneath)
+        return source != null
+    }
+
+    private fun bringForward(source: Browse, beneath: Browse?) {
+        val page = Browse(revision = source.revision, scope = viewModelScope, previous = beneath)
+        page.editor = source.editor
+        source.editor = null
+        // As in back(), only a missed group or the first page has a list to return to.
+        if (source.missed.isEmpty() && source.previous != null) {
+            generateSequence(page) { it.previous }.find { it.previous === source }?.previous = source.previous
+        }
         current = page
     }
 
@@ -109,8 +136,9 @@ internal class Browse(
     private val scope: kotlinx.coroutines.CoroutineScope,
     val isQuickAdd: Boolean = false,
     val missed: Set<String> = emptySet(),
-    val previous: Browse? = null,
+    previous: Browse? = null,
 ) {
+    var previous by mutableStateOf(previous)
     var listId by mutableStateOf(if (missed.isEmpty()) null else MISSED)
     var isPicking by mutableStateOf(false)
     var filter by mutableStateOf(Filter.ACTIVE)
@@ -151,7 +179,7 @@ internal fun TodosScreen(repository: TodoRepository, state: ScreenState, browser
             selected != null && page.isQuickAdd -> WidgetAdd(selected, lists, repository) { back() }
             selected != null -> Details(selected, lists, repository) { back() }
             page.isPicking -> ListPicker(state, page)
-            else -> TodoListView(state, page, repository)
+            else -> TodoListView(state, page, repository) { browser.open(page, it) }
         }
     }
 }
@@ -180,9 +208,14 @@ private fun WidgetAdd(editor: EditorDraft, lists: List<TodoList>, repository: To
 }
 
 @Composable
-private fun TodoListView(state: ScreenState, page: Browse, repository: TodoRepository) {
+private fun TodoListView(
+    state: ScreenState,
+    page: Browse,
+    repository: TodoRepository,
+    onOpen: (EditSession) -> Unit,
+) {
     val scope = rememberCoroutineScope()
-    val open: (TodoItem) -> Unit = { item -> scope.launch { repository.edit(item)?.let(page::open) } }
+    val open: (TodoItem) -> Unit = { item -> scope.launch { repository.edit(item)?.let(onOpen) } }
     val rows = page.visible(state)
     val drafts = state.local.drafts.orphaned
     val isDraft = page.listId == DRAFTS
