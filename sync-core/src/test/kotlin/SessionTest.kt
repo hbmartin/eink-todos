@@ -1,6 +1,5 @@
 package me.haroldmartin.todos.sync
 
-import com.fasterxml.jackson.dataformat.cbor.CBORFactory
 import com.fasterxml.jackson.dataformat.cbor.databind.CBORMapper
 import okhttp3.Protocol
 import okhttp3.Response
@@ -18,18 +17,232 @@ import org.automerge.ObjectType
 import org.automerge.repo.Repo
 import org.automerge.repo.Transport
 import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.nio.file.Files
 import java.util.Date
 import java.util.UUID
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutionException
 import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit.MILLISECONDS
 import java.util.concurrent.TimeUnit.SECONDS
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
+private val cbor = CBORMapper()
+
+// Automerge's Java runtime sends each frame on a cached thread pool, so sync
+// can overtake the peer handshake and stall the phone for good. The real Mac
+// sends peer first. Gate non-handshake frames until peer is queued, while
+// releasing waiters immediately on close, error, or send failure.
+private class PeerFirstGate(
+    private val send: (ByteArray) -> Boolean,
+    private val closeSocket: () -> Unit,
+    private val timeoutMs: Long = SECONDS.toMillis(6),
+    private val onFailure: (Throwable) -> Unit = {},
+) {
+    private val peered = CountDownLatch(1)
+    private val closed = AtomicBoolean(false)
+
+    val transport = Transport(::sendFrame, ::close)
+
+    fun release() {
+        closed.set(true)
+        peered.countDown()
+    }
+
+    private fun close() {
+        release()
+        closeSocket()
+    }
+
+    private fun sendFrame(frame: ByteArray) {
+        val type = if (frame.isEmpty()) null else cbor.readTree(frame)?.path("type")?.textValue()
+        when (type) {
+            "peer" -> {
+                var sent = false
+                try {
+                    if (closed.get()) throw IOException("Socket closed")
+                    sent = send(frame)
+                    if (!sent) throw IOException("Socket closed")
+                } finally {
+                    if (!sent) closed.set(true)
+                    peered.countDown()
+                }
+            }
+            "error" -> {
+                try {
+                    if (closed.get()) throw IOException("Socket closed")
+                    if (!send(frame)) throw IOException("Socket closed")
+                } finally {
+                    release()
+                }
+            }
+            else -> {
+                val ready = try {
+                    peered.await(timeoutMs, MILLISECONDS)
+                } catch (interrupted: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    throw interrupted
+                }
+                if (!ready) {
+                    val failure = IllegalStateException(
+                        "No peer handshake before sending ${type ?: "unknown"} frame",
+                    )
+                    onFailure(failure)
+                    throw failure
+                }
+                if (closed.get()) throw IOException("Socket closed")
+                if (!send(frame)) throw IOException("Socket closed")
+            }
+        }
+    }
+}
+
 class SessionTest {
+    private fun frameOf(type: String? = null): ByteArray {
+        val bytes = ByteArrayOutputStream()
+        cbor.factory.createGenerator(bytes).use {
+            it.writeStartObject()
+            if (type != null) it.writeStringField("type", type)
+            it.writeEndObject()
+        }
+        return bytes.toByteArray()
+    }
+
+    private fun startWaitingSend(gate: PeerFirstGate, frame: ByteArray): CompletableFuture<Void> {
+        val result = CompletableFuture<Void>()
+        val thread = Thread {
+            gate.transport.send(frame).whenComplete { _, error ->
+                if (error != null) result.completeExceptionally(error) else result.complete(null)
+            }
+        }.apply {
+            isDaemon = true
+            start()
+        }
+        val limit = System.nanoTime() + SECONDS.toNanos(2)
+        while (thread.state != Thread.State.TIMED_WAITING && !result.isDone) {
+            check(System.nanoTime() < limit) { "Sender did not block waiting for peer" }
+            Thread.sleep(5)
+        }
+        return result
+    }
+
+    @Test fun peerFirstGateHoldsSyncUntilPeerIsSent() {
+        val sent = CopyOnWriteArrayList<String>()
+        val peerInFlight = CountDownLatch(1)
+        val allowPeerToReturn = CountDownLatch(1)
+        val gate = PeerFirstGate(
+            send = { frame ->
+                val type = cbor.readTree(frame)?.path("type")?.textValue().orEmpty()
+                if (type == "peer") {
+                    peerInFlight.countDown()
+                    assertTrue(allowPeerToReturn.await(2, SECONDS))
+                }
+                sent.add(type)
+                true
+            },
+            closeSocket = {},
+        )
+        val syncSend = startWaitingSend(gate, frameOf("sync"))
+        val peerSend = CompletableFuture.supplyAsync { gate.transport.send(frameOf("peer")) }.thenCompose { it }
+        assertTrue(peerInFlight.await(2, SECONDS))
+        assertTrue(sent.isEmpty())
+        assertFalse(syncSend.isDone)
+        allowPeerToReturn.countDown()
+        peerSend.get(2, SECONDS)
+        syncSend.get(2, SECONDS)
+        assertEquals(listOf("peer", "sync"), sent)
+    }
+
+    @Test fun peerFirstGateUnblocksWaitersOnCloseAndFailedPeer() {
+        val failure = AtomicReference<Throwable?>()
+        val socketClosed = AtomicBoolean(false)
+        val gate = PeerFirstGate(
+            send = { true },
+            closeSocket = { socketClosed.set(true) },
+            timeoutMs = SECONDS.toMillis(6),
+            onFailure = { failure.compareAndSet(null, it) },
+        )
+        val waiting = startWaitingSend(gate, frameOf("sync"))
+        gate.transport.close()
+        assertTrue(socketClosed.get())
+        val closeError = assertFailsWith<ExecutionException> { waiting.get(2, SECONDS) }
+        assertIs<IOException>(closeError.cause)
+        assertNull(failure.get())
+
+        val sentAfterFailedPeer = CopyOnWriteArrayList<String>()
+        val failingGate = PeerFirstGate(
+            send = { frame ->
+                val type = cbor.readTree(frame)?.path("type")?.textValue().orEmpty()
+                if (type == "peer") false else sentAfterFailedPeer.add(type)
+            },
+            closeSocket = {},
+        )
+        val blockedSync = startWaitingSend(failingGate, frameOf("sync"))
+        val failedPeer = assertFailsWith<ExecutionException> {
+            failingGate.transport.send(frameOf("peer")).get(2, SECONDS)
+        }
+        assertIs<IOException>(failedPeer.cause)
+        val abortedSync = assertFailsWith<ExecutionException> { blockedSync.get(2, SECONDS) }
+        assertIs<IOException>(abortedSync.cause)
+        assertTrue(sentAfterFailedPeer.isEmpty())
+
+        val throwingGate = PeerFirstGate(
+            send = { frame ->
+                val type = cbor.readTree(frame)?.path("type")?.textValue().orEmpty()
+                if (type == "peer") error("send boom") else sentAfterFailedPeer.add(type)
+            },
+            closeSocket = {},
+        )
+        val blockedAfterThrow = startWaitingSend(throwingGate, frameOf("sync"))
+        val thrownPeer = assertFailsWith<ExecutionException> {
+            throwingGate.transport.send(frameOf("peer")).get(2, SECONDS)
+        }
+        assertIs<IllegalStateException>(thrownPeer.cause)
+        val abortedAfterThrow = assertFailsWith<ExecutionException> { blockedAfterThrow.get(2, SECONDS) }
+        assertIs<IOException>(abortedAfterThrow.cause)
+        assertTrue(sentAfterFailedPeer.isEmpty())
+    }
+
+    @Test fun peerFirstGateAllowsPreHandshakeErrorAndReportsMissingPeer() {
+        val sent = CopyOnWriteArrayList<String>()
+        val errorGate = PeerFirstGate(
+            send = { frame ->
+                sent.add(cbor.readTree(frame)?.path("type")?.textValue().orEmpty())
+                true
+            },
+            closeSocket = {},
+        )
+        errorGate.transport.send(frameOf("error")).get(2, SECONDS)
+        assertEquals(listOf("error"), sent)
+
+        for (frame in listOf(frameOf(), byteArrayOf())) {
+            val failure = AtomicReference<Throwable?>()
+            val timeoutGate = PeerFirstGate(
+                send = { true },
+                closeSocket = {},
+                timeoutMs = 50,
+                onFailure = { failure.compareAndSet(null, it) },
+            )
+            val missingType = assertFailsWith<ExecutionException> {
+                timeoutGate.transport.send(frame).get(2, SECONDS)
+            }
+            assertIs<IllegalStateException>(missingType.cause)
+            assertEquals(missingType.cause, failure.get())
+            assertTrue(missingType.cause?.message.orEmpty().contains("No peer handshake"))
+        }
+    }
+
     @Test fun pinnedMacStatusReconnectAndRevocation() {
         val directory = Files.createTempDirectory("session")
         val cert = HeldCertificate.Builder().commonName("Test Mac").build()
@@ -68,26 +281,28 @@ class SessionTest {
                 val resumeClose = CountDownLatch(1)
                 val hostClosed = CountDownLatch(1)
                 val sockets = LinkedBlockingQueue<WebSocket>()
+                val sendFailure = AtomicReference<Throwable?>()
                 fun connect(): NetworkSession {
                     val listener = object : WebSocketListener() {
-                        lateinit var transport: Transport
+                        @Volatile var gate: PeerFirstGate? = null
                         override fun onOpen(webSocket: WebSocket, response: Response) {
-                            // Automerge sends each frame on its own thread, so sync can overtake the
-                            // peer handshake and stall the phone for good. The real Mac sends peer first.
-                            val peered = CountDownLatch(1)
-                            transport = Transport({ frame ->
-                                val isPeer = CBORMapper().readTree(frame)["type"].textValue() == "peer"
-                                if (!isPeer) check(peered.await(6, SECONDS)) { "No peer handshake" }
-                                webSocket.send(frame.toByteString())
-                                if (isPeer) peered.countDown()
-                            }, { webSocket.cancel() })
-                            acceptor.accept(transport)
+                            val opened = PeerFirstGate(
+                                send = { frame -> webSocket.send(frame.toByteString()) },
+                                closeSocket = { webSocket.cancel() },
+                                onFailure = { failure -> sendFailure.compareAndSet(null, failure) },
+                            )
+                            gate = opened
+                            acceptor.accept(opened.transport)
                             sockets.offer(webSocket)
                         }
-                        override fun onMessage(webSocket: WebSocket, bytes: ByteString) =
-                            transport.onMessage(bytes.toByteArray())
+                        override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                            gate?.transport?.onMessage(bytes.toByteArray())
+                        }
                         private fun disconnected() {
-                            if (::transport.isInitialized) transport.onClose()
+                            gate?.let {
+                                it.release()
+                                it.transport.onClose()
+                            }
                             hostClosed.countDown()
                         }
                         override fun onClosed(webSocket: WebSocket, code: Int, reason: String) = disconnected()
@@ -105,6 +320,7 @@ class SessionTest {
                     // Allow the same time for convergence as the Android sync worker.
                     val limit = System.nanoTime() + SECONDS.toNanos(25)
                     while (!live.pump(replica)) {
+                        sendFailure.get()?.let { throw it }
                         check(System.nanoTime() < limit) {
                             "No matching heads during $phase, pending=${replica.state.pending}, events=$events"
                         }
@@ -120,7 +336,7 @@ class SessionTest {
                         val socket = sockets.remove()
                         fun report(state: String) {
                             val bytes = ByteArrayOutputStream()
-                            CBORFactory().createGenerator(bytes).use {
+                            cbor.factory.createGenerator(bytes).use {
                                 it.writeStartObject()
                                 it.writeStringField("type", "todos-bridge-v1")
                                 it.writeStringField("documentId", doc.url.toString().removePrefix("automerge:"))
@@ -165,6 +381,7 @@ class SessionTest {
                     dialer.connect()
                     expect(HostEvent.REVOKED)
                 }
+                assertNull(sendFailure.get())
             }
         } finally {
             seed.free()
