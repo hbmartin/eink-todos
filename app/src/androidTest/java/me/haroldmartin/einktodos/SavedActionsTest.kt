@@ -350,6 +350,9 @@ class SavedActionsTest {
         assertEquals(SavePause.JOURNAL, phone.state.pause)
         assertTrue(phone.state.isPaired)
         assertFalse(runBlocking { phone.repository.complete(milk.id, true) })
+        // The callback must be able to show its warning even on a worker without a Looper.
+        BoundWidget(phone.target).use { it.complete(milk) }
+        assertFalse(isCompleted(milk))
         assertTrue(original.contentEquals(phone.actions.readBytes()))
         phone.repository.retryLocalSave()
         val review = checkNotNull(phone.await { it.review != null }.review)

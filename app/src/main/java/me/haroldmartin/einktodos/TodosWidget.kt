@@ -35,7 +35,9 @@ import androidx.glance.text.FontWeight
 import androidx.glance.text.Text
 import androidx.glance.text.TextStyle
 import androidx.glance.unit.ColorProvider
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withContext
 
 private val selectedList = stringPreferencesKey("list")
 private val listKey = ActionParameters.Key<String>("list")
@@ -49,7 +51,9 @@ class WidgetAction : ActionCallback {
         parameters[itemKey]?.let { id ->
             context.todos.state.first { it.isReady }
             if (!context.todos.complete(id, true)) {
-                Toast.makeText(context, "Todo not completed. Open the app.", Toast.LENGTH_LONG).show()
+                withContext(Dispatchers.Main.immediate) {
+                    Toast.makeText(context, "Todo not completed. Open the app.", Toast.LENGTH_LONG).show()
+                }
             }
         }
         TodosWidget().update(context, glanceId)

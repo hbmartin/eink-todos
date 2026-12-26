@@ -33,6 +33,7 @@ BASELINE_TESTS = {
     "LaunchTest#restoresNativeDocumentAndDoesNotToggleRepeatedCompletion",
     "LaunchTest#retainedPageConsumesLaunchExtrasOnce",
     "NavigationTest#backFromConfirmationKeepsEditingWithoutATimer",
+    "NavigationTest#canCancelOrConfirmUnpairWhileRecoveryIsBlocked",
     "NavigationTest#conflictingDraftAsksForAVersionBeforeItCanBeSaved",
     "NavigationTest#damagedJournalOffersOnlyExplicitChanges",
     "NavigationTest#deleteInConfirmationDiscardsDraftOnce",

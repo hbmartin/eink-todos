@@ -95,6 +95,12 @@ class TextMergeTest {
         assertEquals("Mac: $mine", mergeText(start, mine, "Mac: $start"))
     }
 
+    @Test fun sentenceEndingsFollowAnExpandedPhrase() {
+        merges("Pack lunch", "Pack lunch.", "Pack a sandwich", "Pack a sandwich.")
+        merges("Pack lunch", "Pack lunch.", "Pack a sandwich.", "Pack a sandwich.")
+        merges("Pack lunch", "Pack lunch.", "Pack a sandwich?", null)
+    }
+
     @Test fun replacementsCanContainTheSameAdditionOrACompetingOne() {
         merges("Buy milk", "Buy milk today", "Buy bread today", "Buy bread today")
         merges("Milk", "Buy Milk", "Buy bread", "Buy bread")

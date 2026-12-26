@@ -1,11 +1,13 @@
 package me.haroldmartin.einktodos
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -46,6 +48,36 @@ internal class ActionReview(local: LocalState, candidates: List<PendingAction>) 
             .filter { it.id in selected }
             .distinctBy { it.todo }
             .count() == selected.size
+}
+
+@Composable
+internal fun PausedSave(state: ScreenState, repository: TodoRepository) {
+    Column {
+        Removals(state, repository)
+        Form {
+            if (state.pause == SavePause.JOURNAL) {
+                Heading("Check pending changes")
+                Text("Some changes could not be verified. Editing and sync are paused. Retry to review them.")
+            } else {
+                Heading("Local save interrupted")
+                Text("Your last change may already be on this device. Editing and sync are paused.")
+            }
+            RisoButton(onClick = repository::retryLocalSave) { Text("Retry local save") }
+            if (state.pause == SavePause.JOURNAL) UnpairControls(repository)
+        }
+    }
+}
+
+@Composable
+internal fun UnpairControls(repository: TodoRepository) {
+    var isConfirming by remember { mutableStateOf(false) }
+    if (isConfirming) {
+        Text("Unpair and discard pending actions and private recovery copies? Saved edits stay on this device.")
+        RisoButton(onClick = repository::unpair) { Text("Confirm unpair") }
+        RisoButton(onClick = { isConfirming = false }) { Text("Cancel") }
+    } else {
+        RisoButton(onClick = { isConfirming = true }) { Text("Unpair") }
+    }
 }
 
 @Composable

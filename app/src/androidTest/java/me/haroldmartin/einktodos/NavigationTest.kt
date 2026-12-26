@@ -156,17 +156,22 @@ class NavigationTest {
         expectCompletedWork()
     }
 
-    @Test fun rotationAndRecentsKeepTheOpenReminderAndTheList() {
-        browseCompletedWork()
-        val portrait = activities(Stage.RESUMED).single()
-        tapWidget(call)
-        awaitDetails(call)
-        val isPortrait = portrait.resources.configuration.orientation == Configuration.ORIENTATION_PORTRAIT
+    private fun rotate() {
+        val previous = activities(Stage.RESUMED).single()
+        val isPortrait = previous.resources.configuration.orientation == Configuration.ORIENTATION_PORTRAIT
         val turn = if (isPortrait) UiAutomation.ROTATION_FREEZE_90 else UiAutomation.ROTATION_FREEZE_0
         assertTrue(instrumentation.uiAutomation.setRotation(turn))
         compose.waitUntil("The activity is recreated", WAIT) {
-            activities(Stage.RESUMED).singleOrNull()?.let { it !== portrait } == true
+            activities(Stage.RESUMED).singleOrNull()?.let { it !== previous } == true
         }
+        instrumentation.waitForIdleSync()
+    }
+
+    @Test fun rotationAndRecentsKeepTheOpenReminderAndTheList() {
+        browseCompletedWork()
+        tapWidget(call)
+        awaitDetails(call)
+        rotate()
         awaitDetails(call)
         back()
         expectCompletedWork()
@@ -267,11 +272,7 @@ class NavigationTest {
 
     @Test fun saveDuringUndoKeepsTheDraftPastExpiryAndRotation() {
         saveCoveredDraft()
-        val previous = activities(Stage.RESUMED).single()
-        instrumentation.runOnMainSync { previous.recreate() }
-        compose.waitUntil("Activity recreated", WAIT) {
-            activities(Stage.RESUMED).singleOrNull()?.let { it !== previous } == true
-        }
+        rotate()
         awaitText("Keep and save")
         click("Keep and save")
         phone.await { state -> state.items.any { it.title == "Call home" } }
@@ -297,6 +298,21 @@ class NavigationTest {
         assertEquals("Call", phone.state.items.single { it.id == call.id }.title)
         click("Save")
         phone.await { state -> state.items.any { it.title == "Call home" } }
+    }
+
+    @Test fun canCancelOrConfirmUnpairWhileRecoveryIsBlocked() {
+        phone.kill()
+        phone.actions.appendBytes(byteArrayOf(0))
+        phone.start()
+        phone.target.startActivity(intent())
+        awaitText("Check pending changes")
+        click("Unpair")
+        click("Cancel")
+        assertTrue(phone.state.isPaired && phone.actions.exists())
+        click("Unpair")
+        click("Confirm unpair")
+        phone.await { !it.isPaired }
+        assertTrue(!phone.actions.exists())
     }
 
     @Test fun damagedJournalOffersOnlyExplicitChanges() {

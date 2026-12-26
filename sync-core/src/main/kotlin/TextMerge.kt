@@ -3,6 +3,8 @@ package me.haroldmartin.todos.sync
 // A word keeps its marks and joiners. Everything else goes by grapheme, so no edit can split an emoji.
 private val units = Regex("""[\p{L}\p{M}\p{N}\u200C\u200D]+(?:['’][\p{L}\p{M}\p{N}]+)*|\X""")
 
+private val sentenceEndings = setOf(".", "!", "?", "。", "！", "？")
+
 // Beyond this many comparisons, treat the whole changed passage as one edit.
 private const val MAX_COMPARISONS = 1_000_000L
 
@@ -49,7 +51,14 @@ private data class TextChange(val from: Int, val removed: Int, val text: List<St
     fun checkEdge(replacement: TextChange, included: MutableSet<TextChange>): Boolean {
         if (!isInsertion || replacement.isInsertion || replacement.text.size <= replacement.removed) return true
         val matches = when {
-            from == replacement.end -> replacement.text.takeLast(text.size) == text
+            from == replacement.end -> {
+                // A sentence ending still belongs after a phrase that replaced one word.
+                // Competing punctuation needs a choice, just like competing words.
+                if (text.singleOrNull() in sentenceEndings &&
+                    replacement.text.last().last().isLetterOrDigit()
+                ) return true
+                replacement.text.takeLast(text.size) == text
+            }
             from + slack == replacement.from -> {
                 // An insertion normalized across a space must be compared in
                 // the orientation it has at the rightmost equivalent position.

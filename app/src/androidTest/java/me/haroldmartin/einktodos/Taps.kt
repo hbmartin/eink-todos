@@ -26,6 +26,7 @@ import androidx.glance.appwidget.GlanceAppWidgetManager
 import androidx.glance.appwidget.compose
 import androidx.test.platform.app.InstrumentationRegistry
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import me.haroldmartin.todos.sync.DueDate
@@ -105,7 +106,7 @@ internal class BoundWidget(private val context: Context) : AutoCloseable {
         glance = GlanceAppWidgetManager(context).getGlanceIdBy(id)
     }
 
-    fun complete(todo: TodoItem) = runBlocking {
+    fun complete(todo: TodoItem) = runBlocking(Dispatchers.Default) {
         val item = ActionParameters.Key<String>("item")
         WidgetAction().onAction(context, glance, actionParametersOf(item to todo.id))
     }
