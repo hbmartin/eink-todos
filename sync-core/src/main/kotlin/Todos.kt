@@ -15,7 +15,7 @@ enum class Priority { NONE, LOW, MEDIUM, HIGH }
 data class DueDate(val date: LocalDate, val time: LocalTime? = null, val zone: String? = null) {
     fun encode() = dueString(date, time, zone)
     fun deadline(local: ZoneId): Long? = time?.let {
-        date.atTime(it).atZone(zone?.let(ZoneId::of) ?: local).toInstant().toEpochMilli()
+        date.atTime(it).atZone(supportedZone(zone)?.let(ZoneId::of) ?: local).toInstant().toEpochMilli()
     }
 
     companion object {
@@ -31,8 +31,7 @@ data class DueDate(val date: LocalDate, val time: LocalTime? = null, val zone: S
             val time = LocalTime.parse(local.substringAfter('T'))
             val zone = if ('[' in input) {
                 require(input.endsWith(']'))
-                val id = input.substringAfter('[').dropLast(1)
-                runCatching { ZoneId.of(id).takeUnless { it is java.time.ZoneOffset }?.id }.getOrNull()
+                supportedZone(input.substringAfter('[').dropLast(1))
             } else null
             return DueDate(date, time, zone)
         }
@@ -125,9 +124,7 @@ data class Drafts(val waiting: List<TodoItem>, val orphaned: List<TodoItem>) {
         val lists = snapshot.lists.mapTo(hashSetOf()) { it.id }
         val items = snapshot.items.associateBy { it.id }
         fun present(item: TodoItem) = items[item.id]?.listId in lists
-        val (recover, remaining) = waiting.partition {
-            !present(it) && it.listId !in lists
-        }
+        val (recover, remaining) = waiting.map { items[it.id] ?: it }.partition { it.listId !in lists }
         return Drafts(
             // A confirmed deletion in a surviving list retires the journal entry.
             if (confirmed) emptyList() else remaining,

@@ -2,6 +2,8 @@
 """Run the Android client against two real Swift fixtures over USB."""
 import argparse
 import json
+import os
+import selectors
 from contextlib import ExitStack
 from pathlib import Path
 import subprocess
@@ -37,14 +39,51 @@ def stop(process):
             process.wait()
 
 
-def control(host, action):
+def executable(value):
+    # Path("./host") alone loses the slash that prevents PATH lookup.
+    try:
+        path = Path(value).expanduser().resolve(strict=True)
+    except (OSError, RuntimeError) as error:
+        raise argparse.ArgumentTypeError(str(error)) from error
+    if not path.is_file() or not os.access(path, os.X_OK):
+        raise argparse.ArgumentTypeError(f"Expected an executable file: {path}")
+    return path
+
+
+def control(host, action, timeout=5):
+    # A revoke needs two requests within the same ten-second Android marker.
+    deadline = time.monotonic() + timeout
+
     def send(command):
-        host.stdin.write(command + "\n")
-        host.stdin.flush()
-        result = host.stdout.readline().strip()
-        if not result:
-            raise RuntimeError("Swift fixture stopped")
-        return result
+        def wait():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not selector.select(remaining):
+                raise TimeoutError(f"No complete Swift reply for {command.split()[0]}")
+
+        # A readable pipe may contain only the first byte of a reply.
+        with selectors.DefaultSelector() as selector:
+            os.set_blocking(host.stdin.fileno(), False)
+            os.set_blocking(host.stdout.fileno(), False)
+            selector.register(host.stdin, selectors.EVENT_WRITE)
+            outgoing = (command + "\n").encode()
+            while outgoing:
+                wait()
+                outgoing = outgoing[os.write(host.stdin.fileno(), outgoing):]
+            selector.unregister(host.stdin)
+            selector.register(host.stdout, selectors.EVENT_READ)
+            reply = bytearray()
+            while b"\n" not in reply:
+                wait()
+                chunk = os.read(host.stdout.fileno(), 4096)
+                if not chunk:
+                    raise RuntimeError("Swift fixture stopped during command")
+                reply.extend(chunk)
+                if len(reply) > 65536:
+                    raise RuntimeError("Swift fixture reply too long")
+            line, _, extra = reply.partition(b"\n")
+            if extra or not line.strip():
+                raise RuntimeError("Unexpected Swift fixture reply")
+            return line.decode().strip()
 
     if action == "revoke":
         devices = send("devices").split()
@@ -71,7 +110,7 @@ def baseline():
     names = ",".join("me.haroldmartin.einktodos." + case for case in ("LaunchTest", "GroupedAlertsTest"))
     output = adb("shell", "am", "instrument", "-w", "-e", "class", names,
                  TEST + "/androidx.test.runner.AndroidJUnitRunner")
-    if "OK (3 tests)" not in output or "ignored" in output.lower():
+    if "OK (5 tests)" not in output or "ignored" in output.lower():
         raise RuntimeError(output)
     print("Passed launch, persistence and grouped alerts", flush=True)
 
@@ -109,7 +148,8 @@ def fixture(mode, path, late_pin):
         args = [path, directory]
         if mode in ("live", "offline"):
             args.append("--control")
-        host = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        host = stack.enter_context(subprocess.Popen(
+            args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0))
         stack.callback(stop, host)
         deadline = time.monotonic() + 25
         while not (directory / "port").exists():
@@ -125,7 +165,10 @@ def fixture(mode, path, late_pin):
         # Only our fresh test package is cleared. Never pass a PIN on the command line.
         if adb("shell", "pm", "clear", PACKAGE) != "Success":
             raise RuntimeError("Sandbox reset failed")
-        if int(adb("shell", "getprop", "ro.build.version.sdk")) >= 37:
+        api = int(adb("shell", "getprop", "ro.build.version.sdk"))
+        if api >= 33 and mode == "live":
+            adb("shell", "pm", "grant", PACKAGE, "android.permission.POST_NOTIFICATIONS")
+        if api >= 37:
             adb("shell", "pm", "grant", PACKAGE, "android.permission.ACCESS_LOCAL_NETWORK")
         adb("shell", "-T", f"run-as {PACKAGE} sh -c 'mkdir -p cache && cat > cache/test-pin'",
             input=(directory / "pin").read_text())
@@ -137,8 +180,8 @@ def fixture(mode, path, late_pin):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--legacy", type=Path, required=True, help="07875fc todos-sync-host")
-    parser.add_argument("--current", type=Path, required=True, help="main todos-sync-host")
+    parser.add_argument("--legacy", type=executable, required=True, help="07875fc todos-sync-host")
+    parser.add_argument("--current", type=executable, required=True, help="main todos-sync-host")
     parser.add_argument("--case", choices=list(CASES)[:-1], action="append")
     parser.add_argument("--late-pin", action="store_true", help="Wait 95s in the Android pairing form")
     args = parser.parse_args()

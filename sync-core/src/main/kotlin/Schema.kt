@@ -23,15 +23,21 @@ private val regions = ZoneId.getAvailableZoneIds().filterTo(mutableSetOf()) {
     '/' in it && !it.startsWith("SystemV/")
 }
 
+// Retain legacy spellings on read so alarm history can be migrated.
+internal fun supportedZone(id: String?): String? = id?.takeIf {
+    it == "UTC" || it == "GMT" || it == "UT" || it in regions
+}
+
 fun dueString(date: LocalDate, time: LocalTime? = null, zone: String? = null): String {
     require(date.year in 1..9999)
     if (time == null) return date.toString()
     val local = date.toString() + "T" + time.format(DateTimeFormatter.ofPattern("HH:mm", java.util.Locale.ROOT))
-    val region = when (zone) {
+    val region = when (supportedZone(zone)) {
         "UTC", "GMT", "UT" -> "Etc/UTC"
+        null -> return local
         else -> zone
     }
-    return if (region in regions) "$local[$region]" else local
+    return "$local[$region]"
 }
 
 internal fun normalizeDue(input: String): String = DueDate.parse(input).encode()

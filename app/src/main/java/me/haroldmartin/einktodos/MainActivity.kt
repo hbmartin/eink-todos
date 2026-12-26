@@ -32,9 +32,12 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -52,12 +55,20 @@ import me.haroldmartin.riso.RisoButtonEmphasis
 import me.haroldmartin.riso.RisoTextField
 import me.haroldmartin.riso.RisoTheme
 import me.haroldmartin.todos.sync.HostEvent
+import me.haroldmartin.todos.sync.TodoItem
 
 class MainActivity : ComponentActivity() {
     private val browser by viewModels<BrowserModel>()
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        browser.receive(intent)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (savedInstanceState == null) browser.receive(intent)
         setContent {
             RisoTheme {
                 Surface(Modifier.fillMaxSize(), color = RisoTheme.colors.background) {
@@ -65,7 +76,7 @@ class MainActivity : ComponentActivity() {
                         Modifier.safeDrawingPadding().imePadding()
                             .padding(horizontal = RisoTheme.layout.screenPadding),
                     ) {
-                        TodosApp(todos, intent, browser)
+                        TodosApp(todos, browser)
                     }
                 }
             }
@@ -74,45 +85,74 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-private fun TodosApp(repository: TodoRepository, intent: Intent, browser: BrowserModel) {
+private fun TodosApp(repository: TodoRepository, browser: BrowserModel) {
     val state by repository.state.collectAsStateWithLifecycle()
-    var isSettings by remember(state.isPaired) { mutableStateOf(false) }
+    var isSettings by rememberSaveable(state.pairingRevision) { mutableStateOf(false) }
     var isPairAgain by remember(state.pairingRevision) { mutableStateOf(false) }
+    OpenTarget(repository = repository, browser = browser, state = state) {
+        isSettings = false
+        isPairAgain = false
+    }
     BackHandler(isSettings || isPairAgain) {
         isPairAgain = false
         isSettings = false
     }
     Column {
-        Row(
-            Modifier.fillMaxWidth().padding(vertical = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-            Text(
-                text = stringResource(R.string.app_name),
-                modifier = Modifier.semantics { heading() },
-                style = MaterialTheme.typography.headlineSmall,
-                fontWeight = FontWeight.Bold,
-            )
-            if (state.isPaired) {
-                RisoButton(onClick = {
-                    isSettings = !isSettings && !isPairAgain
-                    isPairAgain = false
-                }) {
-                    Text(if (isSettings || isPairAgain) "Back" else "Settings")
-                }
-            }
+        AppHeader(state, isSettings || isPairAgain) {
+            isSettings = !isSettings && !isPairAgain
+            isPairAgain = false
         }
         Rule()
         state.problem?.let { Text(it, Modifier.padding(vertical = 8.dp), fontWeight = FontWeight.Bold) }
         when {
             !state.isReady -> Text("Opening lists…")
+            state.isSaveBlocked -> Form {
+                Heading("Local save interrupted")
+                Text("Your last change may already be on this device. Editing and sync are paused.")
+                RisoButton(onClick = repository::retryLocalSave) { Text("Retry local save") }
+            }
             !state.isPaired || isPairAgain -> PairScreen(repository, state)
             isSettings -> SettingsScreen(repository, state) {
                 isSettings = false
                 isPairAgain = true
             }
-            else -> TodosScreen(repository = repository, state = state, intent = intent, browser = browser)
+            browser.pending != null -> Text("Opening reminder…")
+            else -> TodosScreen(repository, state, browser)
+        }
+    }
+}
+
+@Composable
+private fun AppHeader(state: ScreenState, isBack: Boolean, click: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().padding(vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Text(
+            text = stringResource(R.string.app_name),
+            modifier = Modifier.semantics { heading() },
+            style = MaterialTheme.typography.headlineSmall,
+            fontWeight = FontWeight.Bold,
+        )
+        if (state.isPaired && !state.isSaveBlocked) {
+            RisoButton(onClick = click) { Text(if (isBack) "Back" else "Settings") }
+        }
+    }
+}
+
+@Composable
+private fun OpenTarget(repository: TodoRepository, browser: BrowserModel, state: ScreenState, opened: () -> Unit) {
+    val target = browser.pending ?: return
+    val onOpened by rememberUpdatedState(opened)
+    val isReady = state.isReady && !state.isSaveBlocked && state.local.initialized
+    LaunchedEffect(target, isReady, state.pairingRevision) {
+        if (isReady) {
+            val item = target.quickList?.let { TodoItem("", it, "") }
+                ?: state.items.find { it.id == target.item }
+            val session = item?.let { repository.edit(it) }
+            browser.show(target, state.pairingRevision, session)
+            onOpened()
         }
     }
 }
@@ -253,7 +293,9 @@ private fun AlertSettings() {
 
 @Composable
 private fun SettingsScreen(repository: TodoRepository, state: ScreenState, pairAgain: () -> Unit) {
-    val vpn = remember(state.pairingRevision, state.vpn) { TextFieldState(state.vpn) }
+    val vpn = rememberSaveable(state.pairingRevision, state.vpn, saver = TextFieldState.Saver) {
+        TextFieldState(state.vpn)
+    }
     var isConfirming by remember { mutableStateOf(false) }
     Form {
         Heading(state.status)

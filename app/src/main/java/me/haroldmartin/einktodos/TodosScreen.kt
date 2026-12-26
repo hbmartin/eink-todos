@@ -15,7 +15,6 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.rememberCoroutineScope
@@ -49,22 +48,73 @@ internal enum class Filter(val label: String) {
     COMPLETED("Completed"),
 }
 
-internal class BrowserModel : ViewModel() {
-    @Suppress("AvoidVarsExceptWithDelegate") // This cache does not drive recomposition.
-    private var current: Browse? = null
+// Each delivery has its own identity, even when the same widget row is tapped twice.
+@Suppress("UseDataClass")
+internal class LaunchTarget(
+    val item: String? = null,
+    val quickList: String? = null,
+    val missed: Set<String> = emptySet(),
+)
 
-    fun page(intent: Intent, revision: Int): Browse = current?.takeIf { it.revision == revision }
-        ?: Browse(intent, revision, viewModelScope).also { current = it }
+internal class BrowserModel : ViewModel() {
+    private var current by mutableStateOf<Browse?>(null)
+    var pending by mutableStateOf<LaunchTarget?>(null)
+
+    fun receive(intent: Intent) {
+        val item = intent.getStringExtra(OPEN_ITEM)
+        val quick = intent.getStringExtra(QUICK_ADD)
+        val missed = intent.getStringArrayExtra(MISSED).orEmpty().toSet()
+        if (item == null && quick == null && missed.isEmpty()) return
+        pending = LaunchTarget(item, quick, missed)
+        intent.removeExtra(OPEN_ITEM)
+        intent.removeExtra(QUICK_ADD)
+        intent.removeExtra(MISSED)
+    }
+
+    fun page(revision: Int): Browse = current?.takeIf { it.revision == revision }
+        ?: Browse(revision, viewModelScope).also { current = it }
+
+    fun show(target: LaunchTarget, revision: Int, session: EditSession?) {
+        if (pending !== target) return
+        pending = null
+        val old = current?.takeIf { it.revision == revision }
+        val editor = old?.editor
+        val isSameDraft = editor != null && editor.item.id == target.item && editor.isDirty
+        if (isSameDraft || (session == null && target.missed.isEmpty())) return
+        val isRetained = editor?.isDirty == true || target.quickList != null
+        val page = Browse(
+            revision = revision,
+            scope = viewModelScope,
+            isQuickAdd = target.quickList != null,
+            missed = target.missed,
+            previous = if (isRetained) old else old?.previous,
+        )
+        session?.let(page::open)
+        current = page
+    }
+
+    fun back(page: Browse) {
+        if (current !== page) return
+        when {
+            page.isPicking -> page.isPicking = false
+            page.editor != null && page.missed.isNotEmpty() -> page.editor = null
+            page.previous != null -> current = page.previous
+            else -> page.editor = null
+        }
+    }
 }
 
-internal class Browse(intent: Intent, val revision: Int, private val scope: kotlinx.coroutines.CoroutineScope) {
-    val isQuickAdd = intent.hasExtra(QUICK_ADD)
-    val missed = intent.getStringArrayExtra(MISSED).orEmpty().toSet().also { intent.removeExtra(MISSED) }
+internal class Browse(
+    val revision: Int,
+    private val scope: kotlinx.coroutines.CoroutineScope,
+    val isQuickAdd: Boolean = false,
+    val missed: Set<String> = emptySet(),
+    val previous: Browse? = null,
+) {
     var listId by mutableStateOf(if (missed.isEmpty()) null else MISSED)
     var isPicking by mutableStateOf(false)
     var filter by mutableStateOf(Filter.ACTIVE)
     var editor by mutableStateOf<EditorDraft?>(null)
-    var hasHandledIntent by mutableStateOf(false)
 
     fun open(session: EditSession) {
         editor = EditorDraft(session, scope)
@@ -87,30 +137,19 @@ internal class Browse(intent: Intent, val revision: Int, private val scope: kotl
 }
 
 @Composable
-internal fun TodosScreen(repository: TodoRepository, state: ScreenState, intent: Intent, browser: BrowserModel) {
-    val page = browser.page(intent, state.pairingRevision)
+internal fun TodosScreen(repository: TodoRepository, state: ScreenState, browser: BrowserModel) {
+    val page = browser.page(state.pairingRevision)
     val lists = state.local.snapshot.lists
-    LaunchedEffect(page, state.local.initialized) {
-        if (state.local.initialized && !page.hasHandledIntent) {
-            val id = intent.getStringExtra(OPEN_ITEM)
-            val list = intent.getStringExtra(QUICK_ADD)
-            val item = state.items.find { it.id == id }
-            if (item != null) repository.edit(item)?.let(page::open)
-            if (list != null) repository.edit(TodoItem("", list, ""))?.let(page::open)
-            page.hasHandledIntent = true
-            intent.removeExtra(OPEN_ITEM)
-            intent.removeExtra(QUICK_ADD)
-        }
+    val activity = LocalActivity.current
+    val back: () -> Unit = {
+        if (page.isQuickAdd && page.previous == null) activity?.finish() else browser.back(page)
     }
-    BackHandler(page.editor != null || page.isPicking) {
-        page.editor = null
-        page.isPicking = false
-    }
+    BackHandler(page.editor != null || page.isPicking || page.previous != null, back)
     Column {
         val selected = page.editor
         when {
-            selected != null && page.isQuickAdd -> WidgetAdd(selected, lists, repository)
-            selected != null -> Details(selected, lists, repository) { page.editor = null }
+            selected != null && page.isQuickAdd -> WidgetAdd(selected, lists, repository) { back() }
+            selected != null -> Details(selected, lists, repository) { back() }
             page.isPicking -> ListPicker(state, page)
             else -> TodoListView(state, page, repository)
         }
@@ -130,12 +169,11 @@ private fun ListPicker(state: ScreenState, page: Browse) {
 }
 
 @Composable
-private fun WidgetAdd(editor: EditorDraft, lists: List<TodoList>, repository: TodoRepository) {
-    val activity = LocalActivity.current
-    Dialog(onDismissRequest = { activity?.finish() }) {
+private fun WidgetAdd(editor: EditorDraft, lists: List<TodoList>, repository: TodoRepository, close: () -> Unit) {
+    Dialog(onDismissRequest = close) {
         Surface(color = RisoTheme.colors.background) {
             Column(Modifier.padding(horizontal = 18.dp)) {
-                Details(editor, lists, repository) { activity?.finish() }
+                Details(editor, lists, repository) { close() }
             }
         }
     }

@@ -17,6 +17,15 @@ internal class Checkpoint(
     private val directory = file.toAbsolutePath().parent
     private var uncertain = false
 
+    fun confirmReplacement(reopen: () -> Unit) {
+        check(uncertain)
+        syncDirectory(directory)
+        reopen()
+        uncertain = false
+    }
+
+    val needsRecovery get() = uncertain
+
     fun write(encode: (DataOutputStream) -> Unit) {
         check(!uncertain) { "Reopen the document after a failed directory sync" }
         if (!Files.exists(file)) {
@@ -35,8 +44,7 @@ internal class Checkpoint(
             // A failed flush after rename leaves the new file visible. Never
             // overwrite it from an older in-memory branch in this process.
             uncertain = true
-            syncDirectory(directory)
-            uncertain = false
+            confirmReplacement { }
         } finally {
             Files.deleteIfExists(tmp)
         }

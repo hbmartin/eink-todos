@@ -67,6 +67,7 @@ internal data class ScreenState(
     val isFresh: Boolean = false,
     val vpn: String = "",
     val isAccessMissing: Boolean = false,
+    val isSaveBlocked: Boolean = false,
     val problem: String? = null,
     val removing: List<TodoItem> = emptyList(),
 ) {
@@ -85,6 +86,14 @@ internal data class ScreenState(
         }
 }
 
+internal enum class NetworkMode { OFF, DISCOVER, SYNC }
+
+internal fun ScreenState.networkMode(active: Boolean) = when {
+    !active || isAccessMissing -> NetworkMode.OFF
+    !isPaired || isStopped || isSaveBlocked -> NetworkMode.DISCOVER
+    else -> NetworkMode.SYNC
+}
+
 private const val UNDO_MS = 6_000L
 private const val POLL_MS = 1_000L
 private const val WORK_TIMEOUT_MS = 25_000L
@@ -92,12 +101,14 @@ private const val PERIOD_MINUTES = 15L
 private const val PERIODIC = "periodic"
 
 // The Mac can be reachable on local Wi-Fi without validated internet access.
-private val connected = Constraints.Builder()
-    .setRequiredNetworkRequest(
-        NetworkRequest.Builder().removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN).build(),
-        NetworkType.CONNECTED,
-    )
-    .build()
+private val connected by lazy {
+    Constraints.Builder()
+        .setRequiredNetworkRequest(
+            NetworkRequest.Builder().removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN).build(),
+            NetworkType.CONNECTED,
+        )
+        .build()
+}
 
 private const val FP_LENGTH = 12
 private const val REVOKED = "revoked"
@@ -236,8 +247,9 @@ internal class TodoRepository(
         val isAllowed = app.networkAllowed()
         update { copy(isAccessMissing = !isAllowed) }
         // Pair again needs discovery even when dialing the old credential is disabled.
-        discovery.active(isAllowed && isActive)
-        if (!isActive || !isAllowed || state.value.isStopped) return
+        val mode = state.value.networkMode(isActive)
+        discovery.active(mode != NetworkMode.OFF)
+        if (mode != NetworkMode.SYNC) return
         val pair = pairing ?: return
         val token = generation
         val path = path(pair, "repo")
@@ -289,8 +301,12 @@ internal class TodoRepository(
             update { copy(local = local.state, isSynced = isSent && event == HostEvent.CONNECTED) }
             if (hasChanged) refreshSurfaces()
         }.onFailure {
-            disconnect()
-            update { copy(problem = "Could not sync. Your saved edits are on this device.") }
+            if (local.needsRecovery) {
+                pauseForRecovery()
+            } else {
+                disconnect()
+                update { copy(problem = "Could not sync. Your saved edits are on this device.") }
+            }
         }
     }
 
@@ -363,7 +379,7 @@ internal class TodoRepository(
         runCatching { checkNotNull(replica).edit(item) }.getOrNull()
     }
 
-    suspend fun save(editor: EditSession, value: TodoItem) = mutate { save(editor, value) }
+    suspend fun save(editor: EditSession, value: TodoItem) = mutate(waitForRecovery = true) { save(editor, value) }
 
     suspend fun complete(id: String, done: Boolean) = mutate { complete(id, done) }
 
@@ -391,26 +407,71 @@ internal class TodoRepository(
         }
     }
 
-    private suspend fun mutate(action: Replica.() -> Unit): Boolean = withContext(io) {
-        runCatching {
-            val local = checkNotNull(replica)
-            local.action()
-            if (state.value.local === local.state) return@withContext true
-            update { copy(local = local.state, isSynced = false, problem = null) }
-            refreshSurfaces()
-            if (state.value.event == HostEvent.REVOKED) return@withContext true
-            runCatching {
-                work.enqueueUniqueWork(
-                    "changes",
-                    ExistingWorkPolicy.REPLACE,
-                    OneTimeWorkRequestBuilder<SyncWorker>().setConstraints(connected).build(),
-                )
+    private fun pauseForRecovery() {
+        disconnect()
+        update { copy(isSaveBlocked = true, problem = null) }
+    }
+
+    fun retryLocalSave() {
+        scope.launch {
+            val local = replica ?: return@launch
+            if (!local.needsRecovery) return@launch
+            runCatching { local.retryCheckpoint() }.onSuccess {
+                publishSave(local)
+                if (isActive) reconnect()
             }.onFailure {
-                update { copy(problem = "Saved locally. Reopen the app to retry sync.") }
+                update { copy(problem = "Still unable to save. Check device storage and retry.") }
             }
+        }
+    }
+
+    private fun publishSave(local: Replica) {
+        update { copy(local = local.state, isSaveBlocked = false, isSynced = false, problem = null) }
+        refreshSurfaces()
+        if (state.value.event == HostEvent.REVOKED) return
+        runCatching {
+            work.enqueueUniqueWork(
+                "changes",
+                ExistingWorkPolicy.REPLACE,
+                OneTimeWorkRequestBuilder<SyncWorker>().setConstraints(connected).build(),
+            )
         }.onFailure {
-            update { copy(problem = "Could not save. Confirm the todo and its list still exist.") }
-        }.isSuccess
+            update { copy(problem = "Saved locally. Reopen the app to retry sync.") }
+        }
+    }
+
+    private suspend fun mutate(
+        waitForRecovery: Boolean = false,
+        action: Replica.() -> Unit,
+    ): Boolean = withContext(io) {
+        val local = replica ?: return@withContext false
+        if (local.needsRecovery) return@withContext false
+        runCatching { local.action() }.fold(
+            onSuccess = {
+                if (state.value.local !== local.state) publishSave(local)
+                true
+            },
+            onFailure = { saveFailed(local, it, waitForRecovery) },
+        )
+    }
+
+    private suspend fun saveFailed(local: Replica, failure: Throwable, waitForRecovery: Boolean): Boolean {
+        if (local.needsRecovery) {
+            pauseForRecovery()
+            // Resume only the submitting editor. Broadcasts must return promptly.
+            if (waitForRecovery) {
+                state.first { !it.isSaveBlocked }
+                return replica === local
+            }
+        } else {
+            val message = if (failure is java.io.IOException) {
+                "Could not save locally. Check device storage and retry."
+            } else {
+                "Could not save. Confirm the todo and its list still exist."
+            }
+            update { copy(problem = message) }
+        }
+        return false
     }
 
     suspend fun reschedule() = withContext(io) { alerts.refresh(state.value) }
@@ -419,12 +480,12 @@ internal class TodoRepository(
     // while returning from withContext cannot skip the non-suspending cleanup.
     suspend fun syncOnce(): Boolean = withContext(io) {
         val ready = state.first { it.isReady }
-        if (!ready.isPaired || ready.isStopped) return@withContext true
+        if (!ready.isPaired || ready.isStopped || ready.isSaveBlocked) return@withContext true
         workers++
         try {
             if (session == null) reconnect()
             withTimeoutOrNull(WORK_TIMEOUT_MS) {
-                state.first { it.isSynced || it.isStopped || it.isAccessMissing || !it.isPaired }
+                state.first { it.isSynced || it.networkMode(active = true) != NetworkMode.SYNC }
                 true
             } ?: false
         } finally {
