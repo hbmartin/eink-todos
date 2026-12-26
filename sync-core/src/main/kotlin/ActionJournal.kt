@@ -203,7 +203,9 @@ class ActionJournal(
     // queue. A failed write with unknown contents must go through normal review.
     // The replacement keeps deadlines and earns its own proof when reopened.
     fun restoreMissing(canceled: PendingAction?) {
-        if (!missing || !Files.notExists(file)) return
+        // Retry can be the first operation after a confirmed queue disappears.
+        val canRestore = missing || (directoryPending && !uncertain && !needsReview)
+        if (!canRestore || !Files.notExists(file)) return
         val remaining = waiting.values.filterNot { it == canceled }
         if (remaining.isEmpty()) return
         Checkpoint(file, syncDirectory).write(TEMP) { output ->

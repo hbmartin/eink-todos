@@ -106,6 +106,7 @@ private fun TodosApp(repository: TodoRepository, browser: BrowserModel) {
         state.problem?.let { Text(it, Modifier.padding(vertical = 8.dp), fontWeight = FontWeight.Bold) }
         when {
             !state.isReady -> Text("Opening lists…")
+            state.startupBlock != null -> RetryStartup(checkNotNull(state.startupBlock), repository)
             state.review != null -> ReviewActions(checkNotNull(state.review), repository)
             state.isSaveBlocked -> PausedSave(state, repository)
             !state.isPaired || isPairAgain -> PairScreen(repository, state)
@@ -132,7 +133,7 @@ private fun AppHeader(state: ScreenState, isBack: Boolean, click: () -> Unit) {
             style = MaterialTheme.typography.headlineSmall,
             fontWeight = FontWeight.Bold,
         )
-        if (state.isPaired && !state.isSaveBlocked) {
+        if (state.isPaired && state.startupBlock == null && !state.isSaveBlocked) {
             RisoButton(onClick = click) { Text(if (isBack) "Back" else "Settings") }
         }
     }
@@ -210,7 +211,6 @@ private const val PIN_LENGTH = 6
 
 @Composable
 private fun PairScreen(repository: TodoRepository, state: ScreenState) {
-    state.startupBlock?.let { return RetryStartup(it, repository) }
     val macs by repository.macs.collectAsStateWithLifecycle()
     val address = rememberTextFieldState()
     val pin = remember { TextFieldState() }

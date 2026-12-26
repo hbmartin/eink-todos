@@ -21,6 +21,10 @@ One serialized repository serves the activity, widget, workers and notification 
 
 If directory sync fails after replacement, retry the directory sync once and reopen the visible checkpoint. Verify its heads, pending count and journal against the submitted change. If recovery still fails, suspend edits and merges until **Retry local save** succeeds. Never replay an addition or overwrite the new file from the previous in-memory document.
 
+If the pairing opens but the checkpoint does not, offer **Retry** and a confirmed **Restore from Mac**. Check the document ID and try opening the checkpoint again. If it still fails, atomically move only that checkpoint to a unique private `local.unreadable-*` sibling and sync the directory. Keep the pairing, action journal and Repo. The archived checkpoint stays with the document through unpairing. Edits confined to that file may be unrecoverable.
+
+Check journal ownership on open and keep matching actions across restarts while waiting for the first Mac snapshot. Once the snapshot is saved, verify the journal again and replay eligible actions before publishing sync status. If replay changes the heads, wait for the Mac to confirm them. A damaged journal needs review against the restored lists.
+
 ### Accepted actions
 
 Android keeps a second private file, `actions`, in `noBackupFilesDir`. It holds swipes during **Undo** and completions or reopenings that must be recorded before the checkpoint can change. Action IDs identify individual requests. Each action names the document, pairing, todo and intended change. Each deletion also stores its original deadline. Undo identifies the swipe, document, pairing and todo. A retirement refers to the ID of a change already saved in the checkpoint.
@@ -37,7 +41,7 @@ After confirming the journal file, its directory and the saved pairing ID, appen
 
 If only the journal directory check fails, require a readable, undamaged file with matching proof. Check that file again before accepting a completion or Undo, including a duplicate tap. Flush new actions in place without creating a file. Keep replay, editing and sync paused until Retry confirms the directory. A failed file check, missing proof or unresolved cancellation blocks new completions.
 
-If an existing journal vanishes before an append or retirement, stop using that handle. Only an explicit Retry can rebuild the missing file from the accepted actions still in memory. Omit any known Undo and preserve the original swipe deadlines. Never overwrite a file that has reappeared. Confirm the replacement independently. A process restart cannot restore records that are absent from disk.
+If an existing journal vanishes before an append or retirement, stop using that handle. During a directory pause, check for disappearance on Retry even if there was no further tap. Only an explicit Retry can rebuild the missing file from the accepted actions still in memory. Exclude the exact swipe targeted by a known Undo or an uncertain completion or reopening. A failed tap does not itself authorize a new completion or reopening. Keep unrelated swipe deadlines. Never overwrite a file that has reappeared. Confirm the replacement independently. A process restart cannot restore records that are absent from disk.
 
 When the queue empties, retain a leading confirmation record. In a migrated file, proof may follow older actions. Keep all later cancellations until the empty queue can be confirmed, truncated and marked again. A queue with only proof has no pending changes.
 
@@ -53,9 +57,11 @@ Inspect the full history before replay or compaction. Ignore a torn final ordina
 
 After **Retry local save**, offer review if damage persists. Show only matching actions that can change a saved todo in this document and pairing. Omit verified cancellations. Require a single explicit change or **Skip** per todo, including when several requests conflict. No deletion is preselected. Allow recovery with no eligible actions.
 
-Review is the sole exception to in-place appends. Verify the original is unchanged, preserve a byte-for-byte private copy and sync its directory. Verify the copy by digest before atomically installing a clean queue with the checkpoint writer. The queue contains only approved actions, possibly none. Explicitly approved deletions are due immediately. Reopen and verify the queue before replay. An interruption before replacement leaves the old file requiring review. After replacement, only the approved queue can run.
+Review can replace a damaged journal. Verify the original is unchanged, preserve a byte-for-byte private copy and sync its directory. Verify the copy by digest before atomically installing a clean queue with the checkpoint writer. The queue contains only approved actions, possibly none. Explicitly approved deletions are due immediately. Reopen and verify the queue before replay. An interruption before replacement leaves the old file requiring review. After replacement, only the approved queue can run.
 
-Archives stay local and are never read for replay. Revocation keeps them and the saved edits. Unpairing removes the queue, recovery files and pairing ID. Retry cleanup on a confirmed unpaired start and check again before sending a PIN. Block pairing and offer **Retry** if cleanup fails. A failed credential read preserves the files and offers another read or an explicit, confirmed Unpair. The same confirmation is available during a journal directory pause. Keep the live session and scheduled sync work until credential removal succeeds. Retry key and file cleanup separately once the credential is gone. A fresh pairing saves a new ID even for the same document. **Pair again** after revocation preserves the existing ID and pending actions.
+Journal archives stay local and are never read for replay. Revocation keeps them and the saved edits. A failed credential read preserves the files and offers another read or an explicit, confirmed Unpair. The same confirmation is available during a journal directory pause. Keep the live session and scheduled sync work until credential removal succeeds.
+
+After verifying the credential is absent, remove the queue, journal recovery files and pairing ID. Block pairing and offer **Retry** if these steps fail. Try deleting the unused Keystore key independently. A refused key deletion allows file cleanup and pairing to proceed. Retry cleanup on a confirmed unpaired start and check again before sending a PIN. A fresh pairing saves a new ID even for the same document. **Pair again** after revocation preserves the existing ID and pending actions.
 
 ### Additions awaiting delivery
 

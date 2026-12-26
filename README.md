@@ -12,7 +12,9 @@ Use Apple Reminders on an Android 10+ device through [Todos-Mac](https://github.
 
 If discovery fails, check local network permission and try a typed address. If a pairing was revoked, choose **Pair again** for the same document. **Unpair** forgets the credential and cancels background tasks and alerts. The private document and unsent edits remain available when you pair with the same document again. Clearing Android app data erases them.
 
-If you see **Finish unpairing**, check storage and tap **Retry**. Android removes the remaining private recovery files before you can enter a new PIN. If you see **Could not open local data**, **Retry** reads the saved pairing again and preserves its files. If you cannot recover it, choose **Unpair** and confirm to start a new pairing. This discards pending actions and private recovery copies. Saved edits stay on the device.
+If you see **Finish unpairing**, check storage and tap **Retry**. Android removes the remaining action files before you can enter a new PIN. If you see **Could not open local data**, **Retry** reads the saved pairing again and preserves its files. If you cannot recover it, choose **Unpair** and confirm to start a new pairing. This discards pending actions and their private recovery copies. Saved edits stay on the device.
+
+If you see **Could not open saved todos**, check storage and tap **Retry** first. If the file remains unreadable, choose **Restore from Mac** and confirm. Android keeps a private copy of the unreadable file, keeps your pairing and waits for the Mac to send the lists. Pending actions can then be applied or reviewed. Edits that only existed in the unreadable file may be lost.
 
 | Status | What to do |
 | --- | --- |
@@ -35,7 +37,7 @@ If you see **Finish unpairing**, check storage and tap **Retry**. Android remove
 - If Android shows **Local save interrupted**, check available storage and tap **Retry local save**. You can retry offline or after revocation. If a retry fails, you can still undo a verified swipe for the time left. The widget tells you when to retry or review changes in the app.
 - A widget or reminder can still record a completion during a pause if Android can verify the file and save your tap. Accepted changes survive a restart and apply once storage recovers. If Android reports that it could not complete the todo, open the app, recover the save and tap the todo again.
 - If you see **Check pending changes**, tap **Retry local save**. If the file is damaged, review each listed todo. Choose a change or **Skip** for each one, then tap **Finish recovery**. Android applies only your choices. Changes it could not identify cannot be recovered this way. The app keeps a private copy on this device until you unpair.
-- You can also choose **Unpair** from **Check pending changes** or while Android is waiting to verify the directory for pending changes. Confirming discards outstanding actions, including swipes still waiting for **Undo**, and removes private recovery copies. Saved edits stay on the device. If Android cannot remove the pairing, it keeps the existing sync schedule.
+- You can also choose **Unpair** from **Check pending changes** or while Android is waiting to verify the directory for pending changes. Confirming discards outstanding actions, including swipes still waiting for **Undo**, and removes their recovery copies. Saved edits and any unreadable document copies stay on the device. If Android cannot remove the pairing, it keeps the existing sync schedule.
 - Opening a notification or widget row keeps the list, filter and scroll position beneath it. Press Back to return. A new notification or row replaces the last one if you changed nothing in it. An unfinished draft stays open beneath. Press Back or open that todo again to return to it. An unsaved VPN address also survives rotation in Settings.
 
 ## Build and test

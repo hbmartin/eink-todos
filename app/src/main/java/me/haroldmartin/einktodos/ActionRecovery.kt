@@ -19,7 +19,7 @@ import me.haroldmartin.todos.sync.PendingAction
 import me.haroldmartin.todos.sync.TodoItem
 
 internal enum class SavePause { CHECKPOINT, DIRECTORY, JOURNAL }
-internal enum class StartupBlock { READ, CLEANUP }
+internal enum class StartupBlock { READ, DOCUMENT, CLEANUP }
 internal enum class Operation { COMPLETE, REOPEN, REMOVE, UNDO }
 internal data class ActionKey(val todo: String, val operation: Operation)
 
@@ -52,15 +52,38 @@ internal val ScreenState.recoveryNotice: String
 @Composable
 internal fun RetryStartup(block: StartupBlock, repository: TodoRepository) {
     Form {
-        if (block == StartupBlock.CLEANUP) {
-            Heading("Finish unpairing")
-            Text("Could not finish removing private pairing data. Check device storage and retry before pairing.")
-        } else {
-            Heading("Could not open local data")
-            Text("Your files are still on this device. Retry to open your saved pairing.")
+        when (block) {
+            StartupBlock.CLEANUP -> {
+                Heading("Finish unpairing")
+                Text("Could not finish removing private pairing data. Check device storage and retry before pairing.")
+            }
+            StartupBlock.READ -> {
+                Heading("Could not open local data")
+                Text("Your files are still on this device. Retry to open your saved pairing.")
+            }
+            StartupBlock.DOCUMENT -> {
+                Heading("Could not open saved todos")
+                Text("Your pairing and pending actions are still saved. Check device storage and retry.")
+            }
         }
         RisoButton(onClick = repository::retryStartup) { Text("Retry") }
         if (block == StartupBlock.READ) UnpairControls(repository)
+        if (block == StartupBlock.DOCUMENT) RestoreControls(repository)
+    }
+}
+
+@Composable
+private fun RestoreControls(repository: TodoRepository) {
+    var isConfirming by remember { mutableStateOf(false) }
+    Column {
+        if (isConfirming) {
+            Text("Keep a private copy of the unreadable file and fetch your lists from the Mac?")
+            Text("Edits saved only in that file may be lost. Pending actions will wait for the lists to arrive.")
+            RisoButton(onClick = repository::restoreFromMac) { Text("Confirm restore") }
+            RisoButton(onClick = { isConfirming = false }) { Text("Cancel") }
+        } else {
+            RisoButton(onClick = { isConfirming = true }) { Text("Restore from Mac") }
+        }
     }
 }
 
@@ -120,7 +143,7 @@ internal fun PausedSave(state: ScreenState, repository: TodoRepository) {
 internal fun UnpairControls(repository: TodoRepository) {
     var isConfirming by remember { mutableStateOf(false) }
     if (isConfirming) {
-        Text("Unpair and discard pending actions and private recovery copies? Saved edits stay on this device.")
+        Text("Unpair and discard pending actions and their recovery copies? Saved document files stay on this device.")
         RisoButton(onClick = repository::unpair) { Text("Confirm unpair") }
         RisoButton(onClick = { isConfirming = false }) { Text("Cancel") }
     } else {
