@@ -9,6 +9,7 @@ import org.automerge.Document
 import org.automerge.ObjectId
 import org.automerge.ObjectType
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
@@ -47,7 +48,7 @@ class BrowseTest {
         assertSame(editor, browser.page(1).editor)
         assertEquals("Friday", editor.notes.text.toString())
         assertNull(browser.page(2).editor)
-        assertNull(browser.page(2).previous)
+        assertFalse(browser.hasPrevious)
     }
 
     private fun BrowserModel.launch(target: LaunchTarget, item: TodoItem): Browse {
@@ -63,17 +64,18 @@ class BrowseTest {
         val blank = TodoItem("", "work", "")
         val cold = BrowserModel()
         cold.launch(LaunchTarget(quickList = "work"), blank)
-        assertNull(cold.launch(LaunchTarget(quickList = "work"), blank).previous)
+        cold.launch(LaunchTarget(quickList = "work"), blank)
+        // Back from here leaves the app and returns to the widget.
+        assertFalse(cold.hasPrevious)
 
         val browser = BrowserModel()
         val list = browser.page(1)
         browser.launch(LaunchTarget(quickList = "work"), blank)
         val typed = browser.launch(LaunchTarget(quickList = "work"), blank)
-        assertSame(list, typed.previous)
         typed.type("Friday")
         val next = browser.launch(LaunchTarget(quickList = "work"), blank)
-        assertSame(typed, next.previous)
         browser.back(next)
+        assertSame(typed, browser.page(1))
         browser.back(typed)
         assertSame(list, browser.page(1))
     }
@@ -89,14 +91,13 @@ class BrowseTest {
         val draft = list.type("Friday")
 
         browser.launch(LaunchTarget(item = "b"), milk)
-        val first = browser.launch(LaunchTarget(item = "a"), call)
-        assertSame(draft, first.editor)
-        assertSame(list, first.previous)
-        assertNull(list.editor)
+        assertSame(draft, browser.launch(LaunchTarget(item = "a"), call).editor)
+        assertSame(list, browser.page(1))
 
         val other = browser.launch(LaunchTarget(item = "b"), milk).type("Oat")
         val second = browser.launch(LaunchTarget(item = "a"), call)
         assertSame(draft, second.editor)
+        assertNull(list.editor)
         browser.back(second)
         assertSame(other, browser.page(1).editor)
         browser.back(browser.page(1))
@@ -146,17 +147,124 @@ class BrowseTest {
             val covering = browser.page(1)
             covering.editor = null
 
-            browser.open(covering, EditSession(call.copy(title = "Call home"), null))
-            val moved = checkNotNull(browser.page(1).editor)
-            assertNotSame(draft, moved)
-            assertEquals("Call home", moved.title.text.toString())
-            assertEquals("Friday", moved.notes.text.toString())
+            val fresh = EditSession(call.copy(title = "Call home"), null)
+            browser.open(covering, fresh)
+            assertSame(draft, browser.page(1).editor)
+            runBlocking {
+                draft.refresh(object : TodoStore {
+                    override suspend fun resume(editor: EditSession) = fresh
+                    override suspend fun save(editor: EditSession, value: TodoItem) = false
+                })
+            }
+            assertSame(fresh, draft.session)
+            assertEquals("Call home", draft.title.text.toString())
+            assertEquals("Friday", draft.notes.text.toString())
             browser.back(browser.page(1))
             assertSame(covering, browser.page(1))
             assertNull(list.editor)
         } finally {
             doc.free()
         }
+    }
+
+    private fun BrowserModel.launchGroup(vararg ids: String): Browse {
+        val target = LaunchTarget(missed = ids.toSet())
+        pending = target
+        show(target, 1, null)
+        return page(1)
+    }
+
+    @Test
+    fun launchesReturnToTheSelectedListAndFilter() {
+        val call = TodoItem("a", "home", "Call")
+        val milk = TodoItem("b", "home", "Buy milk")
+        val browser = BrowserModel()
+        val list = browser.page(1)
+        list.select("work")
+        list.filter = Filter.COMPLETED
+        val position = list.scroll
+        val launches = listOf<() -> Browse>(
+            { browser.launch(LaunchTarget(item = "a"), call) },
+            { browser.launch(LaunchTarget(item = "a"), call) },
+            { browser.launchGroup("a", "b") },
+            { browser.launchGroup("b", "c") },
+            { browser.launch(LaunchTarget(item = "b"), milk) },
+        )
+        fun expectWork() {
+            assertSame(list, browser.page(1))
+            assertEquals("work", list.listId)
+            assertEquals(Filter.COMPLETED, list.filter)
+            assertSame(position, list.scroll)
+            assertNull(list.editor)
+            assertFalse(browser.hasPrevious)
+        }
+        // One Back is enough after each launch and after all of them.
+        for (launch in launches) {
+            browser.back(launch())
+            expectWork()
+        }
+        browser.back(launches.map { it() }[launches.lastIndex])
+        expectWork()
+
+        // An open row without edits closes. Back goes to the list it came from.
+        browser.open(list, EditSession(call, null))
+        browser.back(browser.launch(LaunchTarget(item = "b"), milk))
+        expectWork()
+    }
+
+    @Test
+    fun rowOpenedInAMissedGroupReturnsToTheGroupFirst() {
+        val browser = BrowserModel()
+        val list = browser.page(1)
+        list.select("work")
+        val group = browser.launchGroup("a", "b")
+        browser.open(group, EditSession(TodoItem("a", "home", "Call"), null))
+        browser.back(group)
+        assertSame(group, browser.page(1))
+        assertEquals(MISSED, group.listId)
+        browser.back(group)
+        assertSame(list, browser.page(1))
+    }
+
+    @Test
+    fun listPickedInAMissedGroupBecomesTheListToReturnTo() {
+        val browser = BrowserModel()
+        val list = browser.page(1)
+        val group = browser.launchGroup("a", "b")
+        group.select("home")
+        group.filter = Filter.ALL
+        browser.back(browser.launch(LaunchTarget(item = "c"), TodoItem("c", "work", "Post")))
+        assertSame(group, browser.page(1))
+        assertEquals("home", group.listId)
+        assertEquals(Filter.ALL, group.filter)
+        browser.back(group)
+        assertSame(list, browser.page(1))
+    }
+
+    @Test
+    fun quickAddReturnsToTheReminderItCovered() {
+        val browser = BrowserModel()
+        val list = browser.page(1)
+        list.filter = Filter.COMPLETED
+        val reminder = browser.launch(LaunchTarget(item = "a"), TodoItem("a", "home", "Call"))
+        repeat(2) { browser.launch(LaunchTarget(quickList = "work"), TodoItem("", "work", "")) }
+        assertEquals(PageKind.QUICK_ADD, browser.page(1).kind)
+        browser.back(browser.page(1))
+        assertSame(reminder, browser.page(1))
+        browser.back(reminder)
+        assertSame(list, browser.page(1))
+        assertEquals(Filter.COMPLETED, list.filter)
+    }
+
+    @Test
+    fun missingTodoLeavesTheCurrentPageAlone() {
+        val browser = BrowserModel()
+        val reminder = browser.launch(LaunchTarget(item = "a"), TodoItem("a", "home", "Call"))
+        val gone = LaunchTarget(item = "gone")
+        browser.pending = gone
+        browser.show(gone, 1, null)
+        assertNull(browser.pending)
+        assertSame(reminder, browser.page(1))
     }
 
     @Test

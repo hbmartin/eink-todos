@@ -11,6 +11,7 @@ import android.content.Context
 import android.content.Intent
 import android.os.Build
 import android.os.Bundle
+import android.widget.Toast
 import androidx.core.content.edit
 import me.haroldmartin.todos.sync.TodoItem
 import me.haroldmartin.todos.sync.schedule
@@ -146,7 +147,9 @@ class AlertReceiver : BroadcastReceiver() {
                 repository.state.first { it.isReady }
                 val id = intent.getStringExtra(OPEN_ITEM)
                 if (intent.action == COMPLETE && id != null) {
-                    repository.complete(id, true)
+                    if (!repository.complete(id, true)) {
+                        Toast.makeText(context, "Reminder not completed. Open the app.", Toast.LENGTH_LONG).show()
+                    }
                 } else {
                     repository.reschedule()
                 }

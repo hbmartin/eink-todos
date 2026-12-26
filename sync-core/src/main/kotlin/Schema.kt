@@ -68,6 +68,11 @@ class TextEdit internal constructor(
     private val id: String, private val field: String, private val row: ObjectId,
     private val text: ObjectId, private val heads: Array<ChangeHash>, private val old: String
 ) {
+    internal fun isCurrent(doc: Document) = runCatching {
+        doc.validateTodo(id)
+        doc.map(doc.map(ObjectId.ROOT, "todos"), id) == row && doc.textId(row, field) == text
+    }.getOrDefault(false)
+
     fun commit(doc: Document, next: String) {
         require(next.toByteArray().decodeToString() == next)
         require((doc.get(ObjectId.ROOT, "schemaVersion").get() as AmValue.Int).value == 1L)

@@ -17,6 +17,8 @@ internal class Checkpoint(
     private val directory = file.toAbsolutePath().parent
     private var uncertain = false
 
+    fun confirm() = syncDirectory(directory)
+
     fun confirmReplacement(reopen: () -> Unit) {
         check(uncertain)
         syncDirectory(directory)

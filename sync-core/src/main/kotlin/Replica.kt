@@ -21,6 +21,9 @@ data class LocalState(
 class Replica internal constructor(private val file: Path, private val checkpoint: Checkpoint) : AutoCloseable {
     constructor(file: Path) : this(file, Checkpoint(file))
 
+    /** Device tests replace [syncDirectory] to interrupt a save after its file is in place. */
+    constructor(file: Path, syncDirectory: (Path) -> Unit) : this(file, Checkpoint(file, syncDirectory))
+
     private var current: Document? = null
     private class Replacement(val heads: Set<ChangeHash>, val pending: Int, val drafts: Drafts)
     private var replacement: Replacement? = null
@@ -63,12 +66,39 @@ class Replica internal constructor(private val file: Path, private val checkpoin
         replacement = null
     }
 
-    fun edit(item: TodoItem): EditSession {
-        val isDraft = state.drafts.orphaned.any { it.id == item.id }
-        val existing = state.snapshot.items.firstOrNull { it.id == item.id }
-        return if (isDraft || item.id.isEmpty()) EditSession(item, null)
-        else EditSession(requireNotNull(existing), checkNotNull(current))
+    // The process can stop after a rename but before the directory sync. The next one then opens a
+    // checkpoint that a power loss could still undo.
+    internal fun confirm() {
+        check(!needsRecovery)
+        checkpoint.confirm()
     }
+
+    fun edit(item: TodoItem) =
+        if (item.id.isEmpty()) EditSession(item, null) else requireNotNull(open(item.id))
+
+    /** Open a todo from its list or from Needs a list. Return null once it is gone from both. */
+    fun open(id: String): EditSession? {
+        state.drafts.orphaned.find { it.id == id }?.let { return EditSession(it, null) }
+        val item = state.snapshot.items.find { it.id == id && isListed(it) } ?: return null
+        return EditSession(item, checkNotNull(current))
+    }
+
+    /**
+     * Continue an unsaved edit. Keep its original heads while the same row can still take it.
+     * Otherwise return a session for the recovered draft, or the old one if the todo is gone.
+     */
+    fun resume(session: EditSession): EditSession {
+        val id = session.initial.id
+        val draft = state.drafts.orphaned.find { it.id == id }
+        val isCurrent = when {
+            id.isEmpty() -> true
+            session.isNew -> draft == session.initial
+            else -> draft == null && session.isCurrent(checkNotNull(current))
+        }
+        return if (isCurrent) session else open(id) ?: session
+    }
+
+    private fun isListed(item: TodoItem) = state.snapshot.lists.any { it.id == item.listId }
 
     fun save(session: EditSession, value: TodoItem) {
         val oldId = value.id
@@ -106,9 +136,18 @@ class Replica internal constructor(private val file: Path, private val checkpoin
         }
     }
 
+    // A list can disappear before the Undo time of a swipe ends. Discard the recovered draft too.
     fun delete(id: String) = change { doc ->
-        doc.applyCommand(listOf("delete", id))
-        state.drafts.copy(waiting = state.drafts.waiting.filterNot { it.id == id })
+        if (state.snapshot.items.any { it.id == id }) doc.applyCommand(listOf("delete", id))
+        val drafts = state.drafts
+        Drafts(drafts.waiting.filterNot { it.id == id }, drafts.orphaned.filterNot { it.id == id })
+    }
+
+    /** Apply an accepted action. A missing or already changed todo needs nothing, so repeats are harmless. */
+    fun apply(action: PendingAction) {
+        if (action.change == Change.DELETE) return delete(action.todo)
+        val item = state.snapshot.items.find { it.id == action.todo } ?: return
+        if (isListed(item)) complete(item.id, action.change == Change.COMPLETE)
     }
 
     private fun change(block: (Document) -> Drafts) {
@@ -116,7 +155,8 @@ class Replica internal constructor(private val file: Path, private val checkpoin
         val branch = checkNotNull(current).fork()
         try {
             val drafts = block(branch)
-            if (!branch.heads.contentEquals(current!!.heads)) commit(branch, drafts, state.pending + 1)
+            val isEdited = !branch.heads.contentEquals(current!!.heads)
+            if (isEdited || drafts != state.drafts) commit(branch, drafts, state.pending + if (isEdited) 1 else 0)
         } finally {
             if (branch !== current) branch.free()
         }

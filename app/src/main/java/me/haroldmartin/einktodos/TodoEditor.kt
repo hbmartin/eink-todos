@@ -11,6 +11,8 @@ import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -18,14 +20,18 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import me.haroldmartin.riso.RisoButton
 import me.haroldmartin.riso.RisoButtonEmphasis
 import me.haroldmartin.riso.RisoTextField
 import me.haroldmartin.todos.sync.DueDate
 import me.haroldmartin.todos.sync.EditSession
+import me.haroldmartin.todos.sync.LocalState
 import me.haroldmartin.todos.sync.Priority
+import me.haroldmartin.todos.sync.TodoItem
 import me.haroldmartin.todos.sync.TodoList
+import me.haroldmartin.todos.sync.mergeText
 import java.time.LocalDate
 import java.time.LocalTime
 import java.time.ZoneId
@@ -48,12 +54,55 @@ private fun Destination(lists: List<TodoList>, selected: TodoList?, select: (Str
     }
 }
 
+/** The document behind an editor. */
+internal interface TodoStore {
+    /** Return a session that can save this draft now. Its own session stays while the row is intact. */
+    suspend fun resume(editor: EditSession): EditSession?
+    suspend fun save(editor: EditSession, value: TodoItem): Boolean
+}
+
+/**
+ * Two versions of one field that changed the same words. Keep both until the todo is saved, so the
+ * person can compare them after choosing.
+ */
+internal class TextReview(private val field: TextFieldState) {
+    @Immutable
+    data class Versions(val start: String, val local: String, val mac: String)
+
+    var versions by mutableStateOf<Versions?>(null)
+        private set
+    var isPending by mutableStateOf(false)
+        private set
+
+    fun choose(text: String) {
+        field.setTextAndPlaceCursorAtEnd(text)
+        isPending = false
+    }
+
+    // The field was edited from one text, and the todo now contains another.
+    fun combine(from: String, to: String) {
+        if (from == to) return
+        // An unanswered choice still starts from the text that both devices changed.
+        val start = versions?.takeIf { isPending }?.start ?: from
+        val local = field.text.toString()
+        val merged = mergeText(start, local, to)
+        versions = if (merged == null) Versions(start, local, to) else null
+        isPending = merged == null
+        if (merged != null && merged != local) field.setTextAndPlaceCursorAtEnd(merged)
+    }
+}
+
 // Keep the baseline (including text object IDs and Automerge heads) and
 // the editable fields together, even while Settings owns the composition.
-internal class EditorDraft(private val session: EditSession, private val scope: CoroutineScope) {
-    val item = session.initial
+@Suppress("TooManyFunctions")
+internal class EditorDraft(session: EditSession, private val scope: CoroutineScope) {
+    var session by mutableStateOf(session)
+        private set
+    val item get() = session.initial
     val title = TextFieldState(item.title)
     val notes = TextFieldState(item.notes)
+    val titleReview = TextReview(title)
+    val notesReview = TextReview(notes)
     var list by mutableStateOf(item.listId)
     var due by mutableStateOf(item.due)
     var priority by mutableStateOf(item.priority)
@@ -63,23 +112,37 @@ internal class EditorDraft(private val session: EditSession, private val scope: 
     var isSaved by mutableStateOf(false)
         private set
 
-    val isDirty get() = isSaving || value() != item
+    // Choosing the Mac's text can leave no edits. The choice itself is still worth keeping.
+    val isDirty
+        get() = isSaving || value() != item || titleReview.versions != null || notesReview.versions != null
+    val isUnsaved get() = isDirty && !isSaved
 
     // New todos have no ID, so each one stays a separate draft.
-    fun isDraftOf(id: String?) = !id.isNullOrEmpty() && item.id == id && isDirty && !isSaved
+    fun isDraftOf(id: String?) = !id.isNullOrEmpty() && item.id == id && isUnsaved
 
-    // A covered todo can lose or regain its list. Only a session of the matching
-    // kind can save it then, so carry the unsaved changes to the fresh one.
-    fun continueWith(fresh: EditSession?): EditorDraft {
-        if (fresh == null || isSaving || fresh.isNew == session.isNew) return this
-        val typed = value()
-        return EditorDraft(fresh, scope).also { next ->
-            if (typed.title != item.title) next.title.setTextAndPlaceCursorAtEnd(typed.title)
-            if (typed.notes != item.notes) next.notes.setTextAndPlaceCursorAtEnd(typed.notes)
-            if (typed.listId != item.listId) next.list = typed.listId
-            if (typed.due != item.due) next.due = typed.due
-            if (typed.priority != item.priority) next.priority = typed.priority
-        }
+    fun canSave(lists: List<TodoList>) = title.text.isNotBlank() && lists.any { it.id == list } &&
+        !titleReview.isPending && !notesReview.isPending && !isSaving && !isSaved
+
+    /**
+     * Check the draft against the document before it can be saved. Every way back to an editor ends
+     * here, because the todo can lose or regain its list while something else covers it.
+     */
+    suspend fun refresh(store: TodoStore) {
+        val before = session
+        val fresh = store.resume(before) ?: return
+        if (session === before && !isSaving && !isSaved) continueWith(fresh)
+    }
+
+    private fun continueWith(fresh: EditSession) {
+        if (fresh === session) return
+        val old = item
+        val next = fresh.initial
+        titleReview.combine(old.title, next.title)
+        notesReview.combine(old.notes, next.notes)
+        if (list == old.listId) list = next.listId
+        if (due == old.due) due = next.due
+        if (priority == old.priority) priority = next.priority
+        session = fresh
     }
 
     private fun value() = item.copy(
@@ -90,12 +153,13 @@ internal class EditorDraft(private val session: EditSession, private val scope: 
         priority = priority,
     )
 
-    fun save(repository: TodoRepository) {
-        if (isSaving || isSaved) return
+    fun save(lists: List<TodoList>, store: TodoStore) {
+        if (!canSave(lists)) return
         isSaving = true
+        val editing = session
         val next = value()
         scope.launch {
-            isSaved = repository.save(session, next)
+            isSaved = store.save(editing, next)
             isSaving = false
         }
     }
@@ -104,25 +168,31 @@ internal class EditorDraft(private val session: EditSession, private val scope: 
 @Composable
 internal fun Details(
     editor: EditorDraft,
-    lists: List<TodoList>,
+    local: LocalState,
     repository: TodoRepository,
     close: () -> Unit,
 ) = with(editor) {
     if (isSaved) SideEffect { close() }
+    LaunchedEffect(editor, local, isSaving) { refresh(repository) }
+    val lists = local.snapshot.lists
     val selected = lists.find { it.id == list }
     Form {
         Heading(if (item.id.isEmpty()) "Add todo" else "Todo details")
-        RisoTextField(
-            state = title,
-            label = "Title",
-            modifier = Modifier.fillMaxWidth(),
-            lineLimits = TextFieldLineLimits.SingleLine,
-        )
+        Reviewed("title", titleReview) {
+            RisoTextField(
+                state = title,
+                label = "Title",
+                modifier = Modifier.fillMaxWidth(),
+                lineLimits = TextFieldLineLimits.SingleLine,
+            )
+        }
         Destination(lists, selected) { list = it }
         if (!isExpanded) {
             ListOption("Add details") { isExpanded = true }
         } else {
-            RisoTextField(state = notes, label = "Notes", modifier = Modifier.fillMaxWidth())
+            Reviewed("notes", notesReview) {
+                RisoTextField(state = notes, label = "Notes", modifier = Modifier.fillMaxWidth())
+            }
             DuePicker(due) { due = it }
             ListOption("Priority · ${priority.name}") {
                 priority = Priority.entries[(priority.ordinal + 1) % Priority.entries.size]
@@ -131,12 +201,33 @@ internal fun Details(
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             RisoButton(onClick = close, enabled = !isSaving) { Text("Cancel") }
             RisoButton(
-                onClick = { save(repository) },
-                enabled = title.text.isNotBlank() && selected != null && !isSaving,
+                onClick = { save(lists, repository) },
+                enabled = canSave(lists),
                 modifier = Modifier.weight(1f),
                 emphasis = RisoButtonEmphasis.Strong,
             ) { Text("Save") }
         }
+    }
+}
+
+@Composable
+private fun Reviewed(name: String, review: TextReview, field: @Composable () -> Unit) {
+    Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+        review.versions?.let { Versions(name, it, review) }
+        if (!review.isPending) field()
+    }
+}
+
+// Both versions stay in view after a choice, so part of the other one can still be typed back in.
+@Composable
+private fun Versions(name: String, versions: TextReview.Versions, review: TextReview) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text("This device and your Mac changed the same part of the $name.", fontWeight = FontWeight.Bold)
+        Text(if (review.isPending) "Choose a version. You can edit it before saving." else "Edit the $name below.")
+        Text("This device: ${versions.local.ifEmpty { "(empty)" }}")
+        ListOption("Use $name from this device") { review.choose(versions.local) }
+        Text("Mac: ${versions.mac.ifEmpty { "(empty)" }}")
+        ListOption("Use $name from Mac") { review.choose(versions.mac) }
     }
 }
 

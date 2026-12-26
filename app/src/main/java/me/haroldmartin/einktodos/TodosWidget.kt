@@ -70,6 +70,13 @@ class TodosWidget : GlanceAppWidget() {
         val list = lists.find { it.id == current }
         val open = Intent(context, MainActivity::class.java)
         Column(GlanceModifier.fillMaxSize().background(Color.White).padding(8.dp)) {
+            if (state.isSaveBlocked) {
+                Text(
+                    state.problem ?: "Local save interrupted. Open the app to retry.",
+                    GlanceModifier.clickable(actionStartActivity(open)).padding(10.dp),
+                    style = ink,
+                )
+            }
             if (lists.isEmpty()) {
                 Text(
                     "Open E-ink Todos",

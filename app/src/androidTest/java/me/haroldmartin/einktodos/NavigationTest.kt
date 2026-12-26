@@ -1,0 +1,232 @@
+package me.haroldmartin.einktodos
+
+import android.app.ActivityManager
+import android.app.UiAutomation
+import android.content.Intent
+import android.content.res.Configuration
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.hasSetTextAction
+import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTextReplacement
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
+import androidx.test.runner.lifecycle.Stage
+import kotlinx.coroutines.runBlocking
+import me.haroldmartin.todos.sync.TodoItem
+import me.haroldmartin.todos.sync.applyCommand
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+
+private const val WAIT = 30_000L
+
+/** Widgets and notifications open over the list that the person was browsing. */
+@RunWith(AndroidJUnit4::class)
+class NavigationTest {
+    @get:Rule val compose = createEmptyComposeRule()
+    private val instrumentation = InstrumentationRegistry.getInstrumentation()
+    private lateinit var phone: Sandbox
+    private lateinit var call: TodoItem
+    private lateinit var post: TodoItem
+
+    @Before fun open() {
+        phone = Sandbox()
+        call = phone.add("Call", phone.home)
+        post = phone.add("Post", phone.home)
+        phone.add("Invoice")
+        phone.mac.applyCommand(listOf("complete", phone.add("Report").id))
+        phone.install()
+        phone.start()
+    }
+
+    @After fun close() {
+        instrumentation.uiAutomation.setRotation(UiAutomation.ROTATION_UNFREEZE)
+        activities(Stage.RESUMED, Stage.PAUSED, Stage.STOPPED).forEach { it.finish() }
+        instrumentation.waitForIdleSync()
+        if (::phone.isInitialized) phone.close()
+    }
+
+    private fun activities(vararg stages: Stage): List<MainActivity> {
+        val found = mutableListOf<MainActivity>()
+        instrumentation.runOnMainSync {
+            val monitor = ActivityLifecycleMonitorRegistry.getInstance()
+            stages.forEach { stage ->
+                found += monitor.getActivitiesInStage(stage).filterIsInstance<MainActivity>()
+            }
+        }
+        return found
+    }
+
+    private fun isShown(text: String) = compose.onAllNodesWithText(text).fetchSemanticsNodes().isNotEmpty()
+    private fun awaitText(text: String) = compose.waitUntil("“$text” is shown", WAIT) { isShown(text) }
+    private fun click(text: String) = compose.onNodeWithText(text).performScrollTo().performClick()
+    private fun press(text: String) = compose.onNodeWithText(text).performClick()
+    private fun field(index: Int) = compose.onAllNodes(hasSetTextAction())[index]
+
+    private fun back() {
+        val activity = activities(Stage.RESUMED).single()
+        instrumentation.runOnMainSync { activity.onBackPressedDispatcher.onBackPressed() }
+    }
+
+    private fun intent() = Intent(phone.target, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    private fun tapWidget(todo: TodoItem) =
+        phone.target.startActivity(intent().setIdentifier(todo.id).putExtra(OPEN_ITEM, todo.id))
+    private fun tapNotification(vararg todos: TodoItem) = phone.target.missed(*todos).contentIntent.tap(phone.target)
+
+    private fun browseCompletedWork() {
+        phone.target.startActivity(intent())
+        awaitText("All lists ▾")
+        press("All lists ▾")
+        awaitText("Choose a list")
+        press("Work")
+        awaitText("Work ▾")
+        press("Completed")
+        expectCompletedWork()
+    }
+
+    private fun expectCompletedWork() {
+        compose.waitUntil("Completed todos in Work are shown", WAIT) { isShown("Work ▾") && isShown("Report") }
+        for (other in listOf("Invoice", "Call", "Post", "Todo details")) assertTrue(other, !isShown(other))
+    }
+
+    private fun awaitDetails(todo: TodoItem) =
+        compose.waitUntil("Details of ${todo.title} are shown", WAIT) { isShown("Todo details") && isShown(todo.title) }
+
+    @Test fun singleAndGroupedRemindersReturnToTheFilteredList() {
+        browseCompletedWork()
+        tapNotification(call)
+        awaitDetails(call)
+        back()
+        expectCompletedWork()
+
+        tapNotification(call, post)
+        awaitText("Missed reminders ▾")
+        press("Call")
+        awaitDetails(call)
+        back()
+        awaitText("Missed reminders ▾")
+        back()
+        expectCompletedWork()
+
+        // One Back is enough after several launches without edits.
+        tapNotification(call)
+        awaitDetails(call)
+        tapNotification(call, post)
+        awaitText("Missed reminders ▾")
+        tapNotification(post)
+        awaitDetails(post)
+        back()
+        expectCompletedWork()
+    }
+
+    @Test fun repeatedWidgetTapsKeepEditsAndTheList() {
+        browseCompletedWork()
+        repeat(3) {
+            tapWidget(call)
+            awaitDetails(call)
+        }
+        tapWidget(post)
+        awaitDetails(post)
+        back()
+        expectCompletedWork()
+
+        // A changed editor stays beneath the next reminder and is not opened twice.
+        tapWidget(call)
+        awaitDetails(call)
+        field(0).performTextReplacement("Call home")
+        tapWidget(post)
+        awaitDetails(post)
+        repeat(2) {
+            tapWidget(call)
+            awaitText("Call home")
+        }
+        back()
+        expectCompletedWork()
+    }
+
+    @Test fun rotationAndRecentsKeepTheOpenReminderAndTheList() {
+        browseCompletedWork()
+        val portrait = activities(Stage.RESUMED).single()
+        tapWidget(call)
+        awaitDetails(call)
+        val isPortrait = portrait.resources.configuration.orientation == Configuration.ORIENTATION_PORTRAIT
+        val turn = if (isPortrait) UiAutomation.ROTATION_FREEZE_90 else UiAutomation.ROTATION_FREEZE_0
+        assertTrue(instrumentation.uiAutomation.setRotation(turn))
+        compose.waitUntil("The activity is recreated", WAIT) {
+            activities(Stage.RESUMED).singleOrNull()?.let { it !== portrait } == true
+        }
+        awaitDetails(call)
+        back()
+        expectCompletedWork()
+
+        tapWidget(post)
+        awaitDetails(post)
+        val activity = activities(Stage.RESUMED).single()
+        instrumentation.runOnMainSync { activity.moveTaskToBack(true) }
+        compose.waitUntil("The app is in the background", WAIT) { activities(Stage.RESUMED).isEmpty() }
+        phone.target.getSystemService(ActivityManager::class.java).appTasks.first().moveToFront()
+        compose.waitUntil("The app is open again", WAIT) { activities(Stage.RESUMED).isNotEmpty() }
+        awaitDetails(post)
+        back()
+        expectCompletedWork()
+    }
+
+    @Test fun quickAddReturnsToTheFilteredList() {
+        browseCompletedWork()
+        repeat(2) {
+            phone.target.startActivity(intent().setIdentifier(phone.home).putExtra(QUICK_ADD, phone.home))
+            awaitText("Add todo")
+        }
+        compose.onAllNodes(hasSetTextAction())[0].performTextReplacement("Stamps")
+        press("Save")
+        phone.await { state -> state.items.any { it.title == "Stamps" && it.listId == phone.home } }
+        expectCompletedWork()
+    }
+
+    @Test fun conflictingDraftAsksForAVersionBeforeItCanBeSaved() {
+        runBlocking {
+            val item = TodoItem("", phone.work, "Call dentist", "Bring card 👩‍💻")
+            assertTrue(phone.repository.save(checkNotNull(phone.repository.edit(item)), item))
+        }
+        val dentist = phone.state.items.single { it.title == "Call dentist" }
+        phone.sync()
+        phone.target.startActivity(intent())
+        awaitText("Call dentist")
+        press("Call dentist")
+        awaitDetails(dentist)
+        field(0).performTextReplacement("Call doctor")
+        field(1).performTextReplacement("Bring card 👩‍💻 today")
+        tapWidget(call)
+        awaitDetails(call)
+        phone.mac.applyCommand(listOf("edit", dentist.id, "Call surgeon"))
+        phone.mac.applyCommand(listOf("notes", dentist.id, "Please Bring card 👩‍💻"))
+        phone.removeWork()
+        phone.await { it.local.drafts.orphaned.isNotEmpty() }
+        back()
+
+        // Notes combine. Android's own regular expressions must keep the emoji whole.
+        awaitText("Mac: Call surgeon")
+        assertTrue(isShown("This device: Call doctor"))
+        click("Home")
+        compose.onNodeWithText("Save").assertIsNotEnabled()
+        click("Use title from Mac")
+        compose.onNodeWithText("Save").performScrollTo().assertIsEnabled()
+        click("Save")
+        val saved = phone.await { state -> state.items.any { it.title == "Call surgeon" && it.listId == phone.home } }
+            .items.single { it.title.startsWith("Call ") }
+        assertEquals("Please Bring card 👩‍💻 today", saved.notes)
+        phone.sync()
+        assertTrue(phone.state.local.drafts.orphaned.isEmpty())
+        assertEquals(1, phone.state.items.count { it.title.startsWith("Call ") })
+    }
+}

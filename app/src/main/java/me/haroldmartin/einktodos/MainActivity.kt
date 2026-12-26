@@ -106,10 +106,13 @@ private fun TodosApp(repository: TodoRepository, browser: BrowserModel) {
         state.problem?.let { Text(it, Modifier.padding(vertical = 8.dp), fontWeight = FontWeight.Bold) }
         when {
             !state.isReady -> Text("Opening lists…")
-            state.isSaveBlocked -> Form {
-                Heading("Local save interrupted")
-                Text("Your last change may already be on this device. Editing and sync are paused.")
-                RisoButton(onClick = repository::retryLocalSave) { Text("Retry local save") }
+            state.isSaveBlocked -> Column {
+                Removals(state, repository)
+                Form {
+                    Heading("Local save interrupted")
+                    Text("Your last change may already be on this device. Editing and sync are paused.")
+                    RisoButton(onClick = repository::retryLocalSave) { Text("Retry local save") }
+                }
             }
             !state.isPaired || isPairAgain -> PairScreen(repository, state)
             isSettings -> SettingsScreen(repository, state) {
@@ -148,9 +151,8 @@ private fun OpenTarget(repository: TodoRepository, browser: BrowserModel, state:
     val isReady = state.isReady && !state.isSaveBlocked && state.local.initialized
     LaunchedEffect(target, isReady, state.pairingRevision) {
         if (isReady) {
-            val item = target.quickList?.let { TodoItem("", it, "") }
-                ?: state.items.find { it.id == target.item }
-            val session = item?.let { repository.edit(it) }
+            val session = target.quickList?.let { repository.edit(TodoItem("", it, "")) }
+                ?: target.item?.let { repository.open(it) }
             browser.show(target, state.pairingRevision, session)
             onOpened()
         }

@@ -93,6 +93,9 @@ class EditSession(val initial: TodoItem, doc: Document?) {
     private val title = doc?.beginTextEdit(initial.id)
     private val notes = doc?.beginTextEdit(initial.id, "notes")
 
+    // The row can disappear with its list, or return in a new form, while the editor is open.
+    internal fun isCurrent(doc: Document) = title?.isCurrent(doc) == true && notes?.isCurrent(doc) == true
+
     fun apply(doc: Document, next: TodoItem): String {
         require(next.id == initial.id && next.title.isNotBlank())
         require(next.notes.toByteArray().decodeToString() == next.notes)

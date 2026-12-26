@@ -53,7 +53,7 @@ class LaunchTest {
         assertEquals(false, quick.hasExtra(QUICK_ADD))
         val session = me.haroldmartin.todos.sync.EditSession(TodoItem("", "home", ""), null)
         widget.show(checkNotNull(widget.pending), 1, session)
-        assertEquals(true, widget.page(1).isQuickAdd)
+        assertEquals(PageKind.QUICK_ADD, widget.page(1).kind)
     }
 
     @Test
