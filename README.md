@@ -28,8 +28,8 @@ If discovery fails, check local network permission and try a typed address. If a
 - Add a widget and choose a list for that instance. Tap the list name to change it, the checkbox to complete an item, or **＋ Add** to save into that list.
 - Enable notifications in **Settings**. Only timed incomplete todos alert. One late reminder offers **Open** and **Complete**. A group of missed reminders opens a filtered list. The initial overdue backlog stays silent. Android can delay alerts without exact alarm access.
 - Sync stays live in the foreground. WorkManager requests a retry after a change and periodic sync at 15-minute intervals. Android can defer background work. Scheduled alerts for locally available reminders work while the Mac sleeps.
-- If Android shows **Local save interrupted**, check available storage and tap **Retry local save**. The app verifies the saved file before resuming editing and sync. You can retry while offline or after revocation.
-- Opening a notification or widget row while editing another todo keeps the unfinished draft. Press Back to return to it. An unsaved VPN address also survives rotation in Settings.
+- If Android shows **Local save interrupted**, check available storage and tap **Retry local save**. The app verifies the saved file before resuming editing and sync. You can retry while offline or after revocation. Pending deletions and widget or notification completions wait for the retry.
+- Opening a notification or widget row while editing another todo keeps the unfinished draft. Press Back or open that todo again to return to it. An unsaved VPN address also survives rotation in Settings.
 
 ## Build and test
 

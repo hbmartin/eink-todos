@@ -89,7 +89,7 @@ fun Document.snapshot(): Snapshot {
 
 // The starting objects and heads must outlive the editor, but no transaction stays open.
 class EditSession(val initial: TodoItem, doc: Document?) {
-    internal val isNew = doc == null
+    val isNew = doc == null
     private val title = doc?.beginTextEdit(initial.id)
     private val notes = doc?.beginTextEdit(initial.id, "notes")
 

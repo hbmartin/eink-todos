@@ -57,6 +57,16 @@ class LaunchTest {
     }
 
     @Test
+    fun recentsDoesNotReplayTheLastTap() {
+        val browser = BrowserModel()
+        val quick = Intent().putExtra(QUICK_ADD, "home")
+        browser.receive(Intent(quick).addFlags(Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY))
+        assertEquals(null, browser.pending)
+        browser.receive(quick)
+        assertEquals("home", browser.pending?.quickList)
+    }
+
+    @Test
     fun launchesToPairing() {
         val intent = Intent(target, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         ActivityScenario.launch<MainActivity>(intent).use {

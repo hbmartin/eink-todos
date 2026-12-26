@@ -4,11 +4,17 @@ import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import kotlinx.coroutines.runBlocking
 import me.haroldmartin.todos.sync.EditSession
 import me.haroldmartin.todos.sync.TodoItem
+import me.haroldmartin.todos.sync.applyCommand
+import org.automerge.Document
+import org.automerge.ObjectId
+import org.automerge.ObjectType
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Test
+import java.util.Date
+import java.util.UUID
 
 class BrowseTest {
     @Test
@@ -42,6 +48,115 @@ class BrowseTest {
         assertEquals("Friday", editor.notes.text.toString())
         assertNull(browser.page(2).editor)
         assertNull(browser.page(2).previous)
+    }
+
+    private fun BrowserModel.launch(target: LaunchTarget, item: TodoItem): Browse {
+        pending = target
+        show(target, 1, EditSession(item, null))
+        return page(1)
+    }
+
+    private fun Browse.type(text: String) = checkNotNull(editor).also { it.notes.setTextAndPlaceCursorAtEnd(text) }
+
+    @Test
+    fun repeatedQuickAddReplacesOnlyAnUntouchedDialog() {
+        val blank = TodoItem("", "work", "")
+        val cold = BrowserModel()
+        cold.launch(LaunchTarget(quickList = "work"), blank)
+        assertNull(cold.launch(LaunchTarget(quickList = "work"), blank).previous)
+
+        val browser = BrowserModel()
+        val list = browser.page(1)
+        browser.launch(LaunchTarget(quickList = "work"), blank)
+        val typed = browser.launch(LaunchTarget(quickList = "work"), blank)
+        assertSame(list, typed.previous)
+        typed.type("Friday")
+        val next = browser.launch(LaunchTarget(quickList = "work"), blank)
+        assertSame(typed, next.previous)
+        browser.back(next)
+        browser.back(typed)
+        assertSame(list, browser.page(1))
+    }
+
+    @Test
+    fun reopeningACoveredTodoReturnsToItsDraft() {
+        val call = TodoItem("a", "work", "Call")
+        val milk = TodoItem("b", "home", "Buy milk")
+        val browser = BrowserModel()
+        val list = browser.page(1)
+        list.filter = Filter.ALL
+        list.open(EditSession(call, null))
+        val draft = list.type("Friday")
+
+        browser.launch(LaunchTarget(item = "b"), milk)
+        val first = browser.launch(LaunchTarget(item = "a"), call)
+        assertSame(draft, first.editor)
+        assertSame(list, first.previous)
+        assertNull(list.editor)
+
+        val other = browser.launch(LaunchTarget(item = "b"), milk).type("Oat")
+        val second = browser.launch(LaunchTarget(item = "a"), call)
+        assertSame(draft, second.editor)
+        browser.back(second)
+        assertSame(other, browser.page(1).editor)
+        browser.back(browser.page(1))
+        assertSame(list, browser.page(1))
+        assertEquals(Filter.ALL, list.filter)
+    }
+
+    @Test
+    fun missedListReturnsToACoveredDraft() {
+        val call = TodoItem("a", "work", "Call")
+        val browser = BrowserModel()
+        val list = browser.page(1)
+        list.open(EditSession(call, null))
+        val draft = list.type("Friday")
+        val target = LaunchTarget(missed = setOf("a", "b"))
+        browser.pending = target
+        browser.show(target, 1, null)
+        val missed = browser.page(1)
+        browser.open(missed, EditSession(call, null))
+        assertSame(draft, browser.page(1).editor)
+        browser.back(browser.page(1))
+        assertSame(missed, browser.page(1))
+        browser.open(missed, EditSession(TodoItem("b", "home", "Buy milk"), null))
+        assertEquals("b", missed.editor?.item?.id)
+    }
+
+    @Test
+    fun coveredDraftUsesTheFreshSessionAfterItsListIsRemoved() {
+        val gone = UUID.randomUUID().toString()
+        val doc = Document()
+        try {
+            doc.startTransaction().use { tx ->
+                tx.set(ObjectId.ROOT, "schemaVersion", 1)
+                val row = tx.set(tx.set(ObjectId.ROOT, "lists", ObjectType.MAP), gone, ObjectType.MAP)
+                tx.set(row, "name", "Work")
+                tx.set(row, "createdAt", Date())
+                tx.set(row, "ext", ObjectType.MAP)
+                tx.set(ObjectId.ROOT, "todos", ObjectType.MAP)
+                tx.commit()
+            }
+            val call = TodoItem(doc.applyCommand(listOf("add", gone, "Call")), gone, "Call")
+            val browser = BrowserModel()
+            val list = browser.page(1)
+            list.open(EditSession(call, doc))
+            val draft = list.type("Friday")
+            browser.launch(LaunchTarget(missed = setOf(call.id, "b")), TodoItem("c", "home", "Post"))
+            val covering = browser.page(1)
+            covering.editor = null
+
+            browser.open(covering, EditSession(call.copy(title = "Call home"), null))
+            val moved = checkNotNull(browser.page(1).editor)
+            assertNotSame(draft, moved)
+            assertEquals("Call home", moved.title.text.toString())
+            assertEquals("Friday", moved.notes.text.toString())
+            browser.back(browser.page(1))
+            assertSame(covering, browser.page(1))
+            assertNull(list.editor)
+        } finally {
+            doc.free()
+        }
     }
 
     @Test

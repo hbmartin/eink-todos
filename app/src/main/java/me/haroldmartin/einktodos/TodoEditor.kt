@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.SideEffect
@@ -63,6 +64,23 @@ internal class EditorDraft(private val session: EditSession, private val scope: 
         private set
 
     val isDirty get() = isSaving || value() != item
+
+    // New todos have no ID, so each one stays a separate draft.
+    fun isDraftOf(id: String?) = !id.isNullOrEmpty() && item.id == id && isDirty && !isSaved
+
+    // A covered todo can lose or regain its list. Only a session of the matching
+    // kind can save it then, so carry the unsaved changes to the fresh one.
+    fun continueWith(fresh: EditSession?): EditorDraft {
+        if (fresh == null || isSaving || fresh.isNew == session.isNew) return this
+        val typed = value()
+        return EditorDraft(fresh, scope).also { next ->
+            if (typed.title != item.title) next.title.setTextAndPlaceCursorAtEnd(typed.title)
+            if (typed.notes != item.notes) next.notes.setTextAndPlaceCursorAtEnd(typed.notes)
+            if (typed.listId != item.listId) next.list = typed.listId
+            if (typed.due != item.due) next.due = typed.due
+            if (typed.priority != item.priority) next.priority = typed.priority
+        }
+    }
 
     private fun value() = item.copy(
         title = title.text.toString(),
