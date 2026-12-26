@@ -12,6 +12,8 @@ Use Apple Reminders on an Android 10+ device through [Todos-Mac](https://github.
 
 If discovery fails, check local network permission and try a typed address. If a pairing was revoked, choose **Pair again** for the same document. **Unpair** forgets the credential and cancels background tasks and alerts. The private document and unsent edits remain available when you pair with the same document again. Clearing Android app data erases them.
 
+If you see **Finish unpairing**, check storage and tap **Retry**. Android removes the remaining private recovery files before you can enter a new PIN. If you see **Could not open local data**, **Retry** reads the existing pairing again and preserves its files.
+
 | Status | What to do |
 | --- | --- |
 | Waiting for Mac | Keep editing offline. Bring the Mac online and open the app for immediate sync. |
@@ -24,12 +26,14 @@ If discovery fails, check local network permission and try a typed address. If a
 
 - Choose a list, then **All**, **Active** or **Completed**. Use **＋ Add** and **Add details** for notes, priority and due dates. Tap a title to edit or move it. The checkbox completes or reopens the item.
 - Swipe left to delete. Each swipe has its own six-second **Undo** window. If Android stops the app during that time, the next start offers only the time that is left. After that the deletion is saved, even offline. Syncing a deletion can also delete the reminder in iCloud.
+- If an error asks you to tap **Undo** again, do so before the original six seconds run out. If Android can identify your Undo but cannot confirm the save, it keeps that todo automatically. Other swipes keep their own deadlines.
 - If you tap **Save** during **Undo**, Android cancels the timed deletion and asks whether to **Keep and save** or **Delete**. Back returns to your draft. If the app closes before you choose, the last saved version survives. Completing a todo during **Undo** keeps it in **Completed**, including when you use a widget or a reminder.
 - If a list stops being shared before the Mac confirms an addition, open **Needs a list** and choose another destination. An open editor keeps your text and combines it with separate changes from the Mac. If both devices changed the same words, the editor shows both versions. Choose one for each field and edit it if needed before you save. Previously delivered items removed with the list stay removed. Manage lists and recurring schedules on the Mac.
 - Add a widget and choose a list for that instance. Tap the list name to change it, the checkbox to complete an item, or **＋ Add** to save into that list.
 - Enable notifications in **Settings**. Only timed incomplete todos alert. One late reminder offers **Open** and **Complete**. A group of missed reminders opens a filtered list. The initial overdue backlog stays silent. Android can delay alerts without exact alarm access.
 - Sync stays live in the foreground. WorkManager requests a retry after a change and periodic sync at 15-minute intervals. Android can defer background work. Scheduled alerts for locally available reminders work while the Mac sleeps.
-- If Android shows **Local save interrupted**, check available storage and tap **Retry local save**. You can retry offline or after revocation. Pending deletions and widget or notification completions survive a restart. Android verifies the save and applies due changes before editing and sync resume.
+- If Android shows **Local save interrupted**, check available storage and tap **Retry local save**. You can retry offline or after revocation. If a retry fails, you can still undo a verified swipe for the time left. The widget tells you when to retry or review changes in the app.
+- A widget or reminder can still record a completion during a pause if Android can verify the file and save your tap. Accepted changes survive a restart and apply once storage recovers. If Android reports that it could not complete the todo, open the app, recover the save and tap the todo again.
 - If you see **Check pending changes**, tap **Retry local save**. If the file is damaged, review each listed todo. Choose a change or **Skip** for each one, then tap **Finish recovery**. Android applies only your choices. Changes it could not identify cannot be recovered this way. The app keeps a private copy on this device until you unpair.
 - You can also choose **Unpair** from **Check pending changes**. Confirming discards outstanding actions, including swipes still waiting for **Undo**, and removes private recovery copies. Saved edits stay on the device.
 - Opening a notification or widget row keeps the list, filter and scroll position beneath it. Press Back to return. A new notification or row replaces the last one if you changed nothing in it. An unfinished draft stays open beneath. Press Back or open that todo again to return to it. An unsaved VPN address also survives rotation in Settings.
@@ -52,8 +56,22 @@ The root `test` task runs the Android, shared library and CLI suites together. T
 
 The Kotlin code in `sync-core/` and `jvm-peer/` originated in [Todos-Mac at 07875fc](https://github.com/hbmartin/Todos-Mac/tree/07875fce20b56ea31da1b6fcd4acdb1759161dc0). Maintain it here. The CLI accepts legacy hosts by default. Set `TODOS_REQUIRE_FEATURES=1` to exercise Android’s strict upgrade requirements.
 
+Both interoperability scripts need a host that publishes a PIN. [Todos-Mac 203e95c](https://github.com/hbmartin/Todos-Mac/commit/203e95c604553d1b12361743b032a913dff59edf) removed that part of the Swift test executable. Build in a disposable checkout. Use the last PIN-capable test entry point with the current Swift libraries, and build the legacy host separately.
+
 ```sh
-TODOS_REQUIRE_FEATURES=1 TODOS_MAC_DIR=/path/to/Todos-Mac scripts/interop-test.sh
+fixtures=$(mktemp -d)
+git clone https://github.com/hbmartin/Todos-Mac.git "$fixtures/current"
+git -C "$fixtures/current" worktree add --detach "$fixtures/legacy" 07875fc
+entry=Sources/todos-sync-host/main.swift
+git -C "$fixtures/current" show "0780faf:$entry" > "$fixtures/current/$entry"
+swift build --package-path "$fixtures/current" --product todos-sync-host
+swift build --package-path "$fixtures/legacy" --product todos-sync-host
+current="$fixtures/current/.build/debug/todos-sync-host"
+legacy="$fixtures/legacy/.build/debug/todos-sync-host"
+```
+
+```sh
+TODOS_REQUIRE_FEATURES=1 TODOS_MAC_DIR="$fixtures/current" TODOS_TEST_HOST="$current" scripts/interop-test.sh
 peer=jvm-peer/build/install/todos-peer/bin/todos-peer
 "$peer" pin mac-hostname:47321
 "$peer" list
@@ -62,10 +80,10 @@ peer=jvm-peer/build/install/todos-peer/bin/todos-peer
 
 The script builds `todos-sync-host` in temporary storage. To reuse an existing build, set `TODOS_TEST_HOST` to the executable path as well. The CLI reads the PIN interactively. The optional `pair` command reads a link from a hidden prompt or standard input and rejects positional links. The CLI saves the credential in a user-only file, by default `$HOME/.todos-sync`. Set `TODOS_PAIR_FILE` to use another file. CLI tests write CBOR fixtures only to `jvm-peer/build/fixtures/`.
 
-For a connected Android device, build `todos-sync-host` separately from Todos-Mac `07875fc` and current main. Run the complete USB suite with the screen unlocked and one device selected by ADB.
+Run the complete Android USB suite with the screen unlocked and one device selected by ADB.
 
 ```sh
-scripts/android-interop.py --legacy /path/to/legacy/todos-sync-host --current /path/to/main/todos-sync-host
+scripts/android-interop.py --legacy "$legacy" --current "$current"
 scripts/android-interop.py --case baseline
 python3 -B -m unittest discover -s scripts
 semgrep --test config/semgrep

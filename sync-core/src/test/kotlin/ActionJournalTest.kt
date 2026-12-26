@@ -73,7 +73,7 @@ class ActionJournalTest {
             now += 2_000
             actions.record(eggs, Change.DELETE, now + 6_000)
             val undone = actions.record(tea, Change.DELETE, now + 6_000)
-            actions.retire(undone.id)
+            actions.undo(undone)
             actions.replay(phone, now)
             assertEquals(listOf("Eggs", "Milk", "Tea"), phone.titles())
         }
@@ -94,7 +94,14 @@ class ActionJournalTest {
             assertEquals(listOf("Tea"), phone.titles())
             assertEquals(2, phone.state.pending)
             assertTrue(actions.actions.isEmpty())
-            assertEquals(0, Files.size(file))
+            actions.confirm()
+            repeat(2) {
+                val reopened = journal()
+                reopened.confirm()
+                reopened.replay(phone, now)
+                assertTrue(reopened.actions.isEmpty())
+                assertEquals(2, phone.state.pending)
+            }
         }
     }
 
@@ -298,11 +305,12 @@ class ActionJournalTest {
     @Test fun actionsBelongToOneDocumentAndPairing() {
         val milk = add("Milk")
         journal().record(milk, Change.DELETE, now)
-        assertTrue(journal(document = "other").actions.isEmpty())
-        // Opening another document, or the same one after pairing again, retires the old actions.
+        assertTrue(journal(document = "other").apply { confirm() }.actions.isEmpty())
+        // Only a confirmed open of the new document or pairing can retire old actions.
         assertTrue(journal().actions.isEmpty())
         journal().record(milk, Change.DELETE, now)
-        assertTrue(journal(pairing = "second").actions.isEmpty())
+        assertTrue(journal(pairing = "second").apply { confirm() }.actions.isEmpty())
+        assertTrue(journal().actions.isEmpty())
         val actions = journal()
         actions.record(milk, Change.DELETE, now)
         actions.clear()
@@ -332,7 +340,7 @@ class ActionJournalTest {
                     }
                 }
                 assertFailsWith<IOException> {
-                    if (undo) actions.retire(kept.id) else actions.record(eggs, Change.DELETE, now)
+                    if (undo) actions.undo(kept) else actions.record(eggs, Change.DELETE, now)
                 }
                 assertFalse(actions.uncertain)
                 assertTrue(original.contentEquals(Files.readAllBytes(file)))
@@ -403,7 +411,7 @@ class ActionJournalTest {
         val canceled = actions.record(milk, Change.DELETE, now)
         val checksum = Files.size(file).toInt() + 3 * Int.SIZE_BYTES
         actions.record(eggs, Change.DELETE, now)
-        actions.retire(canceled.id)
+        actions.undo(canceled)
         val done = actions.record(tea, Change.COMPLETE)
         val skip = actions.record(bread, Change.DELETE, now)
         val damaged = Files.readAllBytes(file)
@@ -535,5 +543,179 @@ class ActionJournalTest {
         Files.write(file, bytes)
         assertTrue(journal().needsReview)
         assertTrue(journal().actions.isEmpty())
+    }
+
+    @Test fun bothUndoFlushesProtectOnlyTheCanceledSwipeIfRollbackFails() {
+        for (flushAt in 1..2) for (rollbackAt in 1..2) {
+            val fresh = journal()
+            fresh.confirm()
+            val swipe = fresh.record("milk", Change.DELETE, now + 1)
+            val other = fresh.record("tea", Change.DELETE, now + 1)
+            var flushes = 0
+            var rollbacks = 0
+            val broken = ActionJournal(file, "doc", "first", rollback = {
+                if (++rollbacks == rollbackAt) throw IOException("rollback")
+                it.force(true)
+            }) {
+                if (++flushes == flushAt) throw IOException("flush")
+                it.force(true)
+            }
+            assertFailsWith<IOException> { broken.undo(swipe) }
+            assertTrue(broken.uncertain)
+            for (at in listOf(now, now + 10)) {
+                val reopened = journal()
+                reopened.confirm()
+                assertEquals(listOf(other), reopened.actions)
+                assertEquals(if (at == now) emptySet() else setOf(other.id), reopened.expired(at))
+            }
+            val later = journal().record("milk", Change.DELETE, now)
+            assertEquals(listOf(other, later), journal().actions)
+            journal().clear()
+        }
+    }
+
+    @Test fun partialUndoRequiresReviewUnlessTheEntireCheckedIdentitySurvives() {
+        val milk = journal().record("milk", Change.DELETE, now)
+        val original = Files.readAllBytes(file)
+        val undo = milk.undoFrame()
+        for (length in 1..undo.size) {
+            Files.write(file, original + undo.copyOf(length))
+            val reopened = journal()
+            if (length < undo.size - COMMIT_BYTES) {
+                assertTrue(reopened.needsReview)
+                assertEquals(listOf(milk), reopened.candidates)
+            } else {
+                assertFalse(reopened.needsReview)
+                assertTrue(reopened.actions.isEmpty())
+                val next = reopened.record("tea", Change.COMPLETE)
+                assertEquals(listOf(next), journal().actions)
+            }
+        }
+        for (other in listOf(milk.copy(document = "other"), milk.copy(pairing = "later"))) {
+            Files.write(file, original + other.undoFrame())
+            assertEquals(listOf(milk), journal().actions)
+        }
+        Files.write(file, original + undo.copyOf().also { it[it.lastIndex] = 0 })
+        assertTrue(journal().needsReview)
+        assertTrue(journal().candidates.isEmpty())
+        Files.write(file, original + milk.copy(todo = "tea").undoFrame())
+        assertTrue(journal().needsReview)
+        // Ordinary records still require a commit even if the entire body is readable.
+        val partial = milk.copy(id = "other", change = Change.COMPLETE, deadline = null).frame()
+        Files.write(file, original + partial.copyOf(partial.size - COMMIT_BYTES))
+        assertEquals(listOf(milk), journal().actions)
+    }
+
+    private fun offline(document: String = "doc", pairing: String = "first") =
+        ActionJournal(file, document, pairing, syncDirectory = { throw IOException("directory") })
+
+    @Test fun onlyConfirmedJournalForSavedOwnerAcceptsCompletionsWhileDirectoryIsUnavailable() {
+        assertFailsWith<IOException> { offline().confirm() }
+        journal().confirm(pairingSaved = false)
+        assertFailsWith<IOException> { offline().confirm() }
+        journal().confirm()
+        assertFailsWith<IOException> { offline().confirm(pairingSaved = false) }
+        assertFailsWith<IOException> { offline("other").confirm() }
+        assertFailsWith<IOException> { offline(pairing = "second").confirm() }
+        val paused = offline()
+        paused.confirm()
+        assertTrue(paused.directoryPending)
+        val milk = paused.record("milk", Change.COMPLETE)
+        assertEquals(milk, paused.record("milk", Change.COMPLETE))
+        assertFailsWith<IOException> { paused.record("tea", Change.DELETE, now) }
+        replica().use { phone -> assertFailsWith<IOException> { paused.replay(phone, now) } }
+        var fail = true
+        val failed = ActionJournal(file, "doc", "first", syncDirectory = { throw IOException("directory") }) {
+            if (fail) throw IOException("file")
+            it.force(true)
+        }
+        assertEquals("file", assertFailsWith<IOException> { failed.confirm() }.message)
+        fail = false
+        failed.confirm()
+        fail = true
+        assertFailsWith<IOException> { failed.record("tea", Change.COMPLETE) }
+        assertEquals(listOf(milk), journal().actions)
+        // Replacing the queue with just the accepted actions cannot transfer proof.
+        Files.write(file, milk.frame())
+        assertFailsWith<IOException> { failed.record("milk", Change.COMPLETE) }
+        assertTrue(failed.uncertain)
+        Files.delete(file)
+        assertFailsWith<IOException> { paused.record("tea", Change.COMPLETE) }
+        assertTrue(Files.notExists(file))
+    }
+
+    @Test fun duplicateTapsDuringDirectoryFailurePreserveTheOriginalCompletionTime() {
+        val milk = add("Milk")
+        val eggs = add("Eggs")
+        replica().use { it.merge(remote, status) }
+        journal().confirm()
+        repeat(2) {
+            val paused = offline()
+            paused.confirm()
+            for (id in listOf(milk, eggs)) paused.record(id, Change.COMPLETE)
+            assertEquals(2, paused.actions.size)
+        }
+        fun recover(): List<Date> = replica().use { phone ->
+            val actions = journal()
+            actions.confirm()
+            actions.replay(phone, now)
+            assertEquals(2, phone.state.pending)
+            phone.merge(remote, status)
+            listOf(milk, eggs).map { id ->
+                val row = remote.map(remote.map(ObjectId.ROOT, "todos"), id)
+                (remote.get(row, "completedAt").get() as AmValue.Timestamp).value
+            }
+        }
+        val saved = recover()
+        Thread.sleep(5)
+        assertEquals(saved, recover())
+    }
+
+    @Test fun approvedReplacementCannotBorrowProofFromDamagedOriginal() {
+        val actions = journal()
+        actions.confirm()
+        val approved = actions.record("milk", Change.COMPLETE)
+        Files.write(file, byteArrayOf(0), StandardOpenOption.APPEND)
+        assertFailsWith<IOException> { offline().confirm() }
+        journal().recover(setOf(approved.id))
+        assertFailsWith<IOException> { offline().confirm() }
+        assertEquals(listOf(approved), journal().actions)
+        journal().confirm()
+        assertTrue(offline().apply { confirm() }.directoryPending)
+    }
+
+    @Test fun interruptedMigrationAndCompactionDoNotResurrectLegacySwipe() {
+        DataOutputStream(Files.newOutputStream(file)).use { legacy(it, "first", "milk") }
+        val swipe = journal().actions.single()
+        assertFailsWith<IOException> { offline().confirm() }
+        fun interruptSecondFlush() {
+            var count = 0
+            val queue = ActionJournal(file, "doc", "first") {
+                if (++count == 2) throw IOException("interrupt")
+                it.force(true)
+            }
+            assertFailsWith<IOException> { queue.confirm() }
+        }
+        interruptSecondFlush()
+        assertEquals(listOf(swipe), journal().actions)
+        assertFailsWith<IOException> { offline().confirm() }
+        val current = journal()
+        current.confirm()
+        current.undo(swipe)
+        val paused = offline()
+        paused.confirm()
+        assertTrue(paused.actions.isEmpty())
+        // Fail the flush after truncating the empty migrated queue, before writing proof.
+        interruptSecondFlush()
+        assertFailsWith<IOException> { offline().confirm() }
+        journal().confirm()
+        val ready = offline()
+        ready.confirm()
+        assertTrue(ready.actions.isEmpty())
+        val next = ready.record("tea", Change.COMPLETE)
+        val confirmed = journal()
+        confirmed.confirm()
+        confirmed.retire(next.id)
+        assertTrue(offline().apply { confirm() }.actions.isEmpty())
     }
 }

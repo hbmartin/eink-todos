@@ -72,6 +72,7 @@ internal data class Removal(val todo: TodoItem, val actionId: String, val isUndo
 
 internal data class ScreenState(
     val isReady: Boolean = false,
+    val startupBlock: StartupBlock? = null,
     val isPaired: Boolean = false,
     val pairingRevision: Int = 0,
     val isPairing: Boolean = false,
@@ -163,6 +164,7 @@ internal class TodoRepository(
     private var pairing: Pairing? = null
     private var replica: Replica? = null
     private var journal: ActionJournal? = null
+    private var uncertainUndo: PendingAction? = null
     private var session: NetworkSession? = null
     private var generation = 0L
     private var isForeground = false
@@ -178,12 +180,7 @@ internal class TodoRepository(
 
     init {
         scope.launch {
-            runCatching {
-                val saved = store.read()
-                if (saved == null) forgetActions() else open(saved)
-            }.onFailure {
-                update { copy(message = "Could not open local data. Your files are still on this device.") }
-            }
+            restorePairing()
             update { copy(isReady = true) }
             discovery.macs.collect { found ->
                 if (found.isNotEmpty() && pairing != null && state.value.event == HostEvent.OFFLINE) reconnect()
@@ -215,14 +212,54 @@ internal class TodoRepository(
     @Suppress("AvoidMutableCollections") // java.nio.file.Path
     private fun journalPath() = app.noBackupFilesDir.resolve("actions").toPath()
 
+    // A read failure is never evidence of an unpaired device.
+    private fun restorePairing(fresh: Boolean = false): Boolean = runCatching {
+        val saved = store.read()
+        if (saved == null) {
+            cleanUnpaired(fresh)
+        } else {
+            open(saved)
+            false
+        }
+    }.getOrElse {
+        update { copy(startupBlock = StartupBlock.READ) }
+        false
+    }
+
     @Suppress("AvoidMutableCollections") // java.nio.file.Path
-    private fun forgetActions() = ActionJournal.forget(journalPath())
+    @SuppressLint("UseKtx") // Check the result of commit.
+    private fun cleanUnpaired(fresh: Boolean = false): Boolean {
+        val isCleaned = runCatching {
+            ActionJournal.forget(journalPath())
+            val reset = preferences.edit().clear()
+            if (fresh) reset.putString(PAIRING_ID, UUID.randomUUID().toString())
+            check(reset.commit())
+        }.isSuccess
+        update { copy(startupBlock = if (isCleaned) null else StartupBlock.CLEANUP) }
+        return isCleaned
+    }
+
+    fun retryStartup() {
+        scope.launch {
+            when (state.value.startupBlock) {
+                StartupBlock.CLEANUP -> cleanUnpaired()
+                StartupBlock.READ -> restorePairing()
+                null -> Unit
+            }
+        }
+    }
 
     @Suppress("AvoidMutableCollections") // java.nio.file.Path
     private fun loadActions(): ActionJournal {
         journal = null
         val loaded = storage.journal(journalPath(), checkNotNull(pairing), pairingId())
-        loaded.confirm()
+        loaded.confirm(pairingSaved = isPairingIdSaved())
+        // A failed rollback can leave only the old swipe visible on disk.
+        // Resolve that exact swipe before timers, replay or another tap.
+        if (!loaded.needsReview) {
+            uncertainUndo?.let { if (it in loaded.actions) loaded.undo(it) }
+            uncertainUndo = null
+        }
         journal = loaded
         expired.addAll(loaded.expired(storage.now()) - removals.keys)
         return loaded
@@ -237,9 +274,10 @@ internal class TodoRepository(
         replica = local
         val opened = local.state
         val isSettled = runCatching { loadActions().replay(local, expired) }.isSuccess
-        update {
+        watchRemovals {
             copy(
                 isPaired = true,
+                startupBlock = null,
                 pairingRevision = pairingRevision + 1,
                 local = local.state,
                 vpn = preferences.getString("vpn", "").orEmpty(),
@@ -251,7 +289,6 @@ internal class TodoRepository(
                 message = null,
             )
         }
-        watchRemovals()
         if (state.value.event == HostEvent.REVOKED) {
             cancelSyncWork()
         } else {
@@ -371,8 +408,13 @@ internal class TodoRepository(
         runCatching {
             val isSent = live.pump(local)
             val hasChanged = state.value.local !== local.state
-            update { copy(local = local.state, isSynced = isSent && event == HostEvent.CONNECTED) }
-            if (hasChanged) refreshSurfaces()
+            val isCurrent = isSent && state.value.event == HostEvent.CONNECTED
+            if (hasChanged) {
+                watchRemovals { copy(local = local.state, isSynced = isCurrent) }
+                refreshSurfaces()
+            } else {
+                update { copy(isSynced = isCurrent) }
+            }
         }.onFailure {
             if (local.needsRecovery) {
                 pauseForRecovery()
@@ -402,7 +444,12 @@ internal class TodoRepository(
 
     fun pair(address: String, pin: String) {
         scope.launch {
-            if (!app.networkAllowed() || state.value.isPairing) return@launch
+            val current = state.value
+            if (!current.isReady || current.startupBlock != null || current.isPairing) return@launch
+            if (!app.networkAllowed()) return@launch
+            // Check the local files before sending a one-use PIN. A revoked
+            // pairing still owns its edits, journal and pairing ID.
+            if (pairing == null && !restorePairing(fresh = true)) return@launch
             update { copy(isPairing = true, message = null) }
             runCatching {
                 val pair = Pairing(pairWithPin(address.trim(), Build.MODEL, pin))
@@ -410,7 +457,6 @@ internal class TodoRepository(
                 store.write(pair)
                 preferences.edit {
                     remove(REVOKED).remove("last")
-                    if (pairing == null) remove(PAIRING_ID)
                 }
                 open(pair)
             }.onFailure {
@@ -424,20 +470,22 @@ internal class TodoRepository(
         scope.launch {
             disconnect()
             cancelSyncWork()
-            // Forget accepted actions first. They must not return with a later pairing.
+            runCatching { store.forget() }.onFailure {
+                update { copy(message = "Could not unpair. Check device storage and try again.") }
+                return@launch
+            }
             journal = null
+            uncertainUndo = null
             watchRemovals()
             alerts.clear()
-            store.forget()
-            // A process interrupted here will retry cleanup on the next unpaired start.
-            val isCleaned = runCatching { forgetActions() }.isSuccess
             replica?.close()
             replica = null
             pairing = null
-            preferences.edit { clear() }
+            // An interrupted unpair also runs this cleanup on unpaired startup.
+            cleanUnpaired()
             mutable.value = ScreenState(
                 isReady = true,
-                message = if (isCleaned) null else "Unpaired. Restart to finish removing private recovery files.",
+                startupBlock = state.value.startupBlock,
                 pairingRevision = state.value.pairingRevision + 1,
                 isAccessMissing = !app.networkAllowed(),
             )
@@ -533,7 +581,9 @@ internal class TodoRepository(
     private fun cancel(action: PendingAction): Boolean {
         if (action.id in expired) return false
         val key = ActionKey(action.todo, Operation.UNDO)
-        return accept(key, "Could not undo. Check device storage and tap Undo again.") { retire(action.id) }
+        val isSaved = accept(key, "Could not undo. Check device storage and tap Undo again.") { undo(action) }
+        if (!isSaved && journal?.uncertain == true) uncertainUndo = action
+        return isSaved
     }
 
     private fun clearFailure(key: ActionKey) {
@@ -559,7 +609,7 @@ internal class TodoRepository(
     }
 
     // Offer Undo for the time that each swipe has left, including after a restart.
-    private fun watchRemovals() {
+    private fun watchRemovals(transform: ScreenState.() -> ScreenState = { this }) {
         val swipes = journal?.actions.orEmpty().filter { it.change == Change.DELETE }
         val ids = swipes.map { it.id }.toSet()
         (removals.keys - ids).forEach { removals.remove(it)?.cancel() }
@@ -579,18 +629,19 @@ internal class TodoRepository(
         val rows = swipes.mapNotNull { swipe ->
             todos[swipe.todo]?.let { Removal(it, swipe.id, swipe.id !in expired) }
         }
-        update { copy(removing = rows) }
+        update { transform().copy(removing = rows) }
     }
 
     private fun settle() {
         val local = replica ?: return
         val before = local.state
-        if (!state.value.isSaveBlocked) {
+        if (state.value.isSaveBlocked) {
+            watchRemovals()
+        } else {
             runCatching { replay(local) }
-                .onSuccess { if (local.state !== before) publishSave(local) }
+                .onSuccess { if (local.state !== before) publishSave(local) else watchRemovals() }
                 .onFailure { pauseForRecovery() }
         }
-        watchRemovals()
     }
 
     private fun replay(local: Replica) {
@@ -603,16 +654,16 @@ internal class TodoRepository(
 
     private fun pauseReason(): SavePause {
         val actions = journal
-        val isUntrusted = actions == null || actions.uncertain || actions.needsReview
-        return if (isUntrusted) SavePause.JOURNAL else SavePause.CHECKPOINT
+        return when {
+            actions == null || actions.uncertain || actions.needsReview -> SavePause.JOURNAL
+            actions.directoryPending -> SavePause.DIRECTORY
+            else -> SavePause.CHECKPOINT
+        }
     }
 
     private fun pauseForRecovery() {
         disconnect()
-        update { copy(pause = pauseReason(), message = null) }
-        // An untrusted journal exposes no active swipes. Stop their timers
-        // before review can approve an immediate deletion with the same ID.
-        if (state.value.pause == SavePause.JOURNAL) watchRemovals()
+        watchRemovals { copy(pause = pauseReason(), message = null) }
         refreshWidgets()
     }
 
@@ -624,7 +675,12 @@ internal class TodoRepository(
     }
 
     fun closeReview(review: ActionReview) {
-        scope.launch { if (state.value.review === review) update { copy(review = null) } }
+        scope.launch {
+            if (state.value.review === review) {
+                update { copy(review = null) }
+                refreshWidgets()
+            }
+        }
     }
 
     fun finishReview(review: ActionReview, selected: Set<String>) {
@@ -638,33 +694,34 @@ internal class TodoRepository(
 
     private fun recover(local: Replica, selected: Set<String>? = null) {
         runCatching {
-            if (local.needsRecovery) local.retryCheckpoint()
             if (selected != null) checkNotNull(journal).recover(selected)
-            val actions = if (state.value.pause == SavePause.JOURNAL) loadActions() else checkNotNull(journal)
+            val actions = if (state.value.pause == SavePause.CHECKPOINT) checkNotNull(journal) else loadActions()
+            if (local.needsRecovery) local.retryCheckpoint()
             if (actions.needsReview) {
                 if (local.state.initialized) local.confirm()
-                val review = ActionReview(local.state, actions.candidates)
-                update { copy(local = local.state, review = review, message = null) }
+                val review = ActionReview(local.state, actions.candidates.filterNot { it == uncertainUndo })
+                watchRemovals { copy(local = local.state, review = review, message = null) }
+                refreshWidgets()
                 return
             }
             replay(local)
         }.onSuccess {
             publishSave(local)
-            watchRemovals()
             if (isActive) reconnect()
         }.onFailure {
-            update {
+            watchRemovals {
                 copy(
                     pause = pauseReason(),
                     review = null,
                     message = "Still unable to save. Check device storage and retry.",
                 )
             }
+            refreshWidgets()
         }
     }
 
     private fun publishSave(local: Replica) {
-        update { copy(local = local.state, pause = null, review = null, isSynced = false, message = null) }
+        watchRemovals { copy(local = local.state, pause = null, review = null, isSynced = false, message = null) }
         refreshSurfaces()
         if (state.value.event == HostEvent.REVOKED) return
         runCatching {

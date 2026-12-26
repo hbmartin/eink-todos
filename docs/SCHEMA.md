@@ -23,25 +23,37 @@ If directory sync fails after replacement, retry the directory sync once and reo
 
 ### Accepted actions
 
-Android keeps a second private file, `actions`, in `noBackupFilesDir`. It holds swipes during **Undo** and completions or reopenings that must be recorded before the checkpoint can change. Action IDs identify individual requests. Each action names the document, pairing, todo and intended change. Each deletion also stores its original deadline. Undo and retirement records refer to the action ID.
+Android keeps a second private file, `actions`, in `noBackupFilesDir`. It holds swipes during **Undo** and completions or reopenings that must be recorded before the checkpoint can change. Action IDs identify individual requests. Each action names the document, pairing, todo and intended change. Each deletion also stores its original deadline. Undo identifies the swipe, document, pairing and todo. A retirement refers to the ID of a change already saved in the checkpoint.
 
 - Flush ordinary appends in place so they can succeed while the checkpoint directory cannot be synced. Persist the pairing ID before accepting actions. Hide a row only after its swipe is durable. Show it again only after its cancellation is durable.
-- Opening an editor leaves the timer running. The repository serializes Save, completion and expiry. If Save arrives first, retire the matching swipe before offering **Keep and save** or **Delete**. Back leaves the draft open. Process death before a choice preserves the last saved version. If expiry already deleted the row, the editor keeps the text available to copy.
+- Opening an editor leaves the timer running. The repository serializes Save, completion and expiry. If Save arrives first, record Undo for the matching swipe before offering **Keep and save** or **Delete**. Back leaves the draft open. Process death before a choice preserves the last saved version. If expiry already deleted the row, the editor keeps the text available to copy.
 - A completion or reopening supersedes an earlier swipe on the same todo in one record. Preserve a later independent swipe. Skip missing rows and repeated state changes so neither the pending count nor `completedAt` changes twice.
 - On startup and **Retry local save**, verify the visible checkpoint and sync its directory even when the queue is empty or nothing is due. A fresh installation can wait for its first document. Apply eligible actions in order before editing and sync resume. Retire each only after its change is durable.
-- After restart, offer only the remaining time in each six-second **Undo** window. Apply expired swipes automatically after recovery, even offline. During one process, independent timers keep a clock change from ending another swipe early. A stale Undo tap cannot cancel a later swipe.
+- After restart, offer only the remaining time in each six-second **Undo** window. Apply expired swipes automatically after recovery, even offline. During one process, independent timers keep a clock change from ending another swipe early. A stale Undo tap cannot cancel a later swipe. Rebuild rows and timers as soon as the journal is trusted, even when the document check or part of replay fails. Retain timers for matching swipe IDs and discard timers for untrusted or retired actions.
+
+### Completions during a directory failure
+
+After confirming the journal file, its directory and the saved pairing ID, append a checked confirmation record for the document and pairing. An older journal needs one successful confirmation. A replacement created during review starts without proof, even if it contains the same actions. Never copy a confirmation from an archive.
+
+If only the journal directory check fails, require a readable, undamaged file with matching proof. Check that file again before accepting a completion or Undo, including a duplicate tap. Flush new actions in place without creating a file. Keep replay, editing and sync paused until Retry confirms the directory. A failed file check, missing proof or unresolved cancellation blocks new completions.
+
+When the queue empties, retain a leading confirmation record. In a migrated file, proof may follow older actions. Keep all later cancellations until the empty queue can be confirmed, truncated and marked again. A queue with only proof has no pending changes.
 
 ### Journal integrity and review
 
-Read both legacy records and version 2 records. The legacy format stores a positive length, CRC32 and payload. Version 2 starts with `-2`, the length, its bitwise complement and the payload CRC32. Flush the payload before writing and flushing the final commit marker. If a write fails, open an independent handle, truncate to the previous valid boundary, flush and verify the length. If rollback cannot be verified, report an unknown outcome and pause changes until the journal can be reopened.
+Read legacy records with a positive length, CRC32 and payload. Version 2 uses a tag of `-2`, a length, its bitwise complement, a payload CRC32 and the payload. Flush the payload before writing and flushing the commit marker. Ordinary actions, retirement and confirmation all require this marker.
 
-Inspect the complete history before replay or compaction. Ignore an incomplete final frame only when its protected length establishes that the write stopped early. A bad checksum, invalid record or ambiguous boundary blocks automatic replay. Follow known boundaries to find valid later cancellations. Stop at an unknown boundary. Never guess where another record starts.
+User cancellations use the same framing with the tag `-3`. After a write failure, check the original boundary on a fresh handle. Preserve the Undo evidence if that handle cannot flush. A confirmed rollback rejects the tap and leaves the remaining Undo time available. If rollback is uncertain, pause and retain the exact swipe in memory across retries. Resolve it before computing expiry or replaying changes.
+
+After a restart, a complete Undo payload with a valid checksum and matching identity still cancels that swipe if the commit was interrupted. Seal a missing marker before appending more records. An incomplete identity requires review. If no evidence of a tap survived, the saved swipe still applies.
+
+Inspect the full history before replay or compaction. Ignore a torn final ordinary frame only when its protected length establishes that the write stopped early. A bad checksum, invalid record or ambiguous boundary blocks automatic replay. Follow known boundaries to find later cancellations and exclude identifiable Undo requests from the choices. Stop at an unknown boundary.
 
 After **Retry local save**, offer review if damage persists. Show only matching actions that can change a saved todo in this document and pairing. Omit verified cancellations. Require a single explicit change or **Skip** per todo, including when several requests conflict. No deletion is preselected. Allow recovery with no eligible actions.
 
 Review is the sole exception to in-place appends. Verify the original is unchanged, preserve a byte-for-byte private copy and sync its directory. Verify the copy by digest before atomically installing a clean queue with the checkpoint writer. The queue contains only approved actions, possibly none. Explicitly approved deletions are due immediately. Reopen and verify the queue before replay. An interruption before replacement leaves the old file requiring review. After replacement, only the approved queue can run.
 
-Archives stay local and are never read for replay. Revocation keeps them and the saved edits. Unpairing removes the queue, recovery files and pairing ID. Retry cleanup on an unpaired start. Another pairing cannot inherit the actions, even for the same document.
+Archives stay local and are never read for replay. Revocation keeps them and the saved edits. Unpairing removes the queue, recovery files and pairing ID. Retry cleanup on a confirmed unpaired start and check again before sending a PIN. Block pairing and offer **Retry** if cleanup fails. A failed credential read preserves the files and offers another read. A fresh pairing saves a new ID even for the same document. **Pair again** after revocation preserves the existing ID and pending actions.
 
 ### Additions awaiting delivery
 

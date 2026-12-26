@@ -113,12 +113,35 @@ class SwiftHostTest {
         return state
     }
 
+    // A real, single-use PIN must still work after a blocked direct call.
+    private fun blockFirstPairing() {
+        await { it.isReady }
+        val blocker = target.noBackupFilesDir.resolve("actions")
+        assertTrue(blocker.mkdir())
+        val child = blocker.resolve("stuck").also { it.createNewFile() }
+        try {
+            repository.pair(address, pin)
+            await { it.startupBlock == StartupBlock.CLEANUP }
+            assertTrue(PairStore(target).read() == null)
+            child.delete()
+            compose.onNodeWithText("Retry").performClick()
+            await { it.startupBlock == null }
+            assertTrue(!blocker.exists())
+        } finally {
+            child.delete()
+            blocker.delete()
+        }
+    }
+
     @Test
     fun pairsWithBothFeaturesAndExchangesEdits() {
         requireFixture("strict")
         launch().use { activity ->
             activity.onActivity { it.window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
+            blockFirstPairing()
             val seed = pair().items.single()
+            val prefs = target.getSharedPreferences("sync", android.content.Context.MODE_PRIVATE)
+            assertTrue(!prefs.getString("pairing-id", null).isNullOrBlank())
             compose.onNodeWithText("Swift seed").performClick()
             compose.onAllNodes(hasSetTextAction())[0].performTextInput(" draft")
             compose.onNodeWithText("Priority · NONE").performClick()

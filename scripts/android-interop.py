@@ -37,19 +37,25 @@ BASELINE_TESTS = {
     "NavigationTest#conflictingDraftAsksForAVersionBeforeItCanBeSaved",
     "NavigationTest#damagedJournalOffersOnlyExplicitChanges",
     "NavigationTest#deleteInConfirmationDiscardsDraftOnce",
+    "NavigationTest#failedCleanupBlocksPairingUntilRetry",
     "NavigationTest#quickAddReturnsToTheFilteredList",
     "NavigationTest#repeatedWidgetTapsKeepEditsAndTheList",
     "NavigationTest#rotationAndRecentsKeepTheOpenReminderAndTheList",
     "NavigationTest#saveDuringUndoKeepsTheDraftPastExpiryAndRotation",
     "NavigationTest#singleAndGroupedRemindersReturnToTheFilteredList",
+    "NavigationTest#widgetKeepsRecoveryInstructionsAfterAnError",
     "NavigationTest#widgetRecoveryNoticeOpensTheAppWithoutAnAdd",
     "SavedActionsTest#actionsNeverReachAnotherDocument",
     "SavedActionsTest#changeIsNotAcceptedUntilItIsRecorded",
     "SavedActionsTest#clockChangeDoesNotEndAnotherUndoEarly",
     "SavedActionsTest#completionDuringUndoSurvivesRetryAndExpiry",
     "SavedActionsTest#damagedJournalStaysPrivateAndCannotFollowAPairing",
+    "SavedActionsTest#failedCleanupIsRetriedOnlyWhenCredentialsAreAbsent",
     "SavedActionsTest#failedRecoveryKeepsQueuedActionsForTheNextRetry",
     "SavedActionsTest#failedUndoStopsOfferingRetryWhenTheSwipeExpires",
+    "SavedActionsTest#macCompletionRetiresOnlyApplicableWarnings",
+    "SavedActionsTest#partialReplayRebuildsTimersEvenAfterAnotherFailure",
+    "SavedActionsTest#previouslyConfirmedQueueAcceptsTapsDuringDirectoryFailure",
     "SavedActionsTest#restartConfirmsCheckpointEvenBeforeAnyActionIsDue",
     "SavedActionsTest#reviewApprovalReplacesAnActiveSwipeTimer",
     "SavedActionsTest#saveWaitsForDurableCancellationAndBackKeepsLastVersion",
@@ -57,7 +63,11 @@ BASELINE_TESTS = {
     "SavedActionsTest#successfulRetryClearsOnlyTheMatchingFailure",
     "SavedActionsTest#swipeIsNotAcceptedUntilItsPairingIdIsSaved",
     "SavedActionsTest#swipesKeepTheirUndoTimeWhenTheProcessStops",
+    "SavedActionsTest#trustedReloadRestoresUndoBeforeCheckpointRecovery",
+    "SavedActionsTest#uncertainUndoKeepsItsIdentityThroughFailedRetriesAndDamage",
+    "SavedActionsTest#uncertainUndoSurvivesRetryAndRestart",
     "SavedActionsTest#unpairForgetsAcceptedActionsAndKeepsSavedEdits",
+    "SavedActionsTest#unverifiedDirectoryCannotAcceptTapsOrCreateAnotherJournal",
 }
 # The app stops after each phase, including during the editor confirmation.
 RESTART_TESTS = {
@@ -67,6 +77,12 @@ RESTART_TESTS = {
     "finished": "ProcessRestartTest#nothingRepeatsAfterAnotherRestart",
     "choose": "ProcessRestartTest#saveWinsBeforeProcessStops",
     "kept": "ProcessRestartTest#restartBeforeAnswerKeepsSavedVersion",
+    "undo": "ProcessRestartTest#stopDuringUnverifiedUndo",
+    "undoKept": "ProcessRestartTest#keepOnlyIdentifiableUndoAfterExpiry",
+    "undoAgain": "ProcessRestartTest#undoStillKeptAfterSecondRestart",
+    "directory": "ProcessRestartTest#directoryFailureQueuesWidgetAndReminder",
+    "applied": "ProcessRestartTest#directoryRecoveredAfterRestart",
+    "appliedAgain": "ProcessRestartTest#directoryCompletionsDoNotRepeat",
 }
 # Status codes from androidx.test and the final Activity.RESULT_OK.
 STARTED, PASSED, FINISHED = 1, 0, -1
@@ -227,6 +243,8 @@ def baseline():
     print("Passed launch, navigation, saved actions and grouped alerts", flush=True)
     reset("POST_NOTIFICATIONS")
     for phase, test in RESTART_TESTS.items():
+        if phase in ("undo", "directory"):
+            reset("POST_NOTIFICATIONS")
         run_tests([test], [test], "-e", "phase", phase)
         adb("shell", "am", "force-stop", PACKAGE)
     print("Passed interrupted save across restarts", flush=True)
@@ -264,6 +282,9 @@ def fixture(mode, path, late_pin):
                 raise RuntimeError("Swift fixture did not start")
             time.sleep(.1)
         port = str(int((directory / "port").read_text()))
+        if not (directory / "pin").is_file():
+            raise RuntimeError("Swift host did not publish a PIN. See Mac interoperability in README.md "
+                               "to build the Android test host.")
         if "--control" in args:
             control(host, "healthy")
         tcp = "tcp:" + port

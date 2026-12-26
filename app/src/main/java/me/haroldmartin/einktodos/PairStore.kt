@@ -6,6 +6,7 @@ import android.security.keystore.KeyProperties
 import android.util.AtomicFile
 import me.haroldmartin.todos.sync.Pairing
 import java.io.File
+import java.nio.file.Files
 import java.security.KeyStore
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -40,8 +41,7 @@ internal class PairStore(context: Context) {
             file.readFully()
         } catch (missing: java.io.FileNotFoundException) {
             // openRead restores a legacy .bak before opening the base file.
-            val base = file.baseFile
-            if (base.exists() || File(base.path + ".bak").exists()) throw missing
+            if (!isAbsent()) throw missing
             return null
         }
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
@@ -63,8 +63,15 @@ internal class PairStore(context: Context) {
         }
     }
 
+    @Suppress("AvoidMutableCollections") // java.nio.file.Path
+    private fun isAbsent(): Boolean {
+        val base = file.baseFile
+        return Files.notExists(base.toPath()) && Files.notExists(File(base.path + ".bak").toPath())
+    }
+
     fun forget() {
         file.delete()
+        check(isAbsent())
         keyStore.deleteEntry(ALIAS)
     }
 }

@@ -210,6 +210,7 @@ private const val PIN_LENGTH = 6
 
 @Composable
 private fun PairScreen(repository: TodoRepository, state: ScreenState) {
+    state.startupBlock?.let { return RetryStartup(it, repository) }
     val macs by repository.macs.collectAsStateWithLifecycle()
     val address = rememberTextFieldState()
     val pin = remember { TextFieldState() }

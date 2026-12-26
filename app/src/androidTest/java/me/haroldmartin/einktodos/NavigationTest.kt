@@ -326,8 +326,10 @@ class NavigationTest {
         phone.start()
         phone.target.startActivity(intent())
         awaitText("Check pending changes")
+        phone.target.tapWidgetLine("Check pending changes. Open", phone.work)
         click("Retry local save")
         awaitText("Review pending changes")
+        phone.target.tapWidgetLine("Open the app to review", phone.work)
         compose.onNodeWithText("Finish recovery").assertIsNotEnabled()
         click("Back")
         awaitText("Retry local save")
@@ -340,5 +342,54 @@ class NavigationTest {
         assertTrue(saved.items.single { it.id == post.id }.completed)
         assertTrue(saved.items.any { it.id == call.id })
         assertEquals(2, saved.local.pending)
+    }
+
+    @Test fun widgetKeepsRecoveryInstructionsAfterAnError() {
+        phone.target.startActivity(intent())
+        awaitText("All lists ▾")
+        tapWidget(call)
+        awaitDetails(call)
+        field(0).performTextReplacement("Call draft")
+        phone.isJournalBroken = true
+        phone.repository.remove(post)
+        phone.await { it.failures.isNotEmpty() }
+        phone.isJournalBroken = false
+        phone.interruptSave("Bread")
+        awaitText("Retry local save")
+        press("Retry local save")
+        phone.await { it.message?.startsWith("Still unable") == true }
+        val activity = activities(Stage.RESUMED).single()
+        val before = activity.intent
+        phone.target.tapWidgetLine("Local save interrupted. Open", phone.work)
+        compose.waitUntil(WAIT) { activity.intent !== before }
+        assertTrue(phone.state.failures.isNotEmpty())
+        phone.isCheckpointBroken = false
+        press("Retry local save")
+        awaitText("Save")
+        awaitText("Call draft")
+        assertTrue(!isShown("Add todo"))
+    }
+
+    @Test fun failedCleanupBlocksPairingUntilRetry() {
+        val blocker = phone.target.noBackupFilesDir.resolve("actions.archive-blocked")
+        blocker.mkdir()
+        val child = blocker.resolve("file").also { it.createNewFile() }
+        try {
+            phone.repository.unpair()
+            phone.await { !it.isPaired }
+            phone.target.startActivity(intent())
+            compose.waitUntil(WAIT) { isShown("Pair with your Mac") || isShown("Retry") }
+            assertTrue(isShown("Retry"))
+            assertTrue(!isShown("Pair device"))
+            click("Retry")
+            assertTrue(!isShown("Pair device"))
+            child.delete()
+            click("Retry")
+            awaitText("Pair with your Mac")
+            assertTrue(!blocker.exists())
+        } finally {
+            child.delete()
+            blocker.delete()
+        }
     }
 }

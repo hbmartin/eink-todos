@@ -79,7 +79,7 @@ class TodosWidget : GlanceAppWidget() {
         Column(GlanceModifier.fillMaxSize().background(Color.White).padding(8.dp)) {
             if (state.isSaveBlocked) {
                 Text(
-                    state.problem ?: "Local save interrupted. Open the app to retry.",
+                    state.recoveryNotice,
                     GlanceModifier.clickable(actionStartActivity(open)).padding(10.dp),
                     style = ink,
                 )

@@ -18,19 +18,46 @@ import me.haroldmartin.todos.sync.LocalState
 import me.haroldmartin.todos.sync.PendingAction
 import me.haroldmartin.todos.sync.TodoItem
 
-internal enum class SavePause { CHECKPOINT, JOURNAL }
+internal enum class SavePause { CHECKPOINT, DIRECTORY, JOURNAL }
+internal enum class StartupBlock { READ, CLEANUP }
 internal enum class Operation { COMPLETE, REOPEN, REMOVE, UNDO }
 internal data class ActionKey(val todo: String, val operation: Operation)
 
 // An instruction to retry must still have a target, including an active Undo button.
 internal fun ScreenState.withCurrentFailures(): ScreenState {
     if (failures.isEmpty()) return this
-    val targets = (local.snapshot.items + local.drafts.orphaned).map { it.id }.toSet()
+    val targets = items.associateBy { it.id }
     val current = failures.filterKeys { key ->
-        key.todo in targets &&
-            (key.operation != Operation.UNDO || removing.any { it.isUndoable && it.todo.id == key.todo })
+        val todo = targets[key.todo]
+        when (key.operation) {
+            Operation.COMPLETE -> todo?.completed == false
+            Operation.REOPEN -> todo?.completed == true
+            Operation.REMOVE -> todo != null && removing.none { it.todo.id == key.todo }
+            Operation.UNDO -> removing.any { it.isUndoable && it.todo.id == key.todo }
+        }
     }
     return if (current.size == failures.size) this else copy(failures = current)
+}
+
+internal val ScreenState.recoveryNotice: String
+    get() = when {
+        review != null -> "Open the app to review pending changes."
+        pause == SavePause.JOURNAL -> "Check pending changes. Open the app to retry."
+        else -> "Local save interrupted. Open the app to retry."
+    }
+
+@Composable
+internal fun RetryStartup(block: StartupBlock, repository: TodoRepository) {
+    Form {
+        if (block == StartupBlock.CLEANUP) {
+            Heading("Finish unpairing")
+            Text("Could not remove private recovery files. Check device storage and retry before pairing.")
+        } else {
+            Heading("Could not open local data")
+            Text("Your files are still on this device. Retry to open your saved pairing.")
+        }
+        RisoButton(onClick = repository::retryStartup) { Text("Retry") }
+    }
 }
 
 internal data class ReviewItem(val todo: TodoItem, val list: String, val choices: List<PendingAction>)
@@ -71,7 +98,11 @@ internal fun PausedSave(state: ScreenState, repository: TodoRepository) {
                 Text("Some changes could not be verified. Editing and sync are paused. Retry to review them.")
             } else {
                 Heading("Local save interrupted")
-                Text("Your last change may already be on this device. Editing and sync are paused.")
+                if (state.pause == SavePause.DIRECTORY) {
+                    Text("Editing and sync are paused. Saved completions will apply after you retry.")
+                } else {
+                    Text("Your last change may already be on this device. Editing and sync are paused.")
+                }
             }
             RisoButton(onClick = repository::retryLocalSave) { Text("Retry local save") }
             if (state.pause == SavePause.JOURNAL) UnpairControls(repository)
