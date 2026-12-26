@@ -18,9 +18,33 @@ private const val SERVICE = "_todos-sync._tcp."
 internal fun Context.networkAllowed() = Build.VERSION.SDK_INT < NETWORK_PERMISSION_API ||
     checkSelfPermission(Manifest.permission.ACCESS_LOCAL_NETWORK) == PackageManager.PERMISSION_GRANTED
 
-internal data class Mac(val name: String, val fingerprint: String, val endpoint: URI)
+internal data class Mac(val name: String, val fingerprint: String, val endpoints: List<URI>) {
+    val endpoint get() = checkNotNull(endpoints.firstOrNull())
+}
 
-// Legacy NSD permits one pending resolve. The queue and search are confined to the main looper.
+// Legacy NSD permits one pending resolve per client. Stopping a search
+// discards queued services, but only the resolve callback frees that slot.
+@Suppress("AvoidVarsExceptWithDelegate", "AvoidMutableCollections")
+internal class ResolutionQueue<T : Any> {
+    private val queue = ArrayDeque<T>()
+    private var isResolving = false
+
+    fun add(value: T) = queue.add(value)
+
+    fun next(): T? {
+        if (isResolving || queue.isEmpty()) return null
+        isResolving = true
+        return queue.removeFirst()
+    }
+
+    fun finished() {
+        isResolving = false
+    }
+
+    fun reset() = queue.clear()
+}
+
+// The queue and search are confined to the main looper.
 @Suppress("DEPRECATION", "AvoidVarsExceptWithDelegate", "AvoidMutableCollections")
 internal class Discovery(private val context: Context) {
     private val nsd = context.getSystemService(NsdManager::class.java)
@@ -28,6 +52,7 @@ internal class Discovery(private val context: Context) {
     private val results = MutableStateFlow<List<Mac>>(emptyList())
     val macs = results.asStateFlow()
     private var search: Scan? = null
+    private val queue = ResolutionQueue<NsdServiceInfo>()
 
     fun active(enabled: Boolean) {
         main.post {
@@ -42,6 +67,7 @@ internal class Discovery(private val context: Context) {
                     }
                 }
                 search = null
+                queue.reset()
                 results.value = emptyList()
             }
         }
@@ -49,27 +75,24 @@ internal class Discovery(private val context: Context) {
 
     private fun start() {
         val scan = Scan()
+        queue.reset()
         search = scan
         runCatching { nsd.discoverServices(SERVICE, NsdManager.PROTOCOL_DNS_SD, scan) }
             .onFailure { search = null }
     }
 
     private inner class Scan : NsdManager.DiscoveryListener {
-        private val queue = ArrayDeque<NsdServiceInfo>()
-        private var isResolving = false
-
         override fun onServiceFound(serviceInfo: NsdServiceInfo) {
             main.post {
+                if (search !== this) return@post
                 queue.add(serviceInfo)
                 resolveNext()
             }
         }
 
-        private fun resolveNext() {
-            if (!context.networkAllowed()) return
-            if (isResolving || search !== this || queue.isEmpty()) return
-            isResolving = true
-            val service = queue.removeFirst()
+        fun resolveNext() {
+            if (!context.networkAllowed() || search !== this) return
+            val service = queue.next() ?: return
             val resolver = object : NsdManager.ResolveListener {
                 override fun onResolveFailed(serviceInfo: NsdServiceInfo, errorCode: Int) = resolved(null)
                 override fun onServiceResolved(serviceInfo: NsdServiceInfo) = resolved(serviceInfo)
@@ -79,22 +102,28 @@ internal class Discovery(private val context: Context) {
 
         private fun resolved(info: NsdServiceInfo?) {
             main.post {
-                if (search !== this) return@post
-                isResolving = false
-                val host = info?.host?.hostAddress
-                if (info != null && host != null) {
-                    val fp = info.attributes["fp"]?.decodeToString().orEmpty()
-                    runCatching { URI("wss", null, host, info.port, "/", null, null) }.onSuccess { uri ->
-                        val mac = Mac(info.serviceName, fp, uri)
-                        results.value = macs.value.filterNot { it.name == mac.name } + mac
-                    }
-                }
-                resolveNext()
+                queue.finished()
+                if (search === this && info != null) publish(info)
+                search?.resolveNext()
+            }
+        }
+
+        private fun publish(info: NsdServiceInfo) {
+            val addresses = if (Build.VERSION.SDK_INT >= 34) info.hostAddresses else listOfNotNull(info.host)
+            val fp = info.attributes["fp"]?.decodeToString().orEmpty()
+            val endpoints = addresses.sortedBy { it.isLinkLocalAddress }.mapNotNull { host ->
+                runCatching { URI("wss", null, host.hostAddress, info.port, "/", null, null) }.getOrNull()
+            }
+            if (endpoints.isNotEmpty()) {
+                val mac = Mac(info.serviceName, fp, endpoints)
+                results.value = macs.value.filterNot { it.name == mac.name } + mac
             }
         }
 
         override fun onServiceLost(serviceInfo: NsdServiceInfo) {
-            main.post { results.value = macs.value.filterNot { it.name == serviceInfo.serviceName } }
+            main.post {
+                if (search === this) results.value = macs.value.filterNot { it.name == serviceInfo.serviceName }
+            }
         }
 
         override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {

@@ -10,6 +10,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.os.Build
+import android.os.Bundle
 import androidx.core.content.edit
 import me.haroldmartin.todos.sync.TodoItem
 import me.haroldmartin.todos.sync.schedule
@@ -34,6 +35,8 @@ internal fun Context.exactAllowed() =
 internal fun Context.notificationsAllowed() =
     getSystemService(NotificationManager::class.java).areNotificationsEnabled()
 
+private val TodoItem.alertKey get() = id + "/" + due?.encode()
+
 internal class Alerts(private val app: Context) {
     private val alarms = app.getSystemService(AlarmManager::class.java)
     private val notices = app.getSystemService(NotificationManager::class.java)
@@ -55,16 +58,26 @@ internal class Alerts(private val app: Context) {
         if (!state.local.initialized) return
         val now = System.currentTimeMillis()
         val schedule = schedule(state.items, now, history.getStringSet("seen", null))
-        val active = state.items.filter { item ->
-            !item.completed && item.due?.time != null && item.id + "/" + item.due?.encode() in schedule.delivered
-        }.map { it.id }.toSet()
-        notices.activeNotifications.forEach { notification ->
-            val key = notification.tag
-            if (key != null && key != MISSED && key !in active) notices.cancel(key, NOTICE)
-        }
+        val active = state.items.filter { !it.completed && it.alertKey in schedule.delivered }
+        val noticesByTag = notices.activeNotifications.associateBy { it.tag }
+        val ids = active.map { it.id }.toSet()
+        noticesByTag.keys.filterNotNull().filter { it != MISSED && it !in ids }.forEach { notices.cancel(it, NOTICE) }
+        val group = noticesByTag[MISSED]?.notification
+        val prior = group?.extras?.getStringArray(MISSED).orEmpty().toSet()
+        val remaining = active.filter { it.alertKey in prior }
+        if (group != null && remaining.isEmpty()) notices.cancel(MISSED, NOTICE)
+        if (app.notificationsAllowed()) updateGroup(prior.size, remaining, schedule.missed)
         if (schedule.next == null) alarms.cancel(wake) else arm(checkNotNull(schedule.next))
-        if (schedule.missed.isNotEmpty() && app.notificationsAllowed()) notifyDue(schedule.missed)
         history.edit(commit = true) { putStringSet("seen", schedule.delivered) }
+    }
+
+    private fun updateGroup(priorSize: Int, remaining: List<TodoItem>, missed: List<TodoItem>) {
+        if (missed.size > 1) {
+            notifyDue(remaining + missed)
+        } else {
+            if (remaining.isNotEmpty() && remaining.size != priorSize) notifyDue(remaining, updating = true)
+            if (missed.isNotEmpty()) notifyDue(missed)
+        }
     }
 
     @SuppressLint("ScheduleExactAlarm")
@@ -81,21 +94,23 @@ internal class Alerts(private val app: Context) {
     }
 
     @SuppressLint("MissingPermission")
-    private fun notifyDue(items: List<TodoItem>) {
+    private fun notifyDue(items: List<TodoItem>, updating: Boolean = false) {
         notices.createNotificationChannel(
             NotificationChannel(CHANNEL, "Due reminders", NotificationManager.IMPORTANCE_HIGH),
         )
         val single = items.singleOrNull()
-        val key = single?.id ?: MISSED
+        val key = if (updating) MISSED else single?.id ?: MISSED
         val intent = Intent(app, MainActivity::class.java).setIdentifier(key)
         if (single != null) {
-            intent.putExtra(OPEN_ITEM, key)
+            intent.putExtra(OPEN_ITEM, single.id)
         } else {
             intent.putExtra(MISSED, items.map { it.id }.toTypedArray())
         }
         val open = PendingIntent.getActivity(app, REQUEST, intent, FLAGS)
         val builder = Notification.Builder(app, CHANNEL)
             .setSmallIcon(R.drawable.ic_reminder)
+            .setOnlyAlertOnce(updating)
+            .addExtras(Bundle().apply { putStringArray(MISSED, items.map { it.alertKey }.toTypedArray()) })
             .setContentTitle(single?.title ?: "${items.size} missed reminders")
             .setContentText(single?.notes ?: items.joinToString { it.title })
             .setAutoCancel(true)
@@ -105,7 +120,7 @@ internal class Alerts(private val app: Context) {
             val complete = Intent(app, AlertReceiver::class.java)
                 .setAction(COMPLETE)
                 .setIdentifier(key)
-                .putExtra(OPEN_ITEM, key)
+                .putExtra(OPEN_ITEM, single.id)
             val pending = PendingIntent.getBroadcast(app, REQUEST, complete, FLAGS)
             builder.addAction(Notification.Action.Builder(null, "Complete", pending).build())
         }

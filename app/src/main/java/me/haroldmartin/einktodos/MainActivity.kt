@@ -10,6 +10,7 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.viewModels
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
@@ -44,6 +45,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.core.net.toUri
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import me.haroldmartin.riso.RisoButton
 import me.haroldmartin.riso.RisoButtonEmphasis
@@ -52,6 +54,8 @@ import me.haroldmartin.riso.RisoTheme
 import me.haroldmartin.todos.sync.HostEvent
 
 class MainActivity : ComponentActivity() {
+    private val browser by viewModels<BrowserModel>()
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent {
@@ -61,7 +65,7 @@ class MainActivity : ComponentActivity() {
                         Modifier.safeDrawingPadding().imePadding()
                             .padding(horizontal = RisoTheme.layout.screenPadding),
                     ) {
-                        TodosApp(todos, intent)
+                        TodosApp(todos, intent, browser)
                     }
                 }
             }
@@ -70,7 +74,7 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-private fun TodosApp(repository: TodoRepository, intent: Intent) {
+private fun TodosApp(repository: TodoRepository, intent: Intent, browser: BrowserModel) {
     val state by repository.state.collectAsStateWithLifecycle()
     var isSettings by remember(state.isPaired) { mutableStateOf(false) }
     var isPairAgain by remember(state.pairingRevision) { mutableStateOf(false) }
@@ -108,7 +112,7 @@ private fun TodosApp(repository: TodoRepository, intent: Intent) {
                 isSettings = false
                 isPairAgain = true
             }
-            else -> TodosScreen(repository, state, intent)
+            else -> TodosScreen(repository = repository, state = state, intent = intent, browser = browser)
         }
     }
 }
@@ -170,6 +174,10 @@ private const val PIN_LENGTH = 6
 
 @Composable
 private fun PairScreen(repository: TodoRepository, state: ScreenState) {
+    LifecycleResumeEffect(state.isAccessMissing) {
+        repository.discoverForPairing(true)
+        onPauseOrDispose { repository.discoverForPairing(false) }
+    }
     val macs by repository.macs.collectAsStateWithLifecycle()
     val address = rememberTextFieldState()
     val pin = remember { androidx.compose.foundation.text.input.TextFieldState() }

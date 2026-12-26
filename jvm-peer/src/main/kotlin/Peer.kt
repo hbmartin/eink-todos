@@ -1,12 +1,16 @@
-import me.haroldmartin.todos.sync.*
-import org.automerge.repo.DocHandle
-import org.automerge.repo.Repo
+import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.attribute.PosixFilePermissions
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ExecutionException
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit.SECONDS
+import java.util.concurrent.TimeoutException
 import javax.jmdns.JmDNS
+import me.haroldmartin.todos.sync.*
+import org.automerge.repo.DocHandle
+import org.automerge.repo.Repo
 
 private fun addresses(pairing: Pairing) = when {
     System.getenv("TODOS_ENDPOINT") != null -> listOf(endpoint(System.getenv("TODOS_ENDPOINT")))
@@ -37,8 +41,11 @@ fun main(args: Array<String>) {
             val address = manual ?: selectMac()
             val pin = System.console()?.readPassword("PIN: ")?.concatToString() ?: readln()
             pairWithPin(address, args.getOrNull(2) ?: "JVM", pin, remember = manual != null)
-        } else args.getOrNull(1) ?: readln()
-        Pairing(value)
+        } else {
+            require(args.size == 1) { "Read the pairing link from standard input" }
+            System.console()?.readPassword("Pairing link: ")?.concatToString() ?: readln()
+        }
+        require(runCatching { Pairing(value) }.isSuccess) { "Invalid pairing link" }
         val temp = Files.createTempFile(file.toAbsolutePath().parent, ".pair", ".tmp",
             PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")))
         Files.writeString(temp, value)
@@ -46,46 +53,69 @@ fun main(args: Array<String>) {
         return
     }
     val pairing = Pairing(Files.readString(file).trim())
-    do {
-        runCommand(pairing, args)
-        if (args.first() != "watch") return
+    if (args.first() == "watch") watch { runCommand(pairing, args) }
+    else runCommand(pairing, args)
+}
+
+internal fun watch(pause: (Long) -> Unit = Thread::sleep, attempt: () -> Unit) {
+    var delay = 1000L
+    while (true) {
+        try {
+            attempt()
+            delay = 1000L
+        } catch (error: Exception) {
+            val cause = if (error is ExecutionException) error.cause else error
+            if (cause !is IOException && cause !is TimeoutException) throw error
+        }
         System.err.println("Host disconnected. Reconnecting…")
-        Thread.sleep(1000)
-    } while (true)
+        pause(delay)
+        delay = minOf(delay * 2, 30_000L)
+    }
 }
 
 private fun runCommand(pairing: Pairing, args: Array<String>) {
-    HostDialer(pairing, { addresses(pairing) }, requireFeatures = false).use { dialer ->
-      Repo.load().use { repo ->
-        val status = SyncStatus(pairing.document)
-        val connection = repo.dial(status.observe(dialer))
-        connection.onEstablished().get(15, SECONDS)
-        val handle = repo.find(pairing.document).get(20, SECONDS).orElseThrow()
-        fun show() = handle.withDocument { doc ->
-            doc.keys(doc.map(org.automerge.ObjectId.ROOT, "lists")).get().forEach { println("list\t$it") }
-            doc.items().forEach(::println)
-        }.get(5, SECONDS)
-        when (args.first()) {
-            "list" -> show()
-            "sync" -> {
-                confirm(handle, status)
-                println("synced")
-                show()
+    val stopped = CompletableFuture<HostEvent>()
+    val strict = System.getenv("TODOS_REQUIRE_FEATURES") == "1"
+    HostDialer(pairing, { addresses(pairing) }, requireFeatures = strict) { event, _ ->
+        if (event in setOf(HostEvent.REJECTED, HostEvent.REVOKED, HostEvent.UPDATE_MAC)) stopped.complete(event)
+    }.use { dialer ->
+        Repo.load().use { repo ->
+            val status = SyncStatus(pairing.document)
+            val connection = repo.dial(status.observe(dialer))
+            fun <T> await(task: CompletableFuture<T>, seconds: Long): T {
+                CompletableFuture.anyOf(stopped, task).get(seconds, SECONDS)
+                check(!stopped.isDone) { "Host stopped sync: ${stopped.get()}" }
+                return task.get()
             }
-            "watch" -> {
-                val events = LinkedBlockingQueue<Boolean>()
-                handle.addChangeListener { events.offer(true) }
-                show()
-                while (connection.isConnected) {
-                    if (events.poll(1, SECONDS) == true) show()
+            await(connection.onEstablished(), 15)
+            val handle = await(repo.find(pairing.document), 20).orElseThrow()
+            fun show() = handle.withDocument { doc ->
+                val snapshot = doc.snapshot()
+                snapshot.lists.forEach { println("list\t${it.id}") }
+                snapshot.rows().forEach(::println)
+            }.get(5, SECONDS)
+            when (args.first()) {
+                "list" -> show()
+                "sync" -> {
+                    confirm(handle, status)
+                    println("synced")
+                    show()
                 }
-            }
-            else -> {
-                val id = handle.withDocument { it.applyCommand(args.toList()) }.get(5, SECONDS)
-                confirm(handle, status)
-                println(id)
+                "watch" -> {
+                    val events = LinkedBlockingQueue<Boolean>()
+                    handle.addChangeListener { events.offer(true) }
+                    show()
+                    while (connection.isConnected && !stopped.isDone) {
+                        if (events.poll(1, SECONDS) == true) show()
+                    }
+                    check(!stopped.isDone) { "Host stopped sync: ${stopped.get()}" }
+                }
+                else -> {
+                    val id = handle.withDocument { it.applyCommand(args.toList()) }.get(5, SECONDS)
+                    confirm(handle, status)
+                    println(id)
+                }
             }
         }
     }
-  }
 }

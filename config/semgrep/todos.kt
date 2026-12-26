@@ -1,0 +1,13 @@
+fun main(args: Array<String>) {
+    val link = args.getOrNull(1) ?: readln()
+    // ruleid: pairing-link-in-arguments
+    Pairing(link)
+    // ruleid: pairing-link-in-arguments
+    Pairing(args[1])
+    // ok: pairing-link-in-arguments
+    Pairing(readln())
+    // ok: pairing-link-in-arguments
+    Pairing(pairWithPin(args[1], "JVM", readln()))
+    // ruleid: checkpoint-outside-writer
+    Files.move(tmp, file, ATOMIC_MOVE)
+}

@@ -11,11 +11,11 @@ Preserve unknown keys including `ext.apple.reminders`. Validate writes, skip mal
 
 ## Due dates
 
-Store `2027-02-01`, `2027-02-01T13:45` or `2027-02-01T13:45[America/Phoenix]`. Date-only entries stay silent. Preserve local wall time if the zone is missing or unrecognized. Use the named region otherwise. Android schedules the next timed incomplete item and checks all deadlines on wake. Local alert history uses the item ID and deadline. An initial import records existing overdue items silently.
+Store `2027-02-01`, `2027-02-01T13:45` or `2027-02-01T13:45[America/Phoenix]`. Date-only entries stay silent. Preserve local wall time if the zone is missing or unrecognized. Use the named region otherwise. Interpret legacy UTC and GMT aliases as UTC. Encode new UTC deadlines with `Etc/UTC` and leave the original scalar untouched when editing unrelated fields. Android schedules the next timed incomplete item and checks all deadlines on wake. Local alert history uses the item ID and deadline. An initial import records existing overdue items silently.
 
 ## Local writes and list removal
 
-One serialized repository serves the activity, widget, workers and notification actions. Android saves a private atomic checkpoint containing the Automerge document, pending user-action count and draft journal before reporting a save. A separate file-backed Repo exchanges changes with the Mac. Neither the checkpoint nor the alert history adds fields to the shared schema.
+One serialized repository serves the activity, widget, workers and notification actions. Android saves a private atomic checkpoint containing the Automerge document, pending user-action count and draft journal before reporting a save. The checkpoint writer flushes the file, replaces it atomically and syncs the directory before reporting success. A separate file-backed Repo exchanges changes with the Mac. Neither the checkpoint nor the alert history adds fields to the shared schema.
 
 Track every new Android todo by document, todo ID and destination until the pinned Mac reports matching heads with the todo in a valid list. An Apple identifier is unnecessary. Each local action counts once even if several Automerge transactions implement it. An outage leaves all changes in the existing list.
 
