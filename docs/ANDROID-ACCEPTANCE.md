@@ -6,13 +6,13 @@ These changes cover drafts that lose their list, swipes and completions during a
 
 | Device | Case | Result |
 | --- | --- | --- |
-| Android 17 emulator (API 37, software emulation) | `--case baseline` | Passed on `d2f95a5`: 16 tests and four restart phases. Time limits were five times longer because the emulator had no hardware acceleration. |
+| Android 17 emulator (API 37, software emulation) | `--case baseline` | Passed on `7a18fa5`: 19 tests and four restart phases. Time limits were five times longer because the emulator had no hardware acceleration. |
 | Android 17 emulator | Legacy, strict, live and offline with Swift fixtures | **Not run.** The build machine was not a Mac. |
 | BOOX Note Air4 C | All cases | **Not run.** The device was not available. |
 
 The baseline case uses no Mac. It opened real notification intents and widget row intents over **Work · Completed**, rotated the screen, returned from the background and pressed Back. It interrupted a save by making the directory sync fail, queued a tap from a bound widget, a notification action and a swipe, then stopped the app before and after **Retry local save**. The pending count stayed the same after repeated taps and another restart.
 
-Host checks: 36 Android unit tests, 37 shared library tests, five JVM peer tests and 14 Python runner tests passed. The debug and release builds, Detekt, three Semgrep rule tests, the source scan and the release check passed. Android lint reported four dependency updates and zero errors.
+Host checks: 36 Android unit tests, 38 shared library tests, five JVM peer tests and 14 Python runner tests passed. The debug and release builds, Detekt, three Semgrep rule tests, the source scan and the release check passed. Android lint reported four dependency updates and zero errors.
 
 Before release, run the full command on both devices and record each result here with both host revisions. The legacy host must still show **Update Todos-Mac**. The strict host must negotiate both features and complete the sync, bridge, revocation and restart cases. The [live checks](#open-release-checks) with the signed Mac app are separate.
 
