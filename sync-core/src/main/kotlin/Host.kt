@@ -180,7 +180,7 @@ class HostDialer(
         val candidates = try {
             addresses().distinct()
         } catch (failure: Exception) {
-            return CompletableFuture.failedFuture(failure)
+            return CompletableFuture<Transport>().apply { completeExceptionally(failure) }
         }
         val attempt = Attempt(candidates.size)
         synchronized(this) {
