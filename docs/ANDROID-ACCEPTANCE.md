@@ -1,10 +1,27 @@
 # Android integration results
 
+## Review follow-up, 26 December 2026
+
+Android `221be96` ran against Swift hosts [07875fc](https://github.com/hbmartin/Todos-Mac/commit/07875fce20b56ea31da1b6fcd4acdb1759161dc0) and [d00c98f](https://github.com/hbmartin/Todos-Mac/commit/d00c98f57df06e7667f0bcd0cc977011d117b2b6). Tests used the isolated sandbox package on a physical BOOX Note Air4 C (Android 13, API 33) and an Android 17 emulator (API 37), with ADB reverse forwarding to temporary Swift hosts.
+
+| Check | Result |
+| --- | --- |
+| Pairing and sync | Both devices passed the legacy upgrade case, strict capability negotiation, two-way edits and fallback-port pairing. The BOOX used port 57504 in the strict run. A separate BOOX run on port 47321 delayed PIN entry by 95 seconds before the final discovery queue refactor. |
+| Navigation | Recreating Settings preserved a typed VPN address without saving it. Repeated widget row intents opened the requested todo. Back restored the unsaved quick-add draft each time. |
+| Notifications | An existing group without membership metadata survived refresh and a fresh single alert. Sending notification content intents opened successive groups and then the remaining todo after a group shrank to one. |
+| Bridge and revocation | Both devices passed synthetic attention, stale status, healthy recovery, connected and offline revocation, retained edits after process restart and background work cancellation. |
+
+Local checks passed for 20 sync-core tests, five JVM peer tests, eight Android unit tests and five Python runner tests. Fault injection covered checkpoint recovery, stale metadata and the next edit. Queue tests covered a missing callback, a late reply, service loss and a busy resolver. Network policy tests covered discovery while revoked. Both CLI interop runs, debug and release builds, Detekt, three Semgrep rule tests and the source scan passed. Android lint reported four dependency updates and zero errors.
+
+The fixtures exercise the protocol and Android UI. Real Bonjour, VPN routing, launcher interaction and EventKit still need [live acceptance](#open-release-checks).
+
+## Original integration run
+
 **25 December 2026** · BOOX Note Air4 C · Android 13 (API 33) · macOS 15.8.5
 
 The Android app at `a7dc364` and test runner at `9cf3b07` use a separate debug package. The legacy Swift host is [07875fc](https://github.com/hbmartin/Todos-Mac/commit/07875fce20b56ea31da1b6fcd4acdb1759161dc0). The current host is [d00c98f](https://github.com/hbmartin/Todos-Mac/commit/d00c98f57df06e7667f0bcd0cc977011d117b2b6), which includes [Mac PR #6](https://github.com/hbmartin/Todos-Mac/pull/6). Both hosts ran in temporary directories. ADB forwarded the actual bound TCP port over USB.
 
-## Physical device and Swift fixtures
+### Physical device and Swift fixtures
 
 | Check | Observed result |
 | --- | --- |
@@ -19,7 +36,7 @@ The Android app at `a7dc364` and test runner at `9cf3b07` use a separate debug p
 
 The Swift command-line host uses an ephemeral TLS identity and synthetic Reminders health. Restart tests above restart the Android process while keeping the same Swift host. The late PIN run used the same app code before the final work-scheduling assertions were added to the restart tests.
 
-## Local automation
+### Local automation
 
 - 12 shared Kotlin tests, five JVM peer tests and two Android unit tests passed. Coverage includes checkpoint failures, exact incoming head sets, repair with zero pending edits, competing addresses, both missing-feature cases, ordinary rejection, certificate mismatch and near-miss close reasons.
 - CLI interop passed against the legacy host and in strict mode against the updated host. Both runs included incorrect and consumed PIN checks and a two-way edit.
