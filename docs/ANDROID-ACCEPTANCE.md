@@ -1,5 +1,21 @@
 # Android integration results
 
+## Save during Undo and interrupted recovery, 26 December 2026
+
+Tested Android [08dc606](https://github.com/hbmartin/eink-todos/commit/08dc6069ae1378f2999508668311b24ef8c12e79) in an isolated debug package on an Android 17 arm64 emulator (API 37). On the merged [PR #8](https://github.com/hbmartin/eink-todos/pull/8) baseline `f6ab45d`, four JVM reproductions and four Android reproductions failed. The original Python launcher test also failed on the default macOS temporary path.
+
+| Case | Observed result |
+| --- | --- |
+| Android baseline | All 30 required tests passed. The suite exercised Save after a widget draft was swiped in a missed group, both choices, Back, rotation, a stale Undo tap, individual recovery, and loss of a discovered address on a simulated network change. |
+| Six restart phases | Passed. After an interrupted checkpoint, widget and reminder completions superseded their swipes and a separate deletion expired. Retry and another restart preserved the results. Stopping the app before answering the Save prompt preserved the last saved version. |
+| Legacy Swift host [07875fc](https://github.com/hbmartin/Todos-Mac/commit/07875fce20b56ea31da1b6fcd4acdb1759161dc0) | Passed. The app showed **Update Todos-Mac**. |
+| Current Swift host [0780faf](https://github.com/hbmartin/Todos-Mac/commit/0780fafd222d3ab21322be716b0d3da0d9d9b987) | Passed. Strict pairing required both `reminders-v1` and `revocation-v1`. The Mac received the edit kept during Undo and Android received the completion. Synthetic attention, stale and healthy status, live and offline revocation, and both restart checks passed. |
+| Delayed PIN | Strict pairing and the two-way edit passed again after 95 seconds in the PIN form. |
+
+The hosts ran on macOS through ADB forwarding on port 47321. These runs used a synthetic Reminders bridge. No BOOX was connected for this build. Repeat the device tests on the BOOX Note Air4 C and run the [open release checks](#open-release-checks) with the signed Mac app.
+
+Local checks passed on JDK 21 with 51 shared tests, 40 Android unit tests and five JVM peer tests. All 14 Python runner tests passed, including the virtual environment alias case. The debug and release builds, release APK checks across four ABIs, Detekt, Android lint, three Semgrep rule tests and source scan passed.
+
 ## Recovery, navigation and test runner, 26 December 2026
 
 These changes cover drafts that lose their list, swipes and completions during an interrupted save, navigation under widgets and notifications, rediscovered Macs and the test runner itself. Each problem was first reproduced on Android `432c5ab`.
