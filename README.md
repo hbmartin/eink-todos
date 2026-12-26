@@ -31,7 +31,7 @@ If discovery fails, check local network permission and try a typed address. If a
 - Sync stays live in the foreground. WorkManager requests a retry after a change and periodic sync at 15-minute intervals. Android can defer background work. Scheduled alerts for locally available reminders work while the Mac sleeps.
 - If Android shows **Local save interrupted**, check available storage and tap **Retry local save**. You can retry offline or after revocation. Pending deletions and widget or notification completions survive a restart. Android verifies the save and applies due changes before editing and sync resume.
 - If you see **Check pending changes**, tap **Retry local save**. If the file is damaged, review each listed todo. Choose a change or **Skip** for each one, then tap **Finish recovery**. Android applies only your choices. Changes it could not identify cannot be recovered this way. The app keeps a private copy on this device until you unpair.
-- **Unpair** discards outstanding actions, including swipes still waiting for **Undo**, and removes private recovery copies. Saved edits stay on the device.
+- You can also choose **Unpair** from **Check pending changes**. Confirming discards outstanding actions, including swipes still waiting for **Undo**, and removes private recovery copies. Saved edits stay on the device.
 - Opening a notification or widget row keeps the list, filter and scroll position beneath it. Press Back to return. A new notification or row replaces the last one if you changed nothing in it. An unfinished draft stays open beneath. Press Back or open that todo again to return to it. An unsaved VPN address also survives rotation in Settings.
 
 ## Build and test
