@@ -47,14 +47,18 @@ class ActionRecoveryTest {
     }
 
     @Test fun onlyActiveSwipeSupportsUndoAndItSupersedesRemove() {
-        val swipe = Removal(open, "first", true)
-        val current = state.copy(removing = listOf(swipe)).withCurrentFailures()
-        val undo = ActionKey(open.id, Operation.UNDO)
-        assertTrue(undo in current.failures)
-        assertTrue(ActionKey(open.id, Operation.REMOVE) !in current.failures)
-        val expired = current.copy(removing = listOf(swipe.copy(isUndoable = false))).withCurrentFailures()
-        assertEquals(current.failures - undo, expired.failures)
-        assertEquals(expired.failures, current.copy(removing = emptyList()).withCurrentFailures().failures)
+        for (item in listOf(open, done)) {
+            val swipe = Removal(item, "first", true)
+            val current = state.copy(removing = listOf(swipe)).withCurrentFailures()
+            val undo = ActionKey(item.id, Operation.UNDO)
+            val same = ActionKey(item.id, if (item.completed) Operation.COMPLETE else Operation.REOPEN)
+            assertTrue(undo in current.failures)
+            assertTrue(same in current.failures)
+            assertTrue(ActionKey(item.id, Operation.REMOVE) !in current.failures)
+            val expired = current.copy(removing = listOf(swipe.copy(isUndoable = false))).withCurrentFailures()
+            assertEquals(current.failures - undo - same, expired.failures)
+            assertEquals(expired.failures, current.copy(removing = emptyList()).withCurrentFailures().failures)
+        }
     }
 
     @Test fun widgetRecoveryInstructionTakesPrecedenceOverOldErrors() {

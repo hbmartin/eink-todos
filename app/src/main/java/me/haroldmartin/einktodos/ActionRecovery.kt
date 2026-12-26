@@ -29,11 +29,14 @@ internal fun ScreenState.withCurrentFailures(): ScreenState {
     val targets = items.associateBy { it.id }
     val current = failures.filterKeys { key ->
         val todo = targets[key.todo]
+        val removal = removing.firstOrNull { it.todo.id == key.todo }
+        val isUndoable = removal?.isUndoable == true
+        // Even a repeated completion can still cancel a pending swipe.
         when (key.operation) {
-            Operation.COMPLETE -> todo?.completed == false
-            Operation.REOPEN -> todo?.completed == true
-            Operation.REMOVE -> todo != null && removing.none { it.todo.id == key.todo }
-            Operation.UNDO -> removing.any { it.isUndoable && it.todo.id == key.todo }
+            Operation.COMPLETE -> todo != null && (!todo.completed || isUndoable)
+            Operation.REOPEN -> todo != null && (todo.completed || isUndoable)
+            Operation.REMOVE -> todo != null && removal == null
+            Operation.UNDO -> isUndoable
         }
     }
     return if (current.size == failures.size) this else copy(failures = current)

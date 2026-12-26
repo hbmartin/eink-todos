@@ -339,6 +339,15 @@ class SavedActionsTest {
         assertTrue(isCompleted(milk))
         assertTrue(phone.state.removing.isEmpty())
         assertEquals(1, phone.state.local.pending)
+        // Repeating Complete on an already completed item still needs to cancel its swipe.
+        swipe(milk)
+        phone.isJournalBroken = true
+        assertFalse(runBlocking { phone.repository.complete(milk.id, true) })
+        assertTrue(ActionKey(milk.id, Operation.COMPLETE) in phone.state.failures)
+        phone.isJournalBroken = false
+        assertTrue(runBlocking { phone.repository.complete(milk.id, true) })
+        assertTrue(phone.state.removing.isEmpty() && phone.state.failures.isEmpty())
+        assertEquals(1, phone.state.local.pending)
         phone.interruptSave("Bread")
         swipe(eggs)
         swipe(tea)
