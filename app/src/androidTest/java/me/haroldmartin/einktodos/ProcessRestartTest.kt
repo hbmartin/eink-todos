@@ -128,4 +128,79 @@ class ProcessRestartTest {
         requirePhase("kept")
         expectFinished(await { it.isReady })
     }
+
+    @Test fun stopDuringUnverifiedUndo() {
+        requirePhase("undo")
+        await { it.isReady }
+        Sandbox().run {
+            val milk = add("Milk")
+            val tea = add("Tea")
+            install()
+            start()
+            repository.remove(milk)
+            repository.remove(tea)
+            val rows = await { it.removing.size == 2 }.removing
+            isJournalBroken = true
+            isRollbackBroken = true
+            repository.undo(rows.single { it.todo.id == milk.id })
+            await { it.pause == SavePause.JOURNAL }
+        }
+    }
+
+    @Test fun keepOnlyIdentifiableUndoAfterExpiry() {
+        requirePhase("undoKept")
+        verifyMilk()
+    }
+
+    private fun verifyMilk() {
+        val state = await { it.isReady }
+        assertEquals(listOf("Milk"), state.items.map { it.title })
+        assertEquals(1, state.local.pending)
+        assertTrue(state.removing.isEmpty() && !state.isSaveBlocked)
+    }
+
+    @Test fun undoStillKeptAfterSecondRestart() {
+        requirePhase("undoAgain")
+        verifyMilk()
+    }
+
+    @Test fun directoryFailureQueuesWidgetAndReminder() {
+        requirePhase("directory")
+        await { it.isReady }
+        Sandbox().run {
+            val milk = add("Milk")
+            val eggs = add("Eggs")
+            install()
+            start()
+            isJournalDirectoryBroken = true
+            start()
+            assertEquals(SavePause.DIRECTORY, state.pause)
+            BoundWidget(target).use { widget -> repeat(2) { widget.complete(milk) } }
+            val size = actions.length()
+            repeat(2) { completeFromNotification(eggs) }
+            assertTrue(actions.length() > size)
+            assertEquals(0, state.local.pending)
+            assertTrue(state.items.none { it.completed })
+            repository.retryLocalSave()
+            await { it.message?.startsWith("Still unable") == true }
+            assertEquals(SavePause.DIRECTORY, state.pause)
+        }
+    }
+
+    private fun verifyCompletions() {
+        val state = await { it.isReady }
+        assertTrue(state.todo("Milk").completed && state.todo("Eggs").completed)
+        assertEquals(2, state.local.pending)
+        assertTrue(state.removing.isEmpty() && !state.isSaveBlocked)
+    }
+
+    @Test fun directoryRecoveredAfterRestart() {
+        requirePhase("applied")
+        verifyCompletions()
+    }
+
+    @Test fun directoryCompletionsDoNotRepeat() {
+        requirePhase("appliedAgain")
+        verifyCompletions()
+    }
 }

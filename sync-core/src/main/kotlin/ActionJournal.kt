@@ -39,6 +39,8 @@ class ActionJournal(
     private val directory = file.toAbsolutePath().parent
     var uncertain = false
         private set
+    var directoryPending = false
+        private set
     val needsReview get() = records.damaged
     val actions get() = if (needsReview || uncertain) emptyList() else waiting.values.toList()
     val candidates get() = if (needsReview) waiting.values.toList() else emptyList()
@@ -47,7 +49,13 @@ class ActionJournal(
     init {
         if (linked) {
             records.read(file)
-            if (!needsReview && waiting.isEmpty()) reset()
+            if (!needsReview && records.missingUndoCommit) {
+                FileChannel.open(file, WRITE).use {
+                    val tail = ByteBuffer.allocate(COMMIT_BYTES).putInt(COMMIT).flip()
+                    while (tail.hasRemaining()) it.write(tail, records.end - COMMIT_BYTES + tail.position())
+                    flush(it)
+                }
+            }
         } else try {
             append(byteArrayOf())
         } catch (_: IOException) {
@@ -58,10 +66,26 @@ class ActionJournal(
 
     // A previous attempt may have stopped between replacing the queue and
     // syncing the containing directory. Verify it before trusting the new file.
-    fun confirm() {
-        if (linked) {
-            FileChannel.open(file, READ).use { it.force(true) }
+    fun confirm(pairingSaved: Boolean = true) {
+        if (!linked) append(byteArrayOf())
+        FileChannel.open(file, READ).use(flush)
+        try {
             syncDirectory(directory)
+        } catch (failure: IOException) {
+            // Only the directory barrier may be deferred. A marker is written
+            // *after* installation and is never copied into a replacement.
+            if (!pairingSaved || !records.hasProof || needsReview || uncertain) throw failure
+            directoryPending = true
+            return
+        }
+        directoryPending = false
+        if (needsReview || uncertain) return
+        if (waiting.isEmpty()) reset(confirmed = true)
+        if (pairingSaved && !records.hasProof) {
+            val prefix = records.end == 0L
+            append(confirmation(document, pairing))
+            records.hasProof = true
+            if (prefix) records.proofPrefix = records.end
         }
     }
 
@@ -69,8 +93,26 @@ class ActionJournal(
         if (needsReview || uncertain) throw IOException("Verify pending actions before continuing")
     }
 
-    fun record(todo: String, change: Change, deadline: Long? = null): PendingAction {
+    // During a directory failure, even a duplicate tap needs a surviving
+    // record in the confirmed file. Never recreate it or trust a new queue.
+    private fun verifyForAppend() {
         requireHealthy()
+        if (!directoryPending) return
+        val current = ActionRecords(document, pairing)
+        try {
+            current.read(file)
+            if (current.damaged || !current.hasProof || current.end != records.end || current.waiting != waiting) {
+                throw IOException("Journal changed while awaiting confirmation")
+            }
+        } catch (error: IOException) {
+            uncertain = true
+            throw error
+        }
+    }
+
+    fun record(todo: String, change: Change, deadline: Long? = null): PendingAction {
+        verifyForAppend()
+        if (directoryPending && change == Change.DELETE) throw IOException("Verify journal before a new swipe")
         val isDeletion = change == Change.DELETE
         require(todo.isNotEmpty() && isDeletion == (deadline != null))
         val latest = waiting.values.lastOrNull { it.todo == todo }
@@ -81,13 +123,26 @@ class ActionJournal(
         return action
     }
 
-    /** Forget an action after Undo or once its change is durable. */
+    /** A user cancellation carries its own identity, unlike bookkeeping after replay. */
+    fun undo(swipe: PendingAction) {
+        verifyForAppend()
+        require(swipe.change == Change.DELETE && waiting[swipe.id] == swipe)
+        append(swipe.undoFrame(), undo = true)
+        remove(swipe.id)
+    }
+
+    /** Retire an action whose change has reached the checkpoint. */
     fun retire(id: String) {
         requireHealthy()
+        if (directoryPending) throw IOException("Confirm journal directory before retirement")
         if (id !in waiting) return
         append(retirement(id))
+        remove(id)
+    }
+
+    private fun remove(id: String) {
         waiting.remove(id)
-        if (waiting.isEmpty()) reset()
+        if (waiting.isEmpty() && !directoryPending) reset()
     }
 
     fun expired(now: Long): Set<String> =
@@ -96,6 +151,7 @@ class ActionJournal(
     /** Confirm even when no action is due. A visible rename may still be waiting for its directory sync. */
     fun replay(replica: Replica, expired: Set<String>) {
         requireHealthy()
+        if (directoryPending) throw IOException("Confirm journal directory before replay")
         if (!replica.state.initialized) return
         replica.confirm()
         for (action in actions) {
@@ -133,28 +189,36 @@ class ActionJournal(
 
     /** Only unpairing forgets accepted actions and the private recovery copies. */
     fun clear() {
-        waiting.clear()
-        reset()
         forget(file)
+        waiting.clear()
+        records.end = 0
+        records.proofPrefix = 0
+        records.hasProof = false
+        linked = false
     }
 
-    private fun reset() {
-        if (records.end == 0L) return
+    private fun reset(confirmed: Boolean = false) {
+        // A marker appended to a legacy queue can follow live actions. Never
+        // cut back to it and lose subsequent retirements. Rebuild when empty.
+        val prefix = records.proofPrefix
+        if (records.end == prefix || (records.hasProof && prefix == 0L && !confirmed)) return
         try {
             FileChannel.open(file, WRITE).use {
-                it.truncate(0)
-                records.end = 0
+                it.truncate(prefix)
+                records.end = prefix
+                records.hasProof = prefix > 0
                 flush(it)
             }
-        } catch (_: IOException) {
+        } catch (failure: IOException) {
+            if (confirmed) throw failure
             // All retirements have already been flushed. Compaction can wait.
         }
     }
 
-    private fun append(record: ByteArray) {
+    private fun append(record: ByteArray, undo: Boolean = false) {
         if (!linked) Files.createDirectories(directory)
         val end = records.end
-        val channel = FileChannel.open(file, CREATE, WRITE)
+        val channel = if (linked) FileChannel.open(file, WRITE) else FileChannel.open(file, CREATE, WRITE)
         try {
             channel.use {
                 if (it.size() < end) {
@@ -180,9 +244,18 @@ class ActionJournal(
             val interrupted = Thread.interrupted()
             try {
                 FileChannel.open(file, WRITE).use {
+                    if (it.size() < end) throw IOException("Journal shortened before rollback")
+                    // Keep the checked Undo body in place if the independent
+                    // handle cannot flush. A restart can still honor that intent.
+                    if (undo && it.size() > end) rollback(it)
                     it.truncate(end)
-                    rollback(it)
-                    if (it.size() != end) throw IOException("Journal rollback incomplete")
+                    try {
+                        rollback(it)
+                        if (it.size() != end) throw IOException("Journal rollback incomplete")
+                    } catch (error: IOException) {
+                        if (undo) restoreUndo(end, record, error)
+                        throw error
+                    }
                 }
             } catch (error: IOException) {
                 uncertain = true
@@ -194,6 +267,21 @@ class ActionJournal(
         }
         linked = true
         records.end += record.size
+    }
+
+    // If truncation itself could not be confirmed, preserve the exact
+    // cancellation for reopening. The repository also retains it in memory.
+    private fun restoreUndo(end: Long, record: ByteArray, failure: IOException) {
+        try {
+            FileChannel.open(file, WRITE).use {
+                if (it.size() != end) return
+                val buffer = ByteBuffer.wrap(record)
+                while (buffer.hasRemaining()) it.write(buffer, end + buffer.position())
+                it.force(true)
+            }
+        } catch (error: IOException) {
+            failure.addSuppressed(error)
+        }
     }
 
     companion object {
@@ -210,6 +298,7 @@ class ActionJournal(
                     if (name.startsWith(ARCHIVE) || name.startsWith(TEMP)) Files.deleteIfExists(entry)
                 }
             }
+            FileChannel.open(directory, READ).use { it.force(true) }
         }
 
         private fun digest(path: Path): ByteArray {

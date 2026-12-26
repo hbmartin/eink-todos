@@ -69,7 +69,11 @@ internal class Sandbox : AutoCloseable {
 
     @Volatile var now = 1_000_000L
     @Volatile var isCheckpointBroken = false
+    @Volatile var checkpointChecksLeft = Int.MAX_VALUE
     @Volatile var isJournalBroken = false
+    @Volatile var isRollbackBroken = false
+    @Volatile var isJournalDirectoryBroken = false
+    @Volatile var isJournalUnavailable = false
     val repository get() = target.todos
     val state get() = repository.state.value
     val actions get() = target.noBackupFilesDir.resolve("actions")
@@ -121,12 +125,23 @@ internal class Sandbox : AutoCloseable {
             now = { now },
             replica = { file ->
                 Replica(file) { directory ->
-                    if (isCheckpointBroken) throw IOException("Test directory sync failure")
+                    if (isCheckpointBroken || checkpointChecksLeft-- <= 0) throw IOException("Test directory sync failure")
                     FileChannel.open(directory).use { it.force(true) }
                 }.also { replica = it }
             },
             journal = { file, pair, id ->
-                ActionJournal(file, pair.document.toString(), id) {
+                if (isJournalUnavailable) throw IOException("Test journal open failure")
+                ActionJournal(
+                    file, pair.document.toString(), id,
+                    rollback = {
+                        if (isRollbackBroken) throw IOException("Test rollback failure")
+                        it.force(true)
+                    },
+                    syncDirectory = {
+                        if (isJournalDirectoryBroken) throw IOException("Test journal directory sync failure")
+                        FileChannel.open(it).use { dir -> dir.force(true) }
+                    },
+                ) {
                     if (isJournalBroken) throw IOException("Test journal failure")
                     it.force(true)
                 }

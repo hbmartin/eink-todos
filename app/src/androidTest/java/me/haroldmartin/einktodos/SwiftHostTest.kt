@@ -10,6 +10,7 @@ import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -113,15 +114,39 @@ class SwiftHostTest {
         return state
     }
 
+    // A real, single-use PIN must still work after a blocked direct call.
+    private fun blockFirstPairing() {
+        await { it.isReady }
+        val blocker = target.noBackupFilesDir.resolve("actions")
+        assertTrue(blocker.mkdir())
+        val child = blocker.resolve("stuck").also { it.createNewFile() }
+        try {
+            repository.pair(address, pin)
+            await { it.startupBlock == StartupBlock.CLEANUP }
+            assertTrue(PairStore(target).read() == null)
+            child.delete()
+            compose.onNodeWithText("Retry").performClick()
+            await { it.startupBlock == null }
+            assertTrue(!blocker.exists())
+        } finally {
+            child.delete()
+            blocker.delete()
+        }
+    }
+
     @Test
     fun pairsWithBothFeaturesAndExchangesEdits() {
         requireFixture("strict")
         launch().use { activity ->
             activity.onActivity { it.window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
+            blockFirstPairing()
             val seed = pair().items.single()
+            val prefs = target.getSharedPreferences("sync", android.content.Context.MODE_PRIVATE)
+            assertTrue(!prefs.getString("pairing-id", null).isNullOrBlank())
             compose.onNodeWithText("Swift seed").performClick()
             compose.onAllNodes(hasSetTextAction())[0].performTextInput(" draft")
-            compose.onNodeWithText("Priority · NONE").performClick()
+            compose.onNodeWithText("Priority · NONE").performScrollTo().performClick()
+            compose.onNodeWithText("Priority · LOW").assertIsDisplayed()
             compose.onNodeWithText("Settings").performClick()
             compose.onAllNodes(hasSetTextAction())[0].performTextInput("studio-mac:47322")
             activity.recreate()
@@ -130,8 +155,8 @@ class SwiftHostTest {
             compose.onNodeWithText("Back").performClick()
             activity.recreate()
             compose.onNodeWithText("draft", substring = true).assertIsDisplayed()
-            compose.onNodeWithText("Priority · LOW").assertIsDisplayed()
-            compose.onNodeWithText("Cancel").performClick()
+            compose.onNodeWithText("Priority · LOW").performScrollTo().assertIsDisplayed()
+            compose.onNodeWithText("Cancel").performScrollTo().performClick()
             val session = runBlocking { checkNotNull(repository.edit(seed)) }
             val draft = seed.copy(title = "From Kotlin")
             repository.remove(seed)

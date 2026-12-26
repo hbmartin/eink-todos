@@ -163,6 +163,18 @@ for request in ['healthy', 'attention', 'devices', 'revoke android']:
             finally:
                 os.chdir(previous)
 
+    def test_loopback_host_without_pin_stops_before_touching_device(self):
+        with tempfile.TemporaryDirectory() as directory:
+            host = write_launcher(Path(directory) / "loopback", sys.executable, """
+import pathlib, sys
+pathlib.Path(sys.argv[1], 'port').write_text('47321')
+sys.stdin.read()
+""")
+            with patch.object(runner, "adb") as device:
+                with self.assertRaisesRegex(RuntimeError, "did not publish a PIN"):
+                    runner.fixture("strict", host, False)
+                device.assert_not_called()
+
     def test_startup_timeout_cleans_up_host_and_directory(self):
         with tempfile.TemporaryDirectory() as directory:
             # Exercise a directory alias even on systems without macOS's /var alias.
@@ -175,6 +187,7 @@ for request in ['healthy', 'attention', 'devices', 'revoke android']:
             host = write_launcher(Path(directory) / "test host", python, f"""
 import json, pathlib, sys, time
 pathlib.Path({str(used)!r}).write_text(json.dumps([sys.executable, sys.prefix, *sys.argv[2:]]))
+pathlib.Path(sys.argv[1], 'pin').write_text('123456')
 pathlib.Path(sys.argv[1], 'port').write_text('47321')
 time.sleep(10)
 """)
