@@ -4,8 +4,11 @@ import android.content.Context
 import androidx.core.content.edit
 import androidx.test.platform.app.InstrumentationRegistry
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Runnable
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
@@ -152,6 +155,17 @@ internal class Sandbox : AutoCloseable {
                 failure,
             )
         }
+    }
+
+    /** Save a new todo while the directory sync fails. The editor waits for recovery, so do not wait for it. */
+    fun interruptSave(title: String) {
+        val interrupted = repository
+        isCheckpointBroken = true
+        CoroutineScope(Dispatchers.Default).launch {
+            val item = TodoItem("", work, title)
+            interrupted.save(checkNotNull(interrupted.edit(item)), item)
+        }
+        await { it.isSaveBlocked }
     }
 
     /** Merge with the Mac as a connected session does, then publish the result. */

@@ -1,5 +1,6 @@
 package me.haroldmartin.einktodos
 
+import android.annotation.SuppressLint
 import android.app.Application
 import android.content.Context
 import android.net.ConnectivityManager
@@ -213,6 +214,7 @@ internal class TodoRepository(
         journal = actions
         // Opening the replica verified the visible checkpoint. Finish what the app had already accepted.
         val opened = local.state
+        expired.addAll(actions.expired(storage.now()) - removals.keys)
         val isSettled = runCatching { replay(local) }.isSuccess
         update {
             copy(
@@ -246,6 +248,11 @@ internal class TodoRepository(
     // Accepted actions belong to one pairing. A new pairing for the same document gets a new ID.
     private fun pairingId() = preferences.getString(PAIRING_ID, null)
         ?: UUID.randomUUID().toString().also { preferences.edit(commit = true) { putString(PAIRING_ID, it) } }
+
+    // A failed write leaves the new value in memory. Committing it again writes only what the disk still lacks.
+    // The KTX function drops the result.
+    @SuppressLint("UseKtx")
+    private fun isPairingIdSaved() = preferences.edit().putString(PAIRING_ID, pairingId()).commit()
 
     override fun onStart(owner: LifecycleOwner) {
         scope.launch {
@@ -469,10 +476,13 @@ internal class TodoRepository(
         }
     }
 
-    // Report a change as accepted only once the journal holds it.
+    // Report a change as accepted only once the journal holds it under an ID that the next start will find.
     private fun accept(problem: String, change: ActionJournal.() -> Unit): Boolean {
         val actions = journal ?: return false
-        return runCatching { actions.change() }
+        return runCatching {
+            if (!isPairingIdSaved()) throw java.io.IOException("Could not save the pairing ID")
+            actions.change()
+        }
             .onSuccess { watchRemovals() }
             .onFailure { update { copy(problem = problem) } }
             .isSuccess
@@ -510,11 +520,8 @@ internal class TodoRepository(
         watchRemovals()
     }
 
-    // A finished timer counts even if the clock was set back while it ran.
     private fun replay(local: Replica) {
-        val actions = journal ?: return
-        val timers = actions.actions.filter { it.id in expired }.mapNotNull { it.deadline }
-        actions.replay(local, maxOf(storage.now(), timers.maxOrNull() ?: 0))
+        journal?.replay(local, expired)
     }
 
     private suspend fun awaitRecovery() {

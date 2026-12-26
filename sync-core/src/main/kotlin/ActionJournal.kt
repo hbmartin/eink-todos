@@ -95,12 +95,19 @@ class ActionJournal(
         if (waiting.isEmpty()) reset()
     }
 
+    /** The deletions whose Undo time ended while no process was timing them. */
+    fun expired(now: Long): Set<String> =
+        actions.filter { it.deadline != null && it.deadline <= now }.map { it.id }.toSet()
+
     /**
      * Apply each action whose Undo time is over, in the order received. Retire it only after the
      * replica has saved it, so a failure at any point keeps the action for the next attempt.
+     *
+     * The caller names the [expired] deletions. The clock can change while a process times them, so
+     * one deadline says nothing about another.
      */
-    fun replay(replica: Replica, now: Long) {
-        val due = actions.filter { it.deadline == null || it.deadline <= now }
+    fun replay(replica: Replica, expired: Set<String>) {
+        val due = actions.filter { it.deadline == null || it.id in expired }
         if (due.isEmpty() || !replica.state.initialized) return
         // An action can already be in the visible checkpoint. Make that durable before retiring it.
         replica.confirm()

@@ -193,6 +193,24 @@ class NavigationTest {
         expectCompletedWork()
     }
 
+    @Test fun widgetRecoveryNoticeOpensTheAppWithoutAnAdd() {
+        phone.target.startActivity(intent())
+        awaitText("All lists ▾")
+        phone.interruptSave("Bread")
+        awaitText("Retry local save")
+        val activity = activities(Stage.RESUMED).single()
+        val before = activity.intent
+        phone.target.tapWidgetLine("Local save interrupted", phone.work)
+        compose.waitUntil("The tap arrives", WAIT) { activity.intent !== before }
+        phone.isCheckpointBroken = false
+        press("Retry local save")
+        awaitText("All lists ▾")
+        assertTrue(!isShown("Add todo"))
+
+        phone.target.tapWidgetLine("＋ Add", phone.work)
+        awaitText("Add todo")
+    }
+
     @Test fun conflictingDraftAsksForAVersionBeforeItCanBeSaved() {
         runBlocking {
             val item = TodoItem("", phone.work, "Call dentist", "Bring card 👩‍💻")

@@ -25,8 +25,8 @@ If directory sync fails after replacement, retry the directory sync once and reo
 
 A second private file holds swipes that wait for **Undo** and completions that arrive while edits are suspended. It must accept writes while the checkpoint cannot, so append to it and flush it in place. Never replace it. Each record has a checksum and contains an action ID, the document, a pairing ID, the todo ID, the intended change and the **Undo** deadline. A failed or incomplete record counts as never accepted.
 
-- Record a swipe before hiding its row, a cancellation before showing the row again, and a completion before the receiver returns. If the write fails, leave the todo unchanged and report it.
-- Keep the original deadline across restarts. Offer **Undo** only for the time left.
+- Record a swipe before hiding its row, a cancellation before showing the row again, and a completion before the receiver returns. If the write fails, or the pairing ID is not yet on disk, leave the todo unchanged and report it.
+- Keep the original deadline across restarts. Offer **Undo** only for the time left. While the app runs, each swipe has its own timer, so a clock change cannot end another swipe early.
 - On startup and **Retry local save**, verify the visible checkpoint and sync its directory. Then apply each action whose time is over in the order received, before reconnecting or accepting an edit. A failure keeps the remaining actions and suspends edits.
 - Completion sets an explicit state. Skip a missing todo or one that already has that state, so a repeated action changes neither the pending count nor `completedAt`. Retire an action only after its change is durable.
 - Unpairing discards every action and the pairing ID. Actions never apply to another document or to a later pairing with the same document. Saved edits stay in the checkpoint.

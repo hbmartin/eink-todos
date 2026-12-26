@@ -1,9 +1,6 @@
 package me.haroldmartin.einktodos
 
 import androidx.test.ext.junit.runners.AndroidJUnit4
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import me.haroldmartin.todos.sync.TodoItem
 import org.junit.After
@@ -34,17 +31,6 @@ class SavedActionsTest {
     private fun swipe(todo: TodoItem) {
         phone.repository.remove(todo)
         phone.await { state -> state.removing.any { it.todo.id == todo.id } }
-    }
-
-    // The editor waits for recovery, so do not wait for this save.
-    private fun interruptSave(title: String) {
-        val repository = phone.repository
-        phone.isCheckpointBroken = true
-        CoroutineScope(Dispatchers.Default).launch {
-            val item = TodoItem("", phone.work, title)
-            repository.save(checkNotNull(repository.edit(item)), item)
-        }
-        phone.await { it.isSaveBlocked }
     }
 
     private fun retry() {
@@ -89,6 +75,49 @@ class SavedActionsTest {
         }
     }
 
+    // The clock can change while two swipes wait. Each one still gets its own six seconds.
+    @Test fun clockChangeDoesNotEndAnotherUndoEarly() {
+        val milk = phone.add("Milk")
+        val eggs = phone.add("Eggs")
+        val tea = phone.add("Tea")
+        phone.install()
+        phone.start()
+        swipe(milk)
+        Thread.sleep(3_000)
+        phone.now -= 60_000
+        swipe(eggs)
+        assertTrue("Eggs" in phone.await { it.local.pending == 1 }.undoable())
+        phone.repository.undo(eggs.id)
+        phone.await { it.removing.isEmpty() }
+        assertEquals(setOf("Eggs", "Tea"), titles().toSet())
+
+        swipe(eggs)
+        Thread.sleep(3_000)
+        swipe(tea)
+        phone.now += 3_600_000
+        assertTrue("Tea" in phone.await { it.local.pending == 2 }.undoable())
+        assertEquals(listOf("Tea"), titles())
+        phone.await { it.local.pending == 3 }
+    }
+
+    // A swipe recorded under an ID that is not on disk would be lost at the next start.
+    @Test fun swipeIsNotAcceptedUntilItsPairingIdIsSaved() {
+        val milk = phone.add("Milk")
+        phone.install()
+        val directory = phone.target.dataDir.resolve("shared_prefs")
+        assertTrue(directory.setWritable(false))
+        try {
+            phone.start()
+            phone.repository.remove(milk)
+            phone.await { it.problem?.contains("Could not remove “Milk”") == true }
+            assertTrue(phone.state.removing.isEmpty())
+        } finally {
+            assertTrue(directory.setWritable(true))
+        }
+        swipe(milk)
+        assertTrue("pairing-id" in directory.resolve("sync.xml").readText())
+    }
+
     @Test fun changeIsNotAcceptedUntilItIsRecorded() {
         val milk = phone.add("Milk")
         val eggs = phone.add("Eggs")
@@ -109,7 +138,7 @@ class SavedActionsTest {
         phone.repository.undo(milk.id)
         phone.await { it.removing.isEmpty() }
 
-        interruptSave("Bread")
+        phone.interruptSave("Bread")
         phone.isJournalBroken = true
         assertFalse(runBlocking { phone.repository.complete(eggs.id, true) })
         assertTrue(phone.state.problem?.contains("Could not record the change") == true)
@@ -126,7 +155,7 @@ class SavedActionsTest {
         val eggs = phone.add("Eggs")
         phone.install()
         phone.start()
-        interruptSave("Bread")
+        phone.interruptSave("Bread")
         repeat(2) { assertTrue(runBlocking { phone.repository.complete(milk.id, true) }) }
         swipe(eggs)
         phone.now += 6_000

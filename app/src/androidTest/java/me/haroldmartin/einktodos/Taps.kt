@@ -10,10 +10,20 @@ import android.appwidget.AppWidgetManager
 import android.content.ComponentName
 import android.content.Context
 import android.os.Build
+import android.view.View
+import android.view.ViewGroup
+import android.widget.FrameLayout
+import android.widget.TextView
+import androidx.compose.ui.unit.DpSize
+import androidx.compose.ui.unit.dp
+import androidx.core.view.children
+import androidx.datastore.preferences.core.preferencesOf
+import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.glance.GlanceId
 import androidx.glance.action.ActionParameters
 import androidx.glance.action.actionParametersOf
 import androidx.glance.appwidget.GlanceAppWidgetManager
+import androidx.glance.appwidget.compose
 import androidx.test.platform.app.InstrumentationRegistry
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
@@ -59,6 +69,22 @@ internal fun PendingIntent.tap(context: Context) {
         options.setPendingIntentBackgroundActivityStartMode(ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED)
     }
     send(context, 0, null, null, null, null, options.toBundle())
+}
+
+/** Tap a line of the drawn widget as a launcher does. */
+internal fun Context.tapWidgetLine(text: String, list: String) {
+    val selected = preferencesOf(stringPreferencesKey("list") to list)
+    val drawn = runBlocking { TodosWidget().compose(this@tapWidgetLine, size = DpSize(300.dp, 300.dp), state = selected) }
+    InstrumentationRegistry.getInstrumentation().runOnMainSync {
+        val line = drawn.apply(this, FrameLayout(this)).lines().single { it.text.startsWith(text) }
+        assertTrue(generateSequence<View>(line) { it.parent as? View }.first { it.hasOnClickListeners() }.performClick())
+    }
+}
+
+private fun View.lines(): List<TextView> = when (this) {
+    is TextView -> listOf(this)
+    is ViewGroup -> children.toList().flatMap { it.lines() }
+    else -> emptyList()
 }
 
 /** Put a real widget on a private host, so taps on it use a valid ID. */

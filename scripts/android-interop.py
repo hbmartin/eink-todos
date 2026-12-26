@@ -36,9 +36,12 @@ BASELINE_TESTS = {
     "NavigationTest#repeatedWidgetTapsKeepEditsAndTheList",
     "NavigationTest#rotationAndRecentsKeepTheOpenReminderAndTheList",
     "NavigationTest#singleAndGroupedRemindersReturnToTheFilteredList",
+    "NavigationTest#widgetRecoveryNoticeOpensTheAppWithoutAnAdd",
     "SavedActionsTest#actionsNeverReachAnotherDocument",
     "SavedActionsTest#changeIsNotAcceptedUntilItIsRecorded",
+    "SavedActionsTest#clockChangeDoesNotEndAnotherUndoEarly",
     "SavedActionsTest#failedRecoveryKeepsQueuedActionsForTheNextRetry",
+    "SavedActionsTest#swipeIsNotAcceptedUntilItsPairingIdIsSaved",
     "SavedActionsTest#swipesKeepTheirUndoTimeWhenTheProcessStops",
     "SavedActionsTest#unpairForgetsAcceptedActionsAndKeepsSavedEdits",
 }

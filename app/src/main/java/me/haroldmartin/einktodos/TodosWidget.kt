@@ -99,7 +99,7 @@ class TodosWidget : GlanceAppWidget() {
                         GlanceModifier.defaultWeight().clickable(choose).padding(10.dp),
                         style = strong,
                     )
-                    val quick = open.setIdentifier(list.id).putExtra(QUICK_ADD, list.id)
+                    val quick = Intent(open).setIdentifier(list.id).putExtra(QUICK_ADD, list.id)
                     Text("＋ Add", GlanceModifier.clickable(actionStartActivity(quick)).padding(10.dp), style = strong)
                 }
                 LazyColumn {

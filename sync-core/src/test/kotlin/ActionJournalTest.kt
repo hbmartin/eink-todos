@@ -53,6 +53,9 @@ class ActionJournalTest {
     // The rename succeeds and the directory sync fails, as in an interrupted save.
     private fun replica() = Replica(local) { if (isCheckpointBroken) throw IOException("flush") }
 
+    // What a new process does with the actions that it finds.
+    private fun ActionJournal.replay(phone: Replica, now: Long) = replay(phone, expired(now))
+
     private fun add(title: String) = remote.applyCommand(listOf("add", work, title))
     private fun Replica.titles() = state.snapshot.items.map { it.title }
 
@@ -89,6 +92,24 @@ class ActionJournalTest {
             assertEquals(2, phone.state.pending)
             assertTrue(actions.actions.isEmpty())
             assertEquals(0, Files.size(file))
+        }
+    }
+
+    @Test fun timerEndsOnlyItsOwnDeletion() {
+        val milk = add("Milk")
+        val eggs = add("Eggs")
+        val tea = add("Tea")
+        replica().use { phone ->
+            phone.merge(remote, status)
+            val actions = journal()
+            val first = actions.record(milk, Change.DELETE, now + 6_000)
+            // The clock goes back a minute between the swipes, so the later one has the earlier deadline.
+            actions.record(eggs, Change.DELETE, now - 54_000)
+            actions.record(tea, Change.COMPLETE)
+            actions.replay(phone, setOf(first.id))
+            assertEquals(listOf("Eggs", "Tea"), phone.titles())
+            assertEquals(listOf(eggs), actions.actions.map { it.todo })
+            assertEquals(2, phone.state.pending)
         }
     }
 
