@@ -2,6 +2,7 @@ package me.haroldmartin.einktodos
 
 import android.content.Context
 import android.content.Intent
+import android.widget.Toast
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.ui.graphics.Color
@@ -47,7 +48,9 @@ class WidgetAction : ActionCallback {
         parameters[listKey]?.let { id -> updateAppWidgetState(context, glanceId) { it[selectedList] = id } }
         parameters[itemKey]?.let { id ->
             context.todos.state.first { it.isReady }
-            context.todos.complete(id, true)
+            if (!context.todos.complete(id, true)) {
+                Toast.makeText(context, "Todo not completed. Open the app.", Toast.LENGTH_LONG).show()
+            }
         }
         TodosWidget().update(context, glanceId)
     }

@@ -1,0 +1,94 @@
+package me.haroldmartin.einktodos
+
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import me.haroldmartin.riso.RisoButton
+import me.haroldmartin.riso.RisoButtonEmphasis
+import me.haroldmartin.todos.sync.Change
+import me.haroldmartin.todos.sync.LocalState
+import me.haroldmartin.todos.sync.PendingAction
+import me.haroldmartin.todos.sync.TodoItem
+
+internal enum class SavePause { CHECKPOINT, JOURNAL }
+internal enum class Operation { COMPLETE, REOPEN, REMOVE, UNDO }
+internal data class ActionKey(val todo: String, val operation: Operation)
+
+internal data class ReviewItem(val todo: TodoItem, val list: String, val choices: List<PendingAction>)
+
+// One explicit outcome per saved item. A missing record could have canceled any
+// operation, so even a valid earlier delete cannot be selected by default.
+internal class ActionReview(local: LocalState, candidates: List<PendingAction>) {
+    private val lists = local.snapshot.lists.associate { it.id to it.name }
+    private val todos = (local.snapshot.items.filter { it.listId in lists } + local.drafts.orphaned)
+        .associateBy { it.id }
+    val items = candidates.groupBy { it.todo }.mapNotNull { (id, actions) ->
+        val todo = todos[id] ?: return@mapNotNull null
+        val changes = actions.filter { action ->
+            when (action.change) {
+                Change.DELETE -> true
+                Change.COMPLETE -> !todo.completed && todo.listId in lists
+                Change.REOPEN -> todo.completed && todo.listId in lists
+            }
+        }.distinctBy { it.change }
+        if (changes.isEmpty()) null else ReviewItem(todo, lists[todo.listId] ?: "Needs a list", changes)
+    }
+
+    fun accepts(selected: Set<String>): Boolean =
+        items.asSequence()
+            .flatMap { it.choices }
+            .filter { it.id in selected }
+            .distinctBy { it.todo }
+            .count() == selected.size
+}
+
+@Composable
+internal fun ReviewActions(review: ActionReview, repository: TodoRepository) {
+    var answers by rememberSaveable(review) { mutableStateOf(emptyMap<String, String>()) }
+    val back = { repository.closeReview(review) }
+    BackHandler(onBack = back)
+    Form {
+        Heading("Review pending changes")
+        Text("Some changes could not be read. Only the changes you choose will be applied.")
+        if (review.items.isEmpty()) Text("No pending changes could be matched to saved todos.")
+        review.items.forEach { item ->
+            Rule()
+            Heading(item.todo.title)
+            Text(item.list + if (item.todo.completed) " · Completed" else " · Open")
+            val id = item.todo.id
+            item.choices.forEach { action ->
+                val label = when (action.change) {
+                    Change.COMPLETE -> "Mark complete"
+                    Change.REOPEN -> "Reopen"
+                    Change.DELETE -> "Delete"
+                }
+                ReviewOption(label, answers[id] == action.id) { answers = answers + (id to action.id) }
+            }
+            ReviewOption("Skip", answers[id] == "") { answers = answers + (id to "") }
+        }
+        Rule()
+        Text("A private copy of the damaged file will stay on this device until you unpair.")
+        RisoButton(
+            enabled = review.items.all { it.todo.id in answers },
+            onClick = { repository.finishReview(review, answers.values.filter { it.isNotEmpty() }.toSet()) },
+            modifier = Modifier.fillMaxWidth(),
+            emphasis = RisoButtonEmphasis.Strong,
+        ) { Text("Finish recovery") }
+        ListOption("Back", back)
+    }
+}
+
+@Composable
+private fun ReviewOption(label: String, selected: Boolean, choose: () -> Unit) {
+    RisoButton(
+        onClick = choose,
+        modifier = Modifier.fillMaxWidth(),
+        emphasis = if (selected) RisoButtonEmphasis.Strong else RisoButtonEmphasis.Standard,
+    ) { Text(if (selected) "✓ $label" else label) }
+}

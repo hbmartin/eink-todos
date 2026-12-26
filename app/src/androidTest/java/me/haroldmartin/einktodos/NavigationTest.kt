@@ -13,6 +13,8 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextReplacement
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipeLeft
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
@@ -214,7 +216,7 @@ class NavigationTest {
     @Test fun conflictingDraftAsksForAVersionBeforeItCanBeSaved() {
         runBlocking {
             val item = TodoItem("", phone.work, "Call dentist", "Bring card 👩‍💻")
-            assertTrue(phone.repository.save(checkNotNull(phone.repository.edit(item)), item))
+            assertEquals(SaveResult.SAVED, phone.repository.save(checkNotNull(phone.repository.edit(item)), item))
         }
         val dentist = phone.state.items.single { it.title == "Call dentist" }
         phone.sync()
@@ -246,5 +248,81 @@ class NavigationTest {
         phone.sync()
         assertTrue(phone.state.local.drafts.orphaned.isEmpty())
         assertEquals(1, phone.state.items.count { it.title.startsWith("Call ") })
+    }
+
+    private fun saveCoveredDraft() {
+        tapWidget(call)
+        awaitDetails(call)
+        field(0).performTextReplacement("Call home")
+        tapNotification(call, post)
+        awaitText("Missed reminders ▾")
+        compose.onNodeWithText("Call").performTouchInput { swipeLeft() }
+        awaitText("Undo")
+        back()
+        awaitText("Call home")
+        click("Save")
+        awaitText("Keep and save")
+        assertTrue(phone.state.removing.isEmpty())
+    }
+
+    @Test fun saveDuringUndoKeepsTheDraftPastExpiryAndRotation() {
+        saveCoveredDraft()
+        val previous = activities(Stage.RESUMED).single()
+        instrumentation.runOnMainSync { previous.recreate() }
+        compose.waitUntil("Activity recreated", WAIT) {
+            activities(Stage.RESUMED).singleOrNull()?.let { it !== previous } == true
+        }
+        awaitText("Keep and save")
+        click("Keep and save")
+        phone.await { state -> state.items.any { it.title == "Call home" } }
+        Thread.sleep(6_100)
+        phone.sync()
+        assertEquals("Call home", phone.state.items.single { it.id == call.id }.title)
+        assertEquals(1, phone.state.local.pending)
+    }
+
+    @Test fun deleteInConfirmationDiscardsDraftOnce() {
+        saveCoveredDraft()
+        click("Delete")
+        phone.await { state -> state.items.none { it.id == call.id } }
+        assertTrue(phone.state.removing.isEmpty())
+        assertEquals(1, phone.state.local.pending)
+    }
+
+    @Test fun backFromConfirmationKeepsEditingWithoutATimer() {
+        saveCoveredDraft()
+        click("Back to editing")
+        awaitText("Call home")
+        assertTrue(phone.state.removing.isEmpty())
+        assertEquals("Call", phone.state.items.single { it.id == call.id }.title)
+        click("Save")
+        phone.await { state -> state.items.any { it.title == "Call home" } }
+    }
+
+    @Test fun damagedJournalOffersOnlyExplicitChanges() {
+        phone.repository.remove(call)
+        phone.await { it.removing.isNotEmpty() }
+        phone.interruptSave("Bread")
+        assertTrue(runBlocking { phone.repository.complete(post.id, true) })
+        phone.kill()
+        phone.actions.appendBytes(byteArrayOf(0, 1))
+        phone.isCheckpointBroken = false
+        phone.start()
+        phone.target.startActivity(intent())
+        awaitText("Check pending changes")
+        click("Retry local save")
+        awaitText("Review pending changes")
+        compose.onNodeWithText("Finish recovery").assertIsNotEnabled()
+        click("Back")
+        awaitText("Retry local save")
+        click("Retry local save")
+        awaitText("Review pending changes")
+        compose.onAllNodesWithText("Skip")[0].performScrollTo().performClick()
+        click("Mark complete")
+        click("Finish recovery")
+        val saved = phone.await { !it.isSaveBlocked }
+        assertTrue(saved.items.single { it.id == post.id }.completed)
+        assertTrue(saved.items.any { it.id == call.id })
+        assertEquals(2, saved.local.pending)
     }
 }

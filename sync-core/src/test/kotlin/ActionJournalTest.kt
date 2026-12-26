@@ -5,7 +5,10 @@ import org.automerge.Document
 import org.automerge.ObjectId
 import org.automerge.ObjectType
 import org.automerge.repo.Repo
+import java.io.ByteArrayOutputStream
+import java.io.DataOutputStream
 import java.io.IOException
+import java.util.zip.CRC32
 import java.nio.file.Files
 import java.nio.file.StandardOpenOption
 import java.util.Date
@@ -310,5 +313,227 @@ class ActionJournalTest {
         isJournalBroken = true
         actions.clear()
         assertTrue(journal(pairing = "second").actions.isEmpty())
+    }
+
+    @Test fun interruptedForceRollsBackBothSwipeAndUndo() {
+        val milk = add("Milk")
+        val eggs = add("Eggs")
+        val kept = journal().record(milk, Change.DELETE, now)
+        val original = Files.readAllBytes(file)
+        for (interruptAt in 1..2) {
+            for (undo in listOf(false, true)) {
+                var remaining = interruptAt
+                val actions = ActionJournal(file, "doc", "first") { channel ->
+                    if (--remaining == 0) Thread.currentThread().interrupt()
+                    try {
+                        channel.force(true)
+                    } finally {
+                        Thread.interrupted()
+                    }
+                }
+                assertFailsWith<IOException> {
+                    if (undo) actions.retire(kept.id) else actions.record(eggs, Change.DELETE, now)
+                }
+                assertFalse(actions.uncertain)
+                assertTrue(original.contentEquals(Files.readAllBytes(file)))
+                assertEquals(listOf(kept), journal().actions)
+            }
+        }
+        replica().use { phone ->
+            phone.merge(remote, status)
+            journal().replay(phone, now)
+            assertEquals(listOf("Eggs"), phone.titles())
+        }
+    }
+
+    @Test fun failedRollbackFreezesFurtherActionsAndReplay() {
+        val kept = journal().record("milk", Change.DELETE, now)
+        val actions = ActionJournal(file, "doc", "first", rollback = { throw IOException("rollback") }) {
+            throw IOException("flush")
+        }
+        val failure = assertFailsWith<IOException> { actions.retire(kept.id) }
+        assertEquals("rollback", failure.suppressed.single().message)
+        assertTrue(actions.uncertain)
+        assertFailsWith<IOException> { actions.record("eggs", Change.COMPLETE) }
+        replica().use { assertFailsWith<IOException> { actions.replay(it, now) } }
+        assertEquals(listOf(kept), journal().actions)
+    }
+
+    @Test fun completionCancelsOnlyTheMatchingSwipeAndLaterSwipesStillWork() {
+        val milk = add("Milk")
+        val eggs = add("Eggs")
+        replica().use { phone ->
+            phone.merge(remote, status)
+            val actions = journal()
+            actions.record(milk, Change.COMPLETE)
+            actions.record(milk, Change.DELETE, now + 6_000)
+            actions.record(eggs, Change.DELETE, now + 6_000)
+            actions.record(milk, Change.COMPLETE)
+            journal().replay(phone, now + 7_000)
+            assertEquals(listOf("Milk"), phone.titles())
+            assertTrue(phone.state.snapshot.items.single().completed)
+            assertEquals(2, phone.state.pending)
+            journal().record(milk, Change.DELETE, now)
+            journal().replay(phone, now)
+            assertTrue(phone.titles().isEmpty())
+        }
+    }
+
+    @Test fun confirmCheckpointEvenWithNoEligibleAction() {
+        val id = add("Milk")
+        replica().use { it.merge(remote, status) }
+        replica().use { phone ->
+            val actions = journal()
+            isCheckpointBroken = true
+            assertFailsWith<IOException> { actions.replay(phone, now) }
+            actions.record(id, Change.DELETE, now + 6_000)
+            assertFailsWith<IOException> { actions.replay(phone, now) }
+            isCheckpointBroken = false
+            actions.replay(phone, now)
+            assertTrue("Milk" in phone.titles())
+        }
+    }
+
+    @Test fun corruptMiddleRecordDoesNotHideUndoOrAuthorizeAnotherAction() {
+        val milk = add("Milk")
+        val eggs = add("Eggs")
+        val tea = add("Tea")
+        val bread = add("Bread")
+        val actions = journal()
+        val canceled = actions.record(milk, Change.DELETE, now)
+        val checksum = Files.size(file).toInt() + 3 * Int.SIZE_BYTES
+        actions.record(eggs, Change.DELETE, now)
+        actions.retire(canceled.id)
+        val done = actions.record(tea, Change.COMPLETE)
+        val skip = actions.record(bread, Change.DELETE, now)
+        val damaged = Files.readAllBytes(file)
+        damaged[checksum] = (damaged[checksum].toInt() xor 1).toByte()
+        Files.write(file, damaged)
+        replica().use { phone ->
+            phone.merge(remote, status)
+            val broken = journal()
+            assertTrue(broken.needsReview)
+            assertTrue(broken.actions.isEmpty())
+            assertEquals(listOf(done, skip), broken.candidates)
+            assertFailsWith<IOException> { broken.replay(phone, now) }
+            assertFailsWith<IOException> { broken.record(tea, Change.COMPLETE) }
+            assertFailsWith<IllegalArgumentException> { broken.recover(setOf(canceled.id)) }
+            assertTrue(damaged.contentEquals(Files.readAllBytes(file)))
+            assertEquals(0, phone.state.pending)
+            broken.recover(setOf(done.id))
+            repeat(2) { journal().replay(phone, now) }
+            assertEquals(setOf("Milk", "Eggs", "Tea", "Bread"), phone.titles().toSet())
+            assertTrue(phone.state.snapshot.items.single { it.id == tea }.completed)
+            assertEquals(1, phone.state.pending)
+        }
+        val archive = directory.toFile().listFiles()!!.single { it.name.startsWith("actions.archive-") }
+        assertTrue(damaged.contentEquals(archive.readBytes()))
+        journal().clear()
+        assertFalse(archive.exists())
+        assertTrue(journal(pairing = "second").actions.isEmpty())
+    }
+
+    @Test fun unknownBoundariesRequireReviewEvenWhenNothingCanBeRecovered() {
+        for (damaged in listOf(byteArrayOf(1, 2), ByteArray(12), ByteArray(35) { 127 })) {
+            Files.write(file, damaged)
+            val actions = journal()
+            assertTrue(actions.needsReview)
+            assertTrue(actions.candidates.isEmpty())
+            assertTrue(damaged.contentEquals(Files.readAllBytes(file)))
+            actions.recover(emptySet())
+            assertTrue(journal().actions.isEmpty())
+            assertFalse(journal().needsReview)
+        }
+    }
+
+    @Test fun restartSeesOriginalOrOnlyApprovedActionsAtEveryRecoveryBoundary() {
+        val milk = add("Milk")
+        val eggs = add("Eggs")
+        val a = journal()
+        val approved = a.record(milk, Change.DELETE, now + 6000)
+        a.record(eggs, Change.DELETE, now)
+        Files.write(file, byteArrayOf(1), StandardOpenOption.APPEND)
+        val original = Files.readAllBytes(file)
+        for (boundary in 1..4) {
+            var count = 0
+            val interrupted = ActionJournal(file, "doc", "first", syncDirectory = {
+                if (++count == boundary) throw IOException("crash at directory sync")
+            })
+            assertFailsWith<IOException> { interrupted.recover(setOf(approved.id)) }
+            if (boundary < 4) {
+                assertTrue(original.contentEquals(Files.readAllBytes(file)))
+                assertTrue(journal().needsReview)
+                // Start each injection before the backup has been created.
+                directory.toFile().listFiles()!!.filter { it.name.startsWith("actions.archive-") }.forEach { it.delete() }
+            }
+        }
+        replica().use { phone ->
+            phone.merge(remote, status)
+            repeat(2) { journal().replay(phone, now) }
+            assertEquals(listOf("Eggs"), phone.titles())
+            assertEquals(1, phone.state.pending)
+        }
+    }
+
+    // Encode the exact unversioned records written by PR #8, independently of the new writer.
+    private fun legacy(out: DataOutputStream, id: String, todo: String?, change: Change = Change.DELETE) {
+        val bytes = ByteArrayOutputStream()
+        DataOutputStream(bytes).use {
+            it.writeInt(if (todo == null) 2 else 1)
+            it.writeUTF(id)
+            if (todo != null) {
+                it.writeUTF("doc")
+                it.writeUTF("first")
+                it.writeUTF(todo)
+                it.writeUTF(change.name)
+                it.writeBoolean(change == Change.DELETE)
+                if (change == Change.DELETE) it.writeLong(now)
+            }
+        }
+        val payload = bytes.toByteArray()
+        out.writeInt(payload.size)
+        out.writeInt(CRC32().apply { update(payload) }.value.toInt())
+        out.write(payload)
+    }
+
+    @Test fun legacyAndNewRecordsHonorLaterIntentWithoutCrossingPairings() {
+        val milk = add("Milk")
+        val tea = add("Tea")
+        val eggs = add("Eggs")
+        DataOutputStream(Files.newOutputStream(file)).use {
+            legacy(it, "a", milk)
+            legacy(it, "b", milk, Change.COMPLETE)
+            legacy(it, "c", tea, Change.COMPLETE)
+            legacy(it, "d", tea)
+            legacy(it, "e", eggs)
+            legacy(it, "e", null)
+        }
+        assertEquals(listOf("b", "c", "d"), journal().actions.map { it.id })
+        journal().record(eggs, Change.COMPLETE)
+        replica().use { phone ->
+            phone.merge(remote, status)
+            journal().replay(phone, now)
+            assertEquals(setOf("Milk", "Eggs"), phone.titles().toSet())
+            assertTrue(phone.state.snapshot.items.all { it.completed })
+        }
+    }
+
+    @Test fun legacyDamageBeforeUndoRequiresReviewAndSuppressesCanceledDelete() {
+        DataOutputStream(Files.newOutputStream(file)).use {
+            legacy(it, "a", "milk")
+            legacy(it, "b", "eggs")
+            legacy(it, "a", null)
+            legacy(it, "c", "tea", Change.COMPLETE)
+        }
+        val bytes = Files.readAllBytes(file)
+        val second = java.nio.ByteBuffer.wrap(bytes).int + 8
+        bytes[second + 4] = (bytes[second + 4].toInt() xor 1).toByte()
+        Files.write(file, bytes)
+        assertEquals(listOf("c"), journal().candidates.map { it.id })
+        assertTrue(journal(pairing = "other").candidates.isEmpty())
+        java.nio.ByteBuffer.wrap(bytes).putInt(second, 60_000)
+        Files.write(file, bytes)
+        assertTrue(journal().needsReview)
+        assertTrue(journal().actions.isEmpty())
     }
 }

@@ -25,32 +25,45 @@ FIXTURE_TESTS = {
 }
 # These have to pass without a Mac. Other tests in the same classes may be added at any time.
 BASELINE_TESTS = {
+    "GroupedAlertsTest#groupTracksOnlyItsOutstandingDeadlines",
+    "GroupedAlertsTest#upgradeKeepsLegacyGroupUntilReplaced",
     "LaunchTest#launchesToPairing",
+    "LaunchTest#lostNetworkRemovesItsPublishedAddress",
     "LaunchTest#recentsDoesNotReplayTheLastTap",
     "LaunchTest#restoresNativeDocumentAndDoesNotToggleRepeatedCompletion",
     "LaunchTest#retainedPageConsumesLaunchExtrasOnce",
-    "GroupedAlertsTest#groupTracksOnlyItsOutstandingDeadlines",
-    "GroupedAlertsTest#upgradeKeepsLegacyGroupUntilReplaced",
+    "NavigationTest#backFromConfirmationKeepsEditingWithoutATimer",
     "NavigationTest#conflictingDraftAsksForAVersionBeforeItCanBeSaved",
+    "NavigationTest#damagedJournalOffersOnlyExplicitChanges",
+    "NavigationTest#deleteInConfirmationDiscardsDraftOnce",
     "NavigationTest#quickAddReturnsToTheFilteredList",
     "NavigationTest#repeatedWidgetTapsKeepEditsAndTheList",
     "NavigationTest#rotationAndRecentsKeepTheOpenReminderAndTheList",
+    "NavigationTest#saveDuringUndoKeepsTheDraftPastExpiryAndRotation",
     "NavigationTest#singleAndGroupedRemindersReturnToTheFilteredList",
     "NavigationTest#widgetRecoveryNoticeOpensTheAppWithoutAnAdd",
     "SavedActionsTest#actionsNeverReachAnotherDocument",
     "SavedActionsTest#changeIsNotAcceptedUntilItIsRecorded",
     "SavedActionsTest#clockChangeDoesNotEndAnotherUndoEarly",
+    "SavedActionsTest#completionDuringUndoSurvivesRetryAndExpiry",
+    "SavedActionsTest#damagedJournalStaysPrivateAndCannotFollowAPairing",
     "SavedActionsTest#failedRecoveryKeepsQueuedActionsForTheNextRetry",
+    "SavedActionsTest#restartConfirmsCheckpointEvenBeforeAnyActionIsDue",
+    "SavedActionsTest#saveWaitsForDurableCancellationAndBackKeepsLastVersion",
+    "SavedActionsTest#staleUndoCannotCancelANewerSwipeOnTheSameTodo",
+    "SavedActionsTest#successfulRetryClearsOnlyTheMatchingFailure",
     "SavedActionsTest#swipeIsNotAcceptedUntilItsPairingIdIsSaved",
     "SavedActionsTest#swipesKeepTheirUndoTimeWhenTheProcessStops",
     "SavedActionsTest#unpairForgetsAcceptedActionsAndKeepsSavedEdits",
 }
-# One interrupted save. The app stops after each phase.
+# The app stops after each phase, including during the editor confirmation.
 RESTART_TESTS = {
     "prepare": "ProcessRestartTest#prepare",
     "interrupt": "ProcessRestartTest#interruptWithQueuedTaps",
     "retry": "ProcessRestartTest#retryAfterRestart",
     "finished": "ProcessRestartTest#nothingRepeatsAfterAnotherRestart",
+    "choose": "ProcessRestartTest#saveWinsBeforeProcessStops",
+    "kept": "ProcessRestartTest#restartBeforeAnswerKeepsSavedVersion",
 }
 # Status codes from androidx.test and the final Activity.RESULT_OK.
 STARTED, PASSED, FINISHED = 1, 0, -1

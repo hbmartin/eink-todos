@@ -72,6 +72,7 @@ internal class Sandbox : AutoCloseable {
     @Volatile var isJournalBroken = false
     val repository get() = target.todos
     val state get() = repository.state.value
+    val actions get() = target.noBackupFilesDir.resolve("actions")
     val directory get() = target.noBackupFilesDir.resolve(pairing.document.toString().removePrefix("automerge:"))
     private val app get() = target.applicationContext as TodosApplication
 
@@ -188,7 +189,7 @@ internal class Sandbox : AutoCloseable {
         Alerts(target).clear()
         PairStore(target).forget()
         target.getSharedPreferences("sync", Context.MODE_PRIVATE).edit(commit = true) { clear() }
-        target.noBackupFilesDir.resolve("actions").delete()
+        ActionJournal.forget(actions.toPath())
         directory.deleteRecursively()
     }
 

@@ -106,11 +106,17 @@ private fun TodosApp(repository: TodoRepository, browser: BrowserModel) {
         state.problem?.let { Text(it, Modifier.padding(vertical = 8.dp), fontWeight = FontWeight.Bold) }
         when {
             !state.isReady -> Text("Opening lists…")
+            state.review != null -> ReviewActions(checkNotNull(state.review), repository)
             state.isSaveBlocked -> Column {
                 Removals(state, repository)
                 Form {
-                    Heading("Local save interrupted")
-                    Text("Your last change may already be on this device. Editing and sync are paused.")
+                    if (state.pause == SavePause.JOURNAL) {
+                        Heading("Check pending changes")
+                        Text("Some changes could not be verified. Editing and sync are paused. Retry to review them.")
+                    } else {
+                        Heading("Local save interrupted")
+                        Text("Your last change may already be on this device. Editing and sync are paused.")
+                    }
                     RisoButton(onClick = repository::retryLocalSave) { Text("Retry local save") }
                 }
             }

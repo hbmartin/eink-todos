@@ -33,6 +33,10 @@ class SavedActionsTest {
         phone.await { state -> state.removing.any { it.todo.id == todo.id } }
     }
 
+    private fun undo(todo: TodoItem) {
+        phone.repository.undo(phone.state.removing.single { it.todo.id == todo.id })
+    }
+
     private fun retry() {
         phone.isCheckpointBroken = false
         phone.repository.retryLocalSave()
@@ -49,7 +53,7 @@ class SavedActionsTest {
         phone.now += 2_000
         swipe(eggs)
         swipe(tea)
-        phone.repository.undo(tea.id)
+        undo(tea)
         phone.await { it.undoable() == listOf("Milk", "Eggs") }
 
         // Two seconds into the first Undo time.
@@ -87,7 +91,7 @@ class SavedActionsTest {
         phone.now -= 60_000
         swipe(eggs)
         assertTrue("Eggs" in phone.await { it.local.pending == 1 }.undoable())
-        phone.repository.undo(eggs.id)
+        undo(eggs)
         phone.await { it.removing.isEmpty() }
         assertEquals(setOf("Eggs", "Tea"), titles().toSet())
 
@@ -131,11 +135,11 @@ class SavedActionsTest {
         phone.isJournalBroken = false
         swipe(milk)
         phone.isJournalBroken = true
-        phone.repository.undo(milk.id)
+        undo(milk)
         phone.await { it.problem?.contains("Could not undo") == true }
         assertEquals(listOf("Milk"), phone.state.undoable())
         phone.isJournalBroken = false
-        phone.repository.undo(milk.id)
+        undo(milk)
         phone.await { it.removing.isEmpty() }
 
         phone.interruptSave("Bread")
@@ -215,5 +219,153 @@ class SavedActionsTest {
         phone.start()
         assertEquals(listOf("Milk"), titles())
         assertEquals(0, phone.state.local.pending)
+    }
+
+    @Test fun restartConfirmsCheckpointEvenBeforeAnyActionIsDue() {
+        val milk = phone.add("Milk")
+        phone.install()
+        phone.start()
+        phone.interruptSave("Bread")
+        phone.start()
+        assertTrue(phone.state.isSaveBlocked)
+        assertEquals(SavePause.CHECKPOINT, phone.state.pause)
+        swipe(milk)
+        phone.start()
+        assertTrue(phone.state.isSaveBlocked)
+        assertEquals(listOf("Milk"), phone.state.undoable())
+        retry()
+        undo(milk)
+        phone.await { it.removing.isEmpty() }
+        phone.start()
+        assertEquals(setOf("Milk", "Bread"), titles().toSet())
+        assertEquals(1, phone.state.local.pending)
+    }
+
+    @Test fun staleUndoCannotCancelANewerSwipeOnTheSameTodo() {
+        val milk = phone.add("Milk")
+        val eggs = phone.add("Eggs")
+        phone.install()
+        phone.start()
+        swipe(milk)
+        val old = phone.state.removing.single()
+        phone.repository.undo(old)
+        phone.await { it.removing.isEmpty() }
+        swipe(milk)
+        phone.repository.undo(old)
+        swipe(eggs) // A later operation on the same dispatcher has finished.
+        assertEquals(listOf("Milk", "Eggs"), phone.state.undoable())
+        phone.now += 9_000
+        phone.start()
+        assertTrue(titles().isEmpty())
+    }
+
+    @Test fun successfulRetryClearsOnlyTheMatchingFailure() {
+        val milk = phone.add("Milk")
+        val eggs = phone.add("Eggs")
+        phone.install()
+        phone.start()
+        phone.isJournalBroken = true
+        phone.repository.remove(milk)
+        phone.await { it.problem?.contains("Could not remove") == true }
+        phone.isJournalBroken = false
+        swipe(eggs)
+        assertTrue(phone.state.problem?.contains("Milk") == true)
+        swipe(milk)
+        assertEquals(null, phone.state.problem)
+        phone.isJournalBroken = true
+        undo(milk)
+        phone.await { it.problem?.contains("Could not undo") == true }
+        phone.isJournalBroken = false
+        undo(milk)
+        phone.await { it.removing.none { row -> row.todo.id == milk.id } }
+        assertEquals(null, phone.state.problem)
+
+        phone.interruptSave("Bread")
+        phone.isJournalBroken = true
+        assertFalse(runBlocking { phone.repository.complete(milk.id, true) })
+        assertTrue(phone.state.problem?.contains("Could not record") == true)
+        phone.isJournalBroken = false
+        assertTrue(runBlocking { phone.repository.complete(milk.id, true) })
+        assertEquals(null, phone.state.problem)
+        retry()
+        assertTrue(isCompleted(milk))
+    }
+
+    @Test fun completionDuringUndoSurvivesRetryAndExpiry() {
+        val milk = phone.add("Milk")
+        val eggs = phone.add("Eggs")
+        val tea = phone.add("Tea")
+        phone.install()
+        phone.start()
+        swipe(milk)
+        repeat(2) { assertTrue(runBlocking { phone.repository.complete(milk.id, true) }) }
+        assertTrue(isCompleted(milk))
+        assertTrue(phone.state.removing.isEmpty())
+        assertEquals(1, phone.state.local.pending)
+        phone.interruptSave("Bread")
+        swipe(eggs)
+        swipe(tea)
+        repeat(2) { assertTrue(runBlocking { phone.repository.complete(eggs.id, true) }) }
+        assertEquals(listOf("Tea"), phone.state.undoable())
+        phone.now += 9_000
+        phone.start()
+        assertTrue(phone.state.isSaveBlocked)
+        retry()
+        phone.start()
+        assertTrue(isCompleted(milk) && isCompleted(eggs))
+        assertFalse("Tea" in titles())
+        assertTrue(phone.state.removing.isEmpty())
+        assertEquals(4, phone.state.local.pending)
+    }
+
+    @Test fun saveWaitsForDurableCancellationAndBackKeepsLastVersion() {
+        val milk = phone.add("Milk")
+        phone.install()
+        phone.start()
+        val session = runBlocking { checkNotNull(phone.repository.open(milk.id)) }
+        swipe(milk)
+        fun save() = runBlocking { phone.repository.save(session, milk.copy(title = "Oats")) }
+        phone.isJournalBroken = true
+        assertEquals(SaveResult.FAILED, save())
+        assertEquals(listOf("Milk"), phone.state.undoable())
+        phone.isJournalBroken = false
+        assertEquals(SaveResult.CHOOSE, save())
+        assertTrue(phone.state.removing.isEmpty())
+        phone.now += 60_000
+        phone.start()
+        assertEquals(listOf("Milk"), titles())
+        assertEquals(0, phone.state.local.pending)
+    }
+
+    @Test fun damagedJournalStaysPrivateAndCannotFollowAPairing() {
+        val milk = phone.add("Milk")
+        phone.install()
+        phone.start()
+        swipe(milk)
+        phone.kill()
+        phone.actions.appendBytes(byteArrayOf(0))
+        val original = phone.actions.readBytes()
+        phone.now += 10_000
+        phone.start()
+        assertEquals(SavePause.JOURNAL, phone.state.pause)
+        assertTrue(phone.state.isPaired)
+        assertFalse(runBlocking { phone.repository.complete(milk.id, true) })
+        assertTrue(original.contentEquals(phone.actions.readBytes()))
+        phone.repository.retryLocalSave()
+        val review = checkNotNull(phone.await { it.review != null }.review)
+        assertEquals(milk.id, review.items.single().todo.id)
+        phone.repository.finishReview(review, emptySet())
+        phone.await { !it.isSaveBlocked }
+        phone.start()
+        val archive = phone.target.noBackupFilesDir.listFiles()!!.single { it.name.startsWith("actions.archive-") }
+        assertTrue(original.contentEquals(archive.readBytes()))
+        assertEquals(listOf("Milk"), titles())
+        phone.repository.unpair()
+        phone.await { !it.isPaired }
+        assertFalse(archive.exists())
+        phone.install()
+        phone.start()
+        assertEquals(listOf("Milk"), titles())
+        assertFalse(phone.state.isSaveBlocked)
     }
 }
