@@ -95,6 +95,11 @@ class TextMergeTest {
         assertEquals("Mac: $mine", mergeText(start, mine, "Mac: $start"))
     }
 
+    @Test fun sharedEdgesCannotClaimTheSameWordTwice() {
+        merges("Milk", "Buy fresh Milk fresh bread", "Buy fresh bread", null)
+        merges("Milk", "Buy Milk today", "Buy bread today", "Buy bread today")
+    }
+
     @Test fun sentenceEndingsFollowAnExpandedPhrase() {
         merges("Pack lunch", "Pack lunch.", "Pack a sandwich", "Pack a sandwich.")
         merges("Pack lunch", "Pack lunch.", "Pack a sandwich.", "Pack a sandwich.")

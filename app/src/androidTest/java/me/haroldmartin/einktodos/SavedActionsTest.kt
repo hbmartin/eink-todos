@@ -259,6 +259,42 @@ class SavedActionsTest {
         assertTrue(titles().isEmpty())
     }
 
+    @Test fun failedUndoStopsOfferingRetryWhenTheSwipeExpires() {
+        val milk = phone.add("Milk")
+        phone.install()
+        phone.start()
+        swipe(milk)
+        phone.isJournalBroken = true
+        undo(milk)
+        phone.await { it.problem?.contains("Could not undo") == true }
+        phone.isJournalBroken = false
+        val saved = phone.await { it.items.isEmpty() && it.removing.isEmpty() }
+        assertEquals(null, saved.problem)
+    }
+
+    @Test fun reviewApprovalReplacesAnActiveSwipeTimer() {
+        val milk = phone.add("Milk")
+        val eggs = phone.add("Eggs")
+        phone.install()
+        phone.start()
+        swipe(milk)
+        val first = phone.actions.readBytes()
+        swipe(eggs)
+        // The next write discovers that the second record is no longer intact.
+        phone.actions.writeBytes(first + byteArrayOf(0))
+        undo(eggs)
+        phone.await { it.pause == SavePause.JOURNAL && it.removing.isEmpty() }
+        phone.repository.retryLocalSave()
+        val review = checkNotNull(phone.await { it.review != null }.review)
+        val action = review.items.single().choices.single()
+        assertEquals(milk.id, action.todo)
+        phone.repository.finishReview(review, setOf(action.id))
+        val resumed = phone.await { !it.isSaveBlocked }
+        assertEquals(listOf("Eggs"), resumed.items.map { it.title })
+        assertTrue(resumed.removing.isEmpty())
+        assertEquals(1, resumed.local.pending)
+    }
+
     @Test fun successfulRetryClearsOnlyTheMatchingFailure() {
         val milk = phone.add("Milk")
         val eggs = phone.add("Eggs")

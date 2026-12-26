@@ -22,6 +22,17 @@ internal enum class SavePause { CHECKPOINT, JOURNAL }
 internal enum class Operation { COMPLETE, REOPEN, REMOVE, UNDO }
 internal data class ActionKey(val todo: String, val operation: Operation)
 
+// An instruction to retry must still have a target, including an active Undo button.
+internal fun ScreenState.withCurrentFailures(): ScreenState {
+    if (failures.isEmpty()) return this
+    val targets = (local.snapshot.items + local.drafts.orphaned).map { it.id }.toSet()
+    val current = failures.filterKeys { key ->
+        key.todo in targets &&
+            (key.operation != Operation.UNDO || removing.any { it.isUndoable && it.todo.id == key.todo })
+    }
+    return if (current.size == failures.size) this else copy(failures = current)
+}
+
 internal data class ReviewItem(val todo: TodoItem, val list: String, val choices: List<PendingAction>)
 
 // One explicit outcome per saved item. A missing record could have canceled any

@@ -204,7 +204,7 @@ internal class TodoRepository(
     }
 
     private fun update(block: ScreenState.() -> ScreenState) {
-        mutable.value = state.value.block()
+        mutable.value = state.value.block().withCurrentFailures()
     }
 
     // Detekt treats java.nio.file.Path as a mutable collection because it is Iterable.
@@ -610,6 +610,9 @@ internal class TodoRepository(
     private fun pauseForRecovery() {
         disconnect()
         update { copy(pause = pauseReason(), message = null) }
+        // An untrusted journal exposes no active swipes. Stop their timers
+        // before review can approve an immediate deletion with the same ID.
+        if (state.value.pause == SavePause.JOURNAL) watchRemovals()
         refreshWidgets()
     }
 

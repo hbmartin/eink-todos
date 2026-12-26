@@ -19,14 +19,14 @@ fun mergeText(start: String, mine: String, theirs: String): String? {
     val base = words(start)
     val local = changes(base, words(mine))
     val remote = changes(base, words(theirs)) - local.toSet()
-    val included = mutableSetOf<TextChange>()
+    val edges = SharedEdges()
     for (left in local) for (right in remote) {
         if (!left.isIndependentOf(right)) return null
-        if (!left.checkEdge(right, included) || !right.checkEdge(left, included)) return null
+        if (!edges.check(left, right) || !edges.check(right, left)) return null
     }
     var copied = 0
     return buildString {
-        for (change in (local + remote - included).sortedWith(compareBy({ it.from }, { it.end }))) {
+        for (change in (local + remote - edges.included).sortedWith(compareBy({ it.from }, { it.end }))) {
             base.subList(copied, change.from).forEach(::append)
             change.text.forEach(::append)
             copied = change.end
@@ -35,20 +35,14 @@ fun mergeText(start: String, mine: String, theirs: String): String? {
     }
 }
 
-/**
- * Replaces [removed] words with [text]. Adding “oat ” before “milk” or “ oat” after “Buy” gives the
- * same result, so the change can start anywhere in [from]..[from] + [slack].
- */
-private data class TextChange(val from: Int, val removed: Int, val text: List<String>, val slack: Int) {
-    val end get() = from + removed
-    private val isInsertion get() = removed == 0
-
-    fun isIndependentOf(other: TextChange) = isBefore(other) || other.isBefore(this)
+private class SharedEdges {
+    val included = mutableSetOf<TextChange>()
+    private val claimed = mutableMapOf<TextChange, Int>()
 
     // "milk" -> "bread today" is one replacement. A concurrent " today"
     // is already there. A different suffix has no agreed order. An ordinary
     // one-word substitution ("milk" -> "bread") still combines with additions.
-    fun checkEdge(replacement: TextChange, included: MutableSet<TextChange>): Boolean {
+    fun check(insertion: TextChange, replacement: TextChange): Boolean = with(insertion) {
         if (!isInsertion || replacement.isInsertion || replacement.text.size <= replacement.removed) return true
         val matches = when {
             from == replacement.end -> {
@@ -67,10 +61,25 @@ private data class TextChange(val from: Int, val removed: Int, val text: List<St
             }
             else -> return true
         }
-        if (!matches || replacement.text.size <= text.size) return false
-        included.add(this)
-        return true
+        // A prefix and suffix cannot both claim the same word. Leave at
+        // least one token for the replacement itself or ask for a choice.
+        val total = (claimed[replacement] ?: 0) + text.size
+        if (!matches || total >= replacement.text.size) return false
+        claimed[replacement] = total
+        included.add(insertion)
+        true
     }
+}
+
+/**
+ * Replaces [removed] words with [text]. Adding “oat ” before “milk” or “ oat” after “Buy” gives the
+ * same result, so the change can start anywhere in [from]..[from] + [slack].
+ */
+private data class TextChange(val from: Int, val removed: Int, val text: List<String>, val slack: Int) {
+    val end get() = from + removed
+    val isInsertion get() = removed == 0
+
+    fun isIndependentOf(other: TextChange) = isBefore(other) || other.isBefore(this)
 
     private fun isBefore(other: TextChange): Boolean {
         // Two insertions at one point have no natural order.
