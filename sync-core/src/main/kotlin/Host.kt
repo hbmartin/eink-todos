@@ -177,7 +177,11 @@ class HostDialer(
     override fun getUrl() = "wss://todos-sync.local/"
 
     override fun connect(): CompletableFuture<Transport> {
-        val candidates = addresses().distinct()
+        val candidates = try {
+            addresses().distinct()
+        } catch (failure: Exception) {
+            return CompletableFuture<Transport>().apply { completeExceptionally(failure) }
+        }
         val attempt = Attempt(candidates.size)
         synchronized(this) {
             if (closed || terminal != null || candidates.isEmpty() || sockets.isNotEmpty()) {

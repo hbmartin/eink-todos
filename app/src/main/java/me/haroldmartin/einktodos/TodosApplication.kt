@@ -4,15 +4,19 @@ import android.app.Application
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.os.Build
 import androidx.core.content.edit
 import androidx.glance.appwidget.updateAll
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
+import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.ExistingWorkPolicy
+import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
@@ -85,6 +89,15 @@ private const val UNDO_MS = 6_000L
 private const val POLL_MS = 1_000L
 private const val WORK_TIMEOUT_MS = 25_000L
 private const val PERIOD_MINUTES = 15L
+private const val PERIODIC = "periodic"
+
+// The Mac can be reachable on local Wi-Fi without validated internet access.
+private val connected = Constraints.Builder()
+    .setRequiredNetworkRequest(
+        NetworkRequest.Builder().removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN).build(),
+        NetworkType.CONNECTED,
+    )
+    .build()
 
 private const val FP_LENGTH = 12
 private const val REVOKED = "revoked"
@@ -170,8 +183,11 @@ internal class TodoRepository(
         if (state.value.event == HostEvent.REVOKED) {
             cancelSyncWork()
         } else {
-            val periodic = PeriodicWorkRequestBuilder<SyncWorker>(PERIOD_MINUTES, TimeUnit.MINUTES).build()
-            work.enqueueUniquePeriodicWork("periodic", ExistingPeriodicWorkPolicy.KEEP, periodic)
+            val periodic = PeriodicWorkRequestBuilder<SyncWorker>(PERIOD_MINUTES, TimeUnit.MINUTES)
+                .addTag(PERIODIC)
+                .setConstraints(connected)
+                .build()
+            work.enqueueUniquePeriodicWork(PERIODIC, ExistingPeriodicWorkPolicy.UPDATE, periodic)
         }
         if (local.state.initialized) refreshSurfaces()
         if (isActive) reconnect()
@@ -196,20 +212,14 @@ internal class TodoRepository(
         generation++
         session?.close()
         session = null
-        if (!isActive || state.value.isStopped) discovery.active(false)
+        if (!isActive) discovery.active(false)
         update {
             copy(isSynced = false, isFresh = false, event = if (isStopped) event else HostEvent.OFFLINE)
         }
     }
 
-    fun discoverForPairing(enabled: Boolean) {
-        scope.launch {
-            if (state.value.isStopped) discovery.active(enabled && isForeground)
-        }
-    }
-
     private fun cancelSyncWork() {
-        work.cancelUniqueWork("periodic")
+        work.cancelUniqueWork(PERIODIC)
         work.cancelUniqueWork("changes")
     }
 
@@ -225,11 +235,9 @@ internal class TodoRepository(
         disconnect()
         val isAllowed = app.networkAllowed()
         update { copy(isAccessMissing = !isAllowed) }
-        if (!isActive || !isAllowed || state.value.isStopped) {
-            discovery.active(false)
-            return
-        }
-        discovery.active(true)
+        // Pair again needs discovery even when dialing the old credential is disabled.
+        discovery.active(isAllowed && isActive)
+        if (!isActive || !isAllowed || state.value.isStopped) return
         val pair = pairing ?: return
         val token = generation
         val path = path(pair, "repo")
@@ -245,9 +253,9 @@ internal class TodoRepository(
         val vpn = state.value.vpn
         val last = preferences.getString("last", null)
         return buildList {
-            if (last != null) add(endpoint(last))
+            if (last != null) runCatching { endpoint(last) }.getOrNull()?.let { add(it) }
             macs.value.filter { it.fingerprint == pair.fingerprint.take(FP_LENGTH) }.forEach { addAll(it.endpoints) }
-            if (vpn.isNotBlank()) add(endpoint(vpn))
+            if (vpn.isNotBlank()) runCatching { endpoint(vpn) }.getOrNull()?.let { add(it) }
             pair.remembered?.let { add(it) }
         }
     }
@@ -395,7 +403,7 @@ internal class TodoRepository(
                 work.enqueueUniqueWork(
                     "changes",
                     ExistingWorkPolicy.REPLACE,
-                    OneTimeWorkRequestBuilder<SyncWorker>().build(),
+                    OneTimeWorkRequestBuilder<SyncWorker>().setConstraints(connected).build(),
                 )
             }.onFailure {
                 update { copy(problem = "Saved locally. Reopen the app to retry sync.") }
@@ -427,5 +435,8 @@ internal class TodoRepository(
 }
 
 class SyncWorker(context: Context, parameters: WorkerParameters) : CoroutineWorker(context, parameters) {
-    override suspend fun doWork() = if (applicationContext.todos.syncOnce()) Result.success() else Result.retry()
+    override suspend fun doWork(): Result {
+        val isFinished = applicationContext.todos.syncOnce()
+        return if (isFinished || PERIODIC in tags) Result.success() else Result.retry()
+    }
 }

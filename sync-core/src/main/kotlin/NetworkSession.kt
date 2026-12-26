@@ -20,7 +20,11 @@ class NetworkSession(
     private val status = SyncStatus(pairing.document)
     @Volatile private var caughtUp = false
     private val dialer = HostDialer(pairing, addresses) { event, uri ->
-        if (event == HostEvent.CONNECTED || event == HostEvent.OFFLINE) caughtUp = false
+        if (event != HostEvent.HEALTHY && event != HostEvent.ATTENTION) {
+            // The event can reach pump() before the transport close callback.
+            status.reset()
+            caughtUp = false
+        }
         report(event, uri)
     }
     private val connection = repo.dial(status.observe(dialer))

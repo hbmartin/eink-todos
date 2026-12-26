@@ -20,6 +20,7 @@ import java.io.ByteArrayOutputStream
 import java.nio.file.Files
 import java.util.Date
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit.SECONDS
 import kotlin.test.Test
@@ -54,8 +55,17 @@ class SessionTest {
             Repo.load().use { host ->
                 val doc = host.create(seed.save()).get()
                 val pairing = Pairing("todos-sync://pair?fingerprint=$digest&secret=${"0".repeat(64)}&document=${doc.url}")
+                val invalid = java.net.URI("ws://invalid")
+                HostDialer(pairing, { listOf(invalid) }).use { dialer ->
+                    assertTrue(dialer.connect().isCompletedExceptionally)
+                }
+                HostDialer(pairing, { error("Discovery unavailable") }).use { dialer ->
+                    assertTrue(dialer.connect().isCompletedExceptionally)
+                }
                 val acceptor = host.makeAcceptor("test://mac")
                 val events = LinkedBlockingQueue<HostEvent>()
+                val resumeClose = CountDownLatch(1)
+                val hostClosed = CountDownLatch(1)
                 val sockets = LinkedBlockingQueue<WebSocket>()
                 fun connect(): NetworkSession {
                     val listener = object : WebSocketListener() {
@@ -67,20 +77,28 @@ class SessionTest {
                         }
                         override fun onMessage(webSocket: WebSocket, bytes: ByteString) =
                             transport.onMessage(bytes.toByteArray())
-                        override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                        private fun disconnected() {
                             if (::transport.isInitialized) transport.onClose()
+                            hostClosed.countDown()
                         }
+                        override fun onClosed(webSocket: WebSocket, code: Int, reason: String) = disconnected()
+                        override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) = disconnected()
                     }
                     server.enqueue(MockResponse().withWebSocketUpgrade(listener).addHeader("X-Todos-Features", FEATURES))
-                    return NetworkSession(pairing, directory.resolve("repo"), { listOf(address) }) { event, _ ->
+                    return NetworkSession(pairing, directory.resolve("repo"), { listOf(invalid, address) }) { event, _ ->
                         events.offer(event)
+                        // Exercise pump before the transport close callback can run.
+                        if (event == HostEvent.OFFLINE) resumeClose.await(6, SECONDS)
                     }
                 }
                 fun expect(event: HostEvent) = assertEquals(event, events.poll(6, SECONDS))
-                fun awaitSync(live: NetworkSession, replica: Replica) {
-                    val limit = System.nanoTime() + SECONDS.toNanos(8)
+                fun awaitSync(live: NetworkSession, replica: Replica, phase: String) {
+                    // Allow the same time for convergence as the Android sync worker.
+                    val limit = System.nanoTime() + SECONDS.toNanos(25)
                     while (!live.pump(replica)) {
-                        check(System.nanoTime() < limit) { "No matching heads" }
+                        check(System.nanoTime() < limit) {
+                            "No matching heads during $phase, pending=${replica.state.pending}, events=$events"
+                        }
                         Thread.sleep(50)
                     }
                 }
@@ -89,7 +107,7 @@ class SessionTest {
                     connect().use { live ->
                         expect(HostEvent.CONNECTED)
                         assertEquals(FEATURES, server.takeRequest().getHeader("X-Todos-Features"))
-                        awaitSync(live, local)
+                        awaitSync(live, local, "initial sync")
                         val socket = sockets.remove()
                         fun report(state: String) {
                             val bytes = ByteArrayOutputStream()
@@ -110,7 +128,13 @@ class SessionTest {
                         expect(HostEvent.HEALTHY)
                         socket.close(1001, "asleep")
                         expect(HostEvent.OFFLINE)
-                        assertFalse(live.pump(local))
+                        try {
+                            assertFalse(live.pump(local))
+                        } finally {
+                            resumeClose.countDown()
+                        }
+                        // Retire the host's old transport before reconnecting the same peer.
+                        assertTrue(hostClosed.await(6, SECONDS))
                     }
                     val item = TodoItem("", listId, "Offline")
                     local.save(local.edit(item), item)
@@ -119,7 +143,7 @@ class SessionTest {
                 Replica(file).use { restored ->
                     connect().use { live ->
                         expect(HostEvent.CONNECTED)
-                        awaitSync(live, restored)
+                        awaitSync(live, restored, "reconnect after offline edit")
                         assertEquals(0, restored.state.pending)
                         assertTrue(restored.state.drafts.waiting.isEmpty())
                         assertEquals("Offline", doc.withDocument { it.snapshot().items.single().title }.get())
@@ -128,7 +152,7 @@ class SessionTest {
                     }
                 }
                 server.enqueue(MockResponse().setResponseCode(403).addHeader("X-Todos-Revoked", "1"))
-                HostDialer(pairing, { listOf(address) }) { event, _ -> events.offer(event) }.use { dialer ->
+                HostDialer(pairing, { listOf(invalid, address) }) { event, _ -> events.offer(event) }.use { dialer ->
                     dialer.connect()
                     expect(HostEvent.REVOKED)
                 }

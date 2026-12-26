@@ -35,6 +35,10 @@ class SyncStatus(document: AutomergeUrl) {
     private val cbor = CBORFactory()
     @Volatile private var remote: Set<List<Byte>>? = null
 
+    internal fun reset() {
+        remote = null
+    }
+
     fun synced(heads: Array<ChangeHash>) = remote == heads.map { it.bytes.toList() }.toSet()
 
     fun receive(frame: ByteArray) {

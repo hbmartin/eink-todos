@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.input.TextFieldLineLimits
+import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.foundation.verticalScroll
@@ -45,7 +46,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.core.net.toUri
-import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import me.haroldmartin.riso.RisoButton
 import me.haroldmartin.riso.RisoButtonEmphasis
@@ -174,13 +174,9 @@ private const val PIN_LENGTH = 6
 
 @Composable
 private fun PairScreen(repository: TodoRepository, state: ScreenState) {
-    LifecycleResumeEffect(state.isAccessMissing) {
-        repository.discoverForPairing(true)
-        onPauseOrDispose { repository.discoverForPairing(false) }
-    }
     val macs by repository.macs.collectAsStateWithLifecycle()
     val address = rememberTextFieldState()
-    val pin = remember { androidx.compose.foundation.text.input.TextFieldState() }
+    val pin = remember { TextFieldState() }
     val isValid = pin.text.length == PIN_LENGTH && pin.text.all { it in '0'..'9' }
     Form {
         Heading("Pair with your Mac")
@@ -257,7 +253,7 @@ private fun AlertSettings() {
 
 @Composable
 private fun SettingsScreen(repository: TodoRepository, state: ScreenState, pairAgain: () -> Unit) {
-    val vpn = rememberTextFieldState(state.vpn)
+    val vpn = remember(state.pairingRevision, state.vpn) { TextFieldState(state.vpn) }
     var isConfirming by remember { mutableStateOf(false) }
     Form {
         Heading(state.status)
