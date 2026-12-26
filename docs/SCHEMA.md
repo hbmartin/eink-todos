@@ -33,9 +33,11 @@ Android keeps a second private file, `actions`, in `noBackupFilesDir`. It holds 
 
 ### Completions during a directory failure
 
-After confirming the journal file, its directory and the saved pairing ID, append a checked confirmation record for the document and pairing. An older journal needs one successful confirmation. A replacement created during review starts without proof, even if it contains the same actions. Never copy a confirmation from an archive.
+After confirming the journal file, its directory and the saved pairing ID, append a checked confirmation record for the document and pairing. If the proof write fails and rollback succeeds, keep using the verified journal. Try writing proof again on the next confirmed open. Without saved proof, a later directory failure still blocks new actions. A failed file or directory check or an uncertain rollback still pauses recovery. A replacement created during review starts without proof, even if it contains the same actions. Never copy a confirmation from an archive.
 
 If only the journal directory check fails, require a readable, undamaged file with matching proof. Check that file again before accepting a completion or Undo, including a duplicate tap. Flush new actions in place without creating a file. Keep replay, editing and sync paused until Retry confirms the directory. A failed file check, missing proof or unresolved cancellation blocks new completions.
+
+If an existing journal vanishes before an append or retirement, stop using that handle. Only an explicit Retry can rebuild the missing file from the accepted actions still in memory. Omit any known Undo and preserve the original swipe deadlines. Never overwrite a file that has reappeared. Confirm the replacement independently. A process restart cannot restore records that are absent from disk.
 
 When the queue empties, retain a leading confirmation record. In a migrated file, proof may follow older actions. Keep all later cancellations until the empty queue can be confirmed, truncated and marked again. A queue with only proof has no pending changes.
 
@@ -53,7 +55,7 @@ After **Retry local save**, offer review if damage persists. Show only matching 
 
 Review is the sole exception to in-place appends. Verify the original is unchanged, preserve a byte-for-byte private copy and sync its directory. Verify the copy by digest before atomically installing a clean queue with the checkpoint writer. The queue contains only approved actions, possibly none. Explicitly approved deletions are due immediately. Reopen and verify the queue before replay. An interruption before replacement leaves the old file requiring review. After replacement, only the approved queue can run.
 
-Archives stay local and are never read for replay. Revocation keeps them and the saved edits. Unpairing removes the queue, recovery files and pairing ID. Retry cleanup on a confirmed unpaired start and check again before sending a PIN. Block pairing and offer **Retry** if cleanup fails. A failed credential read preserves the files and offers another read. A fresh pairing saves a new ID even for the same document. **Pair again** after revocation preserves the existing ID and pending actions.
+Archives stay local and are never read for replay. Revocation keeps them and the saved edits. Unpairing removes the queue, recovery files and pairing ID. Retry cleanup on a confirmed unpaired start and check again before sending a PIN. Block pairing and offer **Retry** if cleanup fails. A failed credential read preserves the files and offers another read or an explicit, confirmed Unpair. The same confirmation is available during a journal directory pause. Keep the live session and scheduled sync work until credential removal succeeds. Retry key and file cleanup separately once the credential is gone. A fresh pairing saves a new ID even for the same document. **Pair again** after revocation preserves the existing ID and pending actions.
 
 ### Additions awaiting delivery
 

@@ -4,6 +4,7 @@ import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 import java.nio.file.Files
+import java.nio.file.NoSuchFileException
 import java.nio.file.Path
 import java.nio.file.StandardOpenOption.CREATE
 import java.nio.file.StandardOpenOption.READ
@@ -35,6 +36,7 @@ class ActionJournal(
 ) {
     private val records = ActionRecords(document, pairing)
     private val waiting get() = records.waiting
+    private var missing = false
     private var linked = !Files.notExists(file)
     private val directory = file.toAbsolutePath().parent
     var uncertain = false
@@ -81,12 +83,21 @@ class ActionJournal(
         directoryPending = false
         if (needsReview || uncertain) return
         if (waiting.isEmpty()) reset(confirmed = true)
-        if (pairingSaved && !records.hasProof) {
-            val prefix = records.end == 0L
+        if (pairingSaved && !records.hasProof) tryRecordProof()
+    }
+
+    // Proof is only needed for a future directory failure. If storage is
+    // full, a clean rollback leaves today's verified queue usable without it.
+    private fun tryRecordProof() {
+        val prefix = records.end == 0L
+        try {
             append(confirmation(document, pairing))
-            records.hasProof = true
-            if (prefix) records.proofPrefix = records.end
+        } catch (failure: IOException) {
+            if (uncertain) throw failure
+            return
         }
+        records.hasProof = true
+        if (prefix) records.proofPrefix = records.end
     }
 
     private fun requireHealthy() {
@@ -105,6 +116,7 @@ class ActionJournal(
                 throw IOException("Journal changed while awaiting confirmation")
             }
         } catch (error: IOException) {
+            missing = error is NoSuchFileException
             uncertain = true
             throw error
         }
@@ -187,6 +199,18 @@ class ActionJournal(
         check(!verify.damaged && verify.waiting.values.toList() == approvedActions)
     }
 
+    // Only an explicit Retry may rebuild a vanished file from the last known
+    // queue. A failed write with unknown contents must go through normal review.
+    // The replacement keeps deadlines and earns its own proof when reopened.
+    fun restoreMissing(canceled: PendingAction?) {
+        if (!missing || !Files.notExists(file)) return
+        val remaining = waiting.values.filterNot { it == canceled }
+        if (remaining.isEmpty()) return
+        Checkpoint(file, syncDirectory).write(TEMP) { output ->
+            remaining.forEach { output.write(it.frame()) }
+        }
+    }
+
     /** Only unpairing forgets accepted actions and the private recovery copies. */
     fun clear() {
         forget(file)
@@ -218,7 +242,13 @@ class ActionJournal(
     private fun append(record: ByteArray, undo: Boolean = false) {
         if (!linked) Files.createDirectories(directory)
         val end = records.end
-        val channel = if (linked) FileChannel.open(file, WRITE) else FileChannel.open(file, CREATE, WRITE)
+        val channel = try {
+            if (linked) FileChannel.open(file, WRITE) else FileChannel.open(file, CREATE, WRITE)
+        } catch (error: NoSuchFileException) {
+            missing = linked
+            uncertain = linked
+            throw error
+        }
         try {
             channel.use {
                 if (it.size() < end) {

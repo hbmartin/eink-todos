@@ -72,7 +72,8 @@ class SwiftHostTest {
                 assertEquals(HostEvent.UPDATE_MAC, events.poll(12, TimeUnit.SECONDS))
             }
         } finally {
-            store.forget()
+            store.removeCredential()
+            store.clearKey()
             temp.deleteRecursively()
         }
     }

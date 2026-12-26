@@ -230,6 +230,7 @@ internal class TodoRepository(
     @SuppressLint("UseKtx") // Check the result of commit.
     private fun cleanUnpaired(fresh: Boolean = false): Boolean {
         val isCleaned = runCatching {
+            store.clearKey()
             ActionJournal.forget(journalPath())
             val reset = preferences.edit().clear()
             if (fresh) reset.putString(PAIRING_ID, UUID.randomUUID().toString())
@@ -468,12 +469,13 @@ internal class TodoRepository(
 
     fun unpair() {
         scope.launch {
-            disconnect()
-            cancelSyncWork()
-            runCatching { store.forget() }.onFailure {
+            // A failed removal leaves the credential, live session and both sync jobs intact.
+            runCatching { store.removeCredential() }.onFailure {
                 update { copy(message = "Could not unpair. Check device storage and try again.") }
                 return@launch
             }
+            disconnect()
+            cancelSyncWork()
             journal = null
             uncertainUndo = null
             watchRemovals()
@@ -692,10 +694,19 @@ internal class TodoRepository(
         }
     }
 
+    private fun retryActions(selected: Set<String>?): ActionJournal {
+        if (state.value.pause == SavePause.CHECKPOINT) return checkNotNull(journal)
+        if (selected == null) {
+            journal?.restoreMissing(uncertainUndo)
+        } else {
+            checkNotNull(journal).recover(selected)
+        }
+        return loadActions()
+    }
+
     private fun recover(local: Replica, selected: Set<String>? = null) {
         runCatching {
-            if (selected != null) checkNotNull(journal).recover(selected)
-            val actions = if (state.value.pause == SavePause.CHECKPOINT) checkNotNull(journal) else loadActions()
+            val actions = retryActions(selected)
             if (local.needsRecovery) local.retryCheckpoint()
             if (actions.needsReview) {
                 if (local.state.initialized) local.confirm()

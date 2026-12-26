@@ -684,19 +684,47 @@ class ActionJournalTest {
         assertTrue(offline().apply { confirm() }.directoryPending)
     }
 
+    private fun failFlush(at: Int, failRollback: Boolean = false): ActionJournal {
+        var count = 0
+        return ActionJournal(file, "doc", "first", rollback = {
+            if (failRollback) throw IOException("rollback")
+            it.force(true)
+        }) {
+            if (++count == at) throw IOException("full")
+            it.force(true)
+        }
+    }
+
+    @Test fun optionalProofCanWaitOnlyWhenTheOriginalQueueIsVerified() {
+        for (flush in 2..3) {
+            Files.write(file, byteArrayOf())
+            val empty = failFlush(flush)
+            empty.confirm()
+            assertTrue(empty.actions.isEmpty())
+            assertFalse(empty.uncertain)
+            assertEquals(0L, Files.size(file))
+            assertFailsWith<IOException> { offline().confirm() }
+
+            val uncertain = failFlush(flush, failRollback = true)
+            assertFailsWith<IOException> { uncertain.confirm() }
+            assertTrue(uncertain.uncertain)
+            assertFailsWith<IOException> { uncertain.record("milk", Change.COMPLETE) }
+        }
+        // The initial file flush and directory barrier are still mandatory.
+        assertFailsWith<IOException> { failFlush(1).confirm() }
+        assertFailsWith<IOException> { offline().confirm() }
+        journal().confirm()
+        assertTrue(offline().apply { confirm() }.directoryPending)
+    }
+
     @Test fun interruptedMigrationAndCompactionDoNotResurrectLegacySwipe() {
         DataOutputStream(Files.newOutputStream(file)).use { legacy(it, "first", "milk") }
         val swipe = journal().actions.single()
         assertFailsWith<IOException> { offline().confirm() }
-        fun interruptSecondFlush() {
-            var count = 0
-            val queue = ActionJournal(file, "doc", "first") {
-                if (++count == 2) throw IOException("interrupt")
-                it.force(true)
-            }
-            assertFailsWith<IOException> { queue.confirm() }
-        }
-        interruptSecondFlush()
+        // The journal itself is confirmed. A rejected proof does not block the swipe.
+        val migrated = failFlush(2)
+        migrated.confirm()
+        assertEquals(listOf(swipe), migrated.actions)
         assertEquals(listOf(swipe), journal().actions)
         assertFailsWith<IOException> { offline().confirm() }
         val current = journal()
@@ -706,7 +734,7 @@ class ActionJournalTest {
         paused.confirm()
         assertTrue(paused.actions.isEmpty())
         // Fail the flush after truncating the empty migrated queue, before writing proof.
-        interruptSecondFlush()
+        assertFailsWith<IOException> { failFlush(2).confirm() }
         assertFailsWith<IOException> { offline().confirm() }
         journal().confirm()
         val ready = offline()
@@ -717,5 +745,27 @@ class ActionJournalTest {
         confirmed.confirm()
         confirmed.retire(next.id)
         assertTrue(offline().apply { confirm() }.actions.isEmpty())
+    }
+
+    @Test fun onlyRetryCanRestoreAVanishedJournalWithoutTheCanceledSwipeOrOldProof() {
+        val actions = journal()
+        actions.confirm()
+        val milk = actions.record("milk", Change.DELETE, now)
+        val tea = actions.record("tea", Change.DELETE, now + 5_000)
+        val eggs = actions.record("eggs", Change.COMPLETE)
+        Files.delete(file)
+        assertFailsWith<IOException> { actions.undo(milk) }
+        assertTrue(actions.uncertain && Files.notExists(file))
+        assertFailsWith<IOException> { actions.record("tea", Change.COMPLETE) }
+        actions.restoreMissing(milk)
+        assertFailsWith<IOException> { offline().confirm() }
+        val reopened = journal()
+        reopened.confirm()
+        assertEquals(listOf(tea, eggs), reopened.actions)
+        assertTrue(reopened.expired(now).isEmpty())
+        reopened.undo(tea)
+        // A late Retry must never overwrite a file that has returned.
+        actions.restoreMissing(milk)
+        assertEquals(listOf(eggs), journal().actions)
     }
 }

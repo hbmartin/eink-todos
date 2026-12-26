@@ -29,11 +29,14 @@ internal fun ScreenState.withCurrentFailures(): ScreenState {
     val targets = items.associateBy { it.id }
     val current = failures.filterKeys { key ->
         val todo = targets[key.todo]
+        val removal = removing.firstOrNull { it.todo.id == key.todo }
+        val isUndoable = removal?.isUndoable == true
+        // Even a repeated completion can still cancel a pending swipe.
         when (key.operation) {
-            Operation.COMPLETE -> todo?.completed == false
-            Operation.REOPEN -> todo?.completed == true
-            Operation.REMOVE -> todo != null && removing.none { it.todo.id == key.todo }
-            Operation.UNDO -> removing.any { it.isUndoable && it.todo.id == key.todo }
+            Operation.COMPLETE -> todo != null && (!todo.completed || isUndoable)
+            Operation.REOPEN -> todo != null && (todo.completed || isUndoable)
+            Operation.REMOVE -> todo != null && removal == null
+            Operation.UNDO -> isUndoable
         }
     }
     return if (current.size == failures.size) this else copy(failures = current)
@@ -51,12 +54,13 @@ internal fun RetryStartup(block: StartupBlock, repository: TodoRepository) {
     Form {
         if (block == StartupBlock.CLEANUP) {
             Heading("Finish unpairing")
-            Text("Could not remove private recovery files. Check device storage and retry before pairing.")
+            Text("Could not finish removing private pairing data. Check device storage and retry before pairing.")
         } else {
             Heading("Could not open local data")
             Text("Your files are still on this device. Retry to open your saved pairing.")
         }
         RisoButton(onClick = repository::retryStartup) { Text("Retry") }
+        if (block == StartupBlock.READ) UnpairControls(repository)
     }
 }
 
@@ -105,7 +109,9 @@ internal fun PausedSave(state: ScreenState, repository: TodoRepository) {
                 }
             }
             RisoButton(onClick = repository::retryLocalSave) { Text("Retry local save") }
-            if (state.pause == SavePause.JOURNAL) UnpairControls(repository)
+            if (state.pause == SavePause.JOURNAL || state.pause == SavePause.DIRECTORY) {
+                UnpairControls(repository)
+            }
         }
     }
 }

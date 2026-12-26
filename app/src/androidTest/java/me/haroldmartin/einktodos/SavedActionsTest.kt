@@ -1,6 +1,10 @@
 package me.haroldmartin.einktodos
 
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.work.ExistingWorkPolicy
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.WorkInfo
+import androidx.work.WorkManager
 import kotlinx.coroutines.runBlocking
 import me.haroldmartin.todos.sync.TodoItem
 import me.haroldmartin.todos.sync.applyCommand
@@ -11,6 +15,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
+import java.util.concurrent.TimeUnit
 
 /** Swipes and queued completions when the process stops or storage fails. */
 @RunWith(AndroidJUnit4::class)
@@ -339,6 +344,15 @@ class SavedActionsTest {
         assertTrue(isCompleted(milk))
         assertTrue(phone.state.removing.isEmpty())
         assertEquals(1, phone.state.local.pending)
+        // Repeating Complete on an already completed item still needs to cancel its swipe.
+        swipe(milk)
+        phone.isJournalBroken = true
+        assertFalse(runBlocking { phone.repository.complete(milk.id, true) })
+        assertTrue(ActionKey(milk.id, Operation.COMPLETE) in phone.state.failures)
+        phone.isJournalBroken = false
+        assertTrue(runBlocking { phone.repository.complete(milk.id, true) })
+        assertTrue(phone.state.removing.isEmpty() && phone.state.failures.isEmpty())
+        assertEquals(1, phone.state.local.pending)
         phone.interruptSave("Bread")
         swipe(eggs)
         swipe(tea)
@@ -619,5 +633,80 @@ class SavedActionsTest {
         retry()
         assertFalse(isCompleted(tea))
         assertEquals(0, phone.state.local.pending)
+    }
+
+    @Test fun missingJournalDuringCheckpointRetryPreservesTheQueue() {
+        val milk = phone.add("Milk")
+        val tea = phone.add("Tea")
+        phone.install()
+        phone.start()
+        phone.interruptSave("Bread")
+        for (todo in listOf(milk, tea)) assertTrue(runBlocking { phone.repository.complete(todo.id, true) })
+        assertTrue(phone.actions.delete())
+        phone.isCheckpointBroken = false
+        phone.repository.retryLocalSave()
+        val failed = phone.await { it.message?.startsWith("Still unable") == true }
+        assertEquals(SavePause.JOURNAL, failed.pause)
+        assertFalse(phone.actions.exists())
+        retry()
+        repeat(2) {
+            assertTrue(isCompleted(milk) && isCompleted(tea))
+            assertEquals(3, phone.state.local.pending)
+            phone.start()
+        }
+    }
+
+    @Test fun fullDiskDuringProofUpgradeKeepsTheVerifiedDocumentUsable() {
+        val milk = phone.add("Milk")
+        phone.install()
+        phone.actions.writeBytes(byteArrayOf())
+        phone.isAppendFull = true
+        phone.start()
+        assertFalse(phone.state.isSaveBlocked)
+        assertEquals(listOf("Milk"), titles())
+        assertTrue(runBlocking { phone.repository.complete(milk.id, true) })
+        phone.repository.remove(milk)
+        phone.await { ActionKey(milk.id, Operation.REMOVE) in it.failures }
+        assertTrue(phone.state.removing.isEmpty())
+        assertEquals(0L, phone.actions.length())
+        phone.isAppendFull = false
+        phone.isJournalDirectoryBroken = true
+        phone.start()
+        assertEquals(SavePause.JOURNAL, phone.state.pause)
+        phone.isJournalDirectoryBroken = false
+        retry()
+        assertTrue(isCompleted(milk))
+        phone.isJournalDirectoryBroken = true
+        phone.start()
+        assertEquals(SavePause.DIRECTORY, phone.state.pause)
+    }
+
+    @Test fun failedUnpairKeepsScheduledSyncUntilCredentialRemovalSucceeds() {
+        phone.add("Milk")
+        phone.install(revoked = false)
+        phone.start()
+        val work = WorkManager.getInstance(phone.target)
+        val changes = OneTimeWorkRequestBuilder<SyncWorker>().setInitialDelay(1, TimeUnit.DAYS).build()
+        work.enqueueUniqueWork("changes", ExistingWorkPolicy.REPLACE, changes).result.get(10, TimeUnit.SECONDS)
+        fun scheduled(name: String) = work.getWorkInfosForUniqueWork(name).get(10, TimeUnit.SECONDS)
+            .filterNot { it.state.isFinished }.map(WorkInfo::id)
+        val periodic = scheduled("periodic")
+        assertEquals(1, periodic.size)
+        val directory = phone.target.noBackupFilesDir
+        try {
+            assertTrue(directory.setWritable(false))
+            phone.repository.unpair()
+            phone.await { it.message?.startsWith("Could not unpair") == true }
+            assertTrue(phone.state.isPaired && phone.actions.exists())
+            assertTrue(PairStore(phone.target).read() != null)
+            assertEquals(periodic, scheduled("periodic"))
+            assertEquals(listOf(changes.id), scheduled("changes"))
+        } finally {
+            assertTrue(directory.setWritable(true))
+            phone.repository.unpair()
+            phone.await { !it.isPaired }
+        }
+        assertTrue(scheduled("periodic").isEmpty())
+        assertTrue(scheduled("changes").isEmpty())
     }
 }
