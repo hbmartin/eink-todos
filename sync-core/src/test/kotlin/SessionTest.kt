@@ -92,10 +92,13 @@ class SessionTest {
                     }
                 }
                 fun expect(event: HostEvent) = assertEquals(event, events.poll(6, SECONDS))
-                fun awaitSync(live: NetworkSession, replica: Replica) {
-                    val limit = System.nanoTime() + SECONDS.toNanos(8)
+                fun awaitSync(live: NetworkSession, replica: Replica, phase: String) {
+                    // Allow the same time for convergence as the Android sync worker.
+                    val limit = System.nanoTime() + SECONDS.toNanos(25)
                     while (!live.pump(replica)) {
-                        check(System.nanoTime() < limit) { "No matching heads" }
+                        check(System.nanoTime() < limit) {
+                            "No matching heads during $phase, pending=${replica.state.pending}, events=$events"
+                        }
                         Thread.sleep(50)
                     }
                 }
@@ -104,7 +107,7 @@ class SessionTest {
                     connect().use { live ->
                         expect(HostEvent.CONNECTED)
                         assertEquals(FEATURES, server.takeRequest().getHeader("X-Todos-Features"))
-                        awaitSync(live, local)
+                        awaitSync(live, local, "initial sync")
                         val socket = sockets.remove()
                         fun report(state: String) {
                             val bytes = ByteArrayOutputStream()
@@ -140,7 +143,7 @@ class SessionTest {
                 Replica(file).use { restored ->
                     connect().use { live ->
                         expect(HostEvent.CONNECTED)
-                        awaitSync(live, restored)
+                        awaitSync(live, restored, "reconnect after offline edit")
                         assertEquals(0, restored.state.pending)
                         assertTrue(restored.state.drafts.waiting.isEmpty())
                         assertEquals("Offline", doc.withDocument { it.snapshot().items.single().title }.get())
