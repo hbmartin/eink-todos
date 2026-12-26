@@ -24,6 +24,7 @@ internal data class Mac(val name: String, val fingerprint: String, val endpoints
 }
 
 private const val RESOLUTION_TIMEOUT_MS = 10_000L
+private const val MAX_TIMEOUT_STEPS = 3
 private const val RETRY_MS = 1_000L
 private const val MAX_RETRY_STEPS = 5
 private const val STOP_RESOLUTION_EXTENSION = 7
@@ -34,52 +35,62 @@ private const val STOP_RESOLUTION_EXTENSION = 7
 @Suppress("AvoidVarsExceptWithDelegate", "AvoidMutableCollections")
 internal class ResolutionQueue<T : Any>(private val key: (T) -> Any) {
     @Suppress("UseDataClass") // A rediscovered service has a distinct identity even under the same name.
-    class Attempt<T>(val value: T) {
+    class Service<T>(val value: T) {
         var isObsolete = false
+        var timeouts = 0
         var busyReplies = 0
     }
 
-    private val queue = ArrayDeque<Attempt<T>>()
+    // One platform request. Its answer can arrive after the service has taken another turn.
+    @Suppress("UseDataClass")
+    class Attempt<T>(val service: Service<T>) {
+        val value get() = service.value
+    }
+
+    private val queue = ArrayDeque<Service<T>>()
     private var active: Attempt<T>? = null
     private var blocked: Attempt<T>? = null
 
     fun add(value: T) {
         discard(value)
-        queue.add(Attempt(value))
+        queue.add(Service(value))
     }
 
     fun next(): Attempt<T>? {
         if (active != null || blocked != null) return null
-        return queue.removeFirstOrNull()?.also { active = it }
+        active = queue.removeFirstOrNull()?.let { Attempt(it) }
+        return active
     }
 
     // An answer after the deadline still counts. It also means the platform's slot is free.
     fun finished(attempt: Attempt<T>): Boolean {
-        val isCurrent = !attempt.isObsolete
-        release(attempt)
-        queue.remove(attempt)
-        attempt.isObsolete = true
+        val service = attempt.service
+        val isCurrent = !service.isObsolete
+        if (active?.service === service) active = null
+        queue.remove(service)
+        service.isObsolete = true
         blocked = null
         return isCurrent
     }
 
-    // A failure after the deadline frees the slot for the attempt already back in the queue.
+    // A failure after the deadline only frees the slot. The service keeps its next turn.
     fun failed(attempt: Attempt<T>) {
-        if (release(attempt)) attempt.isObsolete = true
+        if (release(attempt)) attempt.service.isObsolete = true
         blocked = null
     }
 
     fun timedOut(attempt: Attempt<T>): Boolean {
         if (!release(attempt)) return false
-        if (!attempt.isObsolete) queue.add(attempt)
+        attempt.service.timeouts++
+        if (!attempt.service.isObsolete) queue.add(attempt.service)
         return true
     }
 
     // Every service shares the busy slot. Hold them all until resume or a late answer.
     fun busy(attempt: Attempt<T>): Boolean {
-        if (!release(attempt) || attempt.isObsolete) return false
-        attempt.busyReplies++
-        queue.addFirst(attempt)
+        if (!release(attempt) || attempt.service.isObsolete) return false
+        attempt.service.busyReplies++
+        queue.addFirst(attempt.service)
         blocked = attempt
         return true
     }
@@ -90,13 +101,13 @@ internal class ResolutionQueue<T : Any>(private val key: (T) -> Any) {
 
     fun lost(value: T) {
         discard(value)
-        active?.takeIf { key(it.value) == key(value) }?.isObsolete = true
+        active?.let { if (key(it.value) == key(value)) it.service.isObsolete = true }
     }
 
     fun reset() {
         queue.forEach { it.isObsolete = true }
         queue.clear()
-        active?.isObsolete = true
+        active?.run { service.isObsolete = true }
         blocked = null
     }
 
@@ -106,7 +117,7 @@ internal class ResolutionQueue<T : Any>(private val key: (T) -> Any) {
         return true
     }
 
-    // The platform can still answer a queued attempt that timed out earlier.
+    // The platform can still answer a queued service that timed out earlier.
     private fun discard(value: T) {
         queue.filter { key(it.value) == key(value) }.forEach { it.isObsolete = true }
         queue.removeAll { it.isObsolete }
@@ -171,10 +182,12 @@ internal class Discovery(private val context: Context) {
 
                 override fun onServiceResolved(serviceInfo: NsdServiceInfo) = resolved(attempt, serviceInfo)
             }
+            // Stopping a lookup discards its progress, so give a slow Mac longer each time.
+            val timeout = RESOLUTION_TIMEOUT_MS * (attempt.service.timeouts + 1).coerceAtMost(MAX_TIMEOUT_STEPS)
             main.postDelayed({
                 if (queue.timedOut(attempt)) stopResolution(resolver)
                 search?.resolveNext()
-            }, attempt, RESOLUTION_TIMEOUT_MS)
+            }, attempt, timeout)
             runCatching { nsd.resolveService(attempt.value, resolver) }.onFailure { failed(attempt, isBusy = false) }
         }
 
@@ -208,7 +221,7 @@ internal class Discovery(private val context: Context) {
                     main.postDelayed({
                         queue.resume(attempt)
                         search?.resolveNext()
-                    }, attempt, RETRY_MS * attempt.busyReplies.coerceAtMost(MAX_RETRY_STEPS))
+                    }, attempt, RETRY_MS * attempt.service.busyReplies.coerceAtMost(MAX_RETRY_STEPS))
                 } else {
                     queue.failed(attempt)
                     search?.resolveNext()

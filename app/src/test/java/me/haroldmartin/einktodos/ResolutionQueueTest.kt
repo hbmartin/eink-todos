@@ -57,8 +57,36 @@ class ResolutionQueueTest {
         val slow = checkNotNull(queue.next())
         assertTrue(queue.timedOut(slow))
         assertTrue(queue.finished(checkNotNull(queue.next())))
-        assertSame(slow, queue.next())
-        assertTrue(queue.finished(slow))
+        val again = checkNotNull(queue.next())
+        assertEquals("slow", again.value)
+        assertEquals(1, again.service.timeouts)
+        assertTrue(queue.finished(again))
+        assertFalse(queue.finished(slow))
+        assertNull(queue.next())
+    }
+
+    @Test
+    fun lateFailureCannotEndTheRetry() {
+        queue.add("slow")
+        val first = checkNotNull(queue.next())
+        assertTrue(queue.timedOut(first))
+        val retry = checkNotNull(queue.next())
+        queue.failed(first)
+        assertNull(queue.next())
+        assertTrue(queue.finished(retry))
+    }
+
+    @Test
+    fun lateAnswerAlsoEndsTheRetry() {
+        queue.add("slow")
+        queue.add("other")
+        val first = checkNotNull(queue.next())
+        assertTrue(queue.timedOut(first))
+        assertTrue(queue.finished(checkNotNull(queue.next())))
+        val retry = checkNotNull(queue.next())
+        assertTrue(queue.finished(first))
+        assertFalse(queue.timedOut(retry))
+        assertFalse(queue.finished(retry))
         assertNull(queue.next())
     }
 
@@ -89,7 +117,7 @@ class ResolutionQueueTest {
             val other = checkNotNull(queue.next())
             assertEquals("other", other.value)
             assertTrue(queue.busy(other))
-            assertEquals(index + 1, other.busyReplies)
+            assertEquals(index + 1, other.service.busyReplies)
             // Finding another service must not cut the delay short.
             queue.add("new")
             assertNull(queue.next())

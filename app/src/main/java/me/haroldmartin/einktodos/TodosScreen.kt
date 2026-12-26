@@ -82,7 +82,7 @@ internal class BrowserModel : ViewModel() {
         pending = null
         val old = current?.takeIf { it.revision == revision }
         val beneath = if (old?.editor?.isDirty == true) old else old?.previous
-        val isResumed = old != null && resume(old, target.item, beneath)
+        val isResumed = old != null && resume(top = old, id = target.item, session = session, beneath = beneath)
         if (isResumed || (session == null && target.missed.isEmpty())) return
         // A quick add returns to the screen it covered, but replaces an untouched quick add.
         val isCovering = target.quickList != null && old?.isQuickAdd == false
@@ -98,13 +98,16 @@ internal class BrowserModel : ViewModel() {
     }
 
     fun open(page: Browse, session: EditSession) {
-        if (current === page && !resume(page, session.initial.id, page)) page.open(session)
+        if (current !== page) return
+        val isResumed = resume(top = page, id = session.initial.id, session = session, beneath = page)
+        if (!isResumed) page.open(session)
     }
 
     // Return to an unsaved draft with its original heads. Saving a second
     // editor for the same todo would splice its text twice.
-    private fun resume(top: Browse, id: String?, beneath: Browse?): Boolean {
+    private fun resume(top: Browse, id: String?, session: EditSession?, beneath: Browse?): Boolean {
         val source = generateSequence(top) { it.previous }.find { it.editor?.isDraftOf(id) == true }
+        source?.run { editor = editor?.continueWith(session) }
         if (source != null && source !== top) bringForward(source, beneath)
         return source != null
     }
