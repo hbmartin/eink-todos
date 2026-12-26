@@ -1,6 +1,7 @@
 package me.haroldmartin.todos.sync
 
 import com.fasterxml.jackson.dataformat.cbor.CBORFactory
+import com.fasterxml.jackson.dataformat.cbor.databind.CBORMapper
 import okhttp3.Protocol
 import okhttp3.Response
 import okhttp3.WebSocket
@@ -71,7 +72,15 @@ class SessionTest {
                     val listener = object : WebSocketListener() {
                         lateinit var transport: Transport
                         override fun onOpen(webSocket: WebSocket, response: Response) {
-                            transport = Transport({ webSocket.send(it.toByteString()) }, { webSocket.cancel() })
+                            // Automerge sends each frame on its own thread, so sync can overtake the
+                            // peer handshake and stall the phone for good. The real Mac sends peer first.
+                            val peered = CountDownLatch(1)
+                            transport = Transport({ frame ->
+                                val isPeer = CBORMapper().readTree(frame)["type"].textValue() == "peer"
+                                if (!isPeer) check(peered.await(6, SECONDS)) { "No peer handshake" }
+                                webSocket.send(frame.toByteString())
+                                if (isPeer) peered.countDown()
+                            }, { webSocket.cancel() })
                             acceptor.accept(transport)
                             sockets.offer(webSocket)
                         }
