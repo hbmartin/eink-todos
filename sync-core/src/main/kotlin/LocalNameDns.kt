@@ -112,6 +112,7 @@ class LocalNameDns internal constructor(
             private set
 
         fun query(session: Long, at: Long): Boolean {
+            if (queries.isNotEmpty() && outstanding.size >= backupSubmissionLimit) return false
             if (outstanding.count { it.lookup.workerKey == workerKey } >= MAX_QUERIES_PER_NAME) return false
             val query = Query(this, session, at)
             try {
@@ -206,6 +207,8 @@ class LocalNameDns internal constructor(
     private val capacityChanged = lock.newCondition()
     private val lookups = linkedMapOf<String, Lookup>()
     private val outstanding = mutableSetOf<Query>()
+    // Leave a worker for a different hostname when the pool can spare one alongside a DNS race.
+    private val backupSubmissionLimit = maxOf(2, workers.corePoolSize - 1)
     private var nextSession = 0L
     // Queries from earlier sessions may have used a different route.
     private var routeSession = 0L

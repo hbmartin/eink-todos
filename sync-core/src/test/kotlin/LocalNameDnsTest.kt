@@ -175,6 +175,42 @@ class LocalNameDnsTest {
         }
     }
 
+    @Test fun backupsForStalledNamesLeaveAWorkerForAnotherName() {
+        val stalledNames = listOf("stuck-mac.local", "stuck-vpn.local")
+        val now = AtomicLong()
+        val started = CountDownLatch(3)
+        val release = CountDownLatch(1)
+        val resolver = { hostname: String ->
+            if (hostname in stalledNames) {
+                started.countDown()
+                release.awaitDespiteCancellation()
+            }
+            listOf(address)
+        }
+        LocalNameDns(resolver, timeoutMs = 250, now = now::get).use { dns ->
+            try {
+                val first = dns.session()
+                stalledNames.forEach { hostname ->
+                    val failure = assertFailsWith<UnknownHostException> { first.lookup(hostname) }
+                    assertIs<TimeoutException>(failure.cause)
+                }
+
+                now.set(SECONDS.toNanos(4))
+                val redial = dns.session()
+                stalledNames.forEach { hostname ->
+                    val failure = assertFailsWith<UnknownHostException> { redial.lookup(hostname) }
+                    assertIs<TimeoutException>(failure.cause)
+                }
+
+                // Two originals and one backup are still running when the third name resolves.
+                assertTrue(started.await(2, SECONDS))
+                assertEquals(listOf(address), redial.lookup("healthy-mac.local"))
+            } finally {
+                release.countDown()
+            }
+        }
+    }
+
     @Test fun aDialWaitsForOneOfTwoCancelledNativeQueriesToReturn() {
         val now = AtomicLong()
         val calls = AtomicInteger()
