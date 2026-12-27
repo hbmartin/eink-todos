@@ -25,6 +25,8 @@ import org.automerge.ObjectId
 import org.automerge.ObjectType
 import org.automerge.repo.Repo
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotSame
+import org.junit.Assert.assertSame
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -177,20 +179,38 @@ class LaunchTest {
         }
     }
 
+    private fun networkWithId(id: Int): Network {
+        val parcel = Parcel.obtain()
+        return try {
+            parcel.writeInt(id)
+            parcel.setDataPosition(0)
+            Network.CREATOR.createFromParcel(parcel)
+        } finally {
+            parcel.recycle()
+        }
+    }
+
+    @Test fun localDnsIsReusedUntilTheDefaultNetworkChanges() {
+        var active = networkWithId(51)
+        val dns = NetworkLocalDns { active }
+        val first = dns.current()
+        active = networkWithId(51)
+        assertSame(first, dns.current())
+        active = networkWithId(52)
+        val second = dns.current()
+        try {
+            assertNotSame(first, second)
+            assertSame(second, dns.current())
+        } finally {
+            second.close()
+        }
+    }
+
     @Test fun lostNetworkRemovesItsPublishedAddress() {
         // Supply real NSD event types in the two network callback orders.
         fun info(id: Int) = NsdServiceInfo().apply {
             serviceName = "Studio"
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                val parcel = Parcel.obtain()
-                try {
-                    parcel.writeInt(id)
-                    parcel.setDataPosition(0)
-                    network = Network.CREATOR.createFromParcel(parcel)
-                } finally {
-                    parcel.recycle()
-                }
-            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) network = networkWithId(id)
         }
         val queue = macResolutionQueue()
         val old = info(1)

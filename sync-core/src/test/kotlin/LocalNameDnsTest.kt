@@ -11,6 +11,7 @@ import java.util.concurrent.TimeUnit.MILLISECONDS
 import java.util.concurrent.TimeUnit.SECONDS
 import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -30,7 +31,7 @@ class LocalNameDnsTest {
                 return listOf(address)
             }
         }
-        val dns = LocalNameDns(resolver, timeoutMs = 5_000)
+        val dns = LocalNameDns(resolver::lookup, timeoutMs = 5_000)
         try {
             val active = (1..4).map { callers.submit<List<InetAddress>> { dns.lookup("mac-$it.local") } }
             assertTrue(started.await(2, SECONDS))
@@ -46,9 +47,10 @@ class LocalNameDnsTest {
         }
     }
 
-    @Test fun retryConsumesASlowResultWithoutStartingAnotherLookup() {
+    @Test fun retriesReuseASlowResultAndRefreshItAfterTheReuseWindow() {
         val calls = AtomicInteger()
         val release = CountDownLatch(1)
+        val now = AtomicLong()
         val resolver = object : Dns {
             override fun lookup(hostname: String): List<InetAddress> {
                 calls.incrementAndGet()
@@ -56,12 +58,14 @@ class LocalNameDnsTest {
                 return listOf(address)
             }
         }
-        val dns = LocalNameDns(resolver, timeoutMs = 500)
+        val dns = LocalNameDns(resolver::lookup, timeoutMs = 500, now = now::get)
         try {
             assertFailsWith<UnknownHostException> { dns.lookup("slow-mac.local") }
             release.countDown()
             assertEquals(listOf(address), dns.lookup("SLOW-MAC.local"))
+            assertEquals(listOf(address), dns.lookup("slow-mac.local"))
             assertEquals(1, calls.get())
+            now.set(SECONDS.toNanos(3))
             assertEquals(listOf(address), dns.lookup("slow-mac.local"))
             assertEquals(2, calls.get())
         } finally {
@@ -89,7 +93,7 @@ class LocalNameDnsTest {
             }
         }
         try {
-            LocalNameDns(resolver, timeoutMs = 500, workers = worker).use { dns ->
+            LocalNameDns(resolver::lookup, timeoutMs = 500, workers = worker).use { dns ->
                 assertFailsWith<UnknownHostException> { dns.lookup("recovering-mac.local") }
                 release.countDown()
                 assertTrue(finished.await(2, SECONDS))

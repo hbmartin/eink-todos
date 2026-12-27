@@ -105,8 +105,8 @@ class DialerTest {
                     return emptyList()
                 }
             }
+            val localDns = LocalNameDns(resolver::lookup, timeoutMs = 1_500)
             try {
-                val localDns = LocalNameDns(resolver, timeoutMs = 1_500)
                 HostDialer(pairing(), { listOf(name, ip) }, prefer = { it == name }, localDns = localDns) { event, _ ->
                     events.offer(event)
                 }.use { dialer ->
@@ -122,6 +122,7 @@ class DialerTest {
                 }
             } finally {
                 release.countDown()
+                localDns.close()
             }
         }
     }
@@ -139,45 +140,73 @@ class DialerTest {
         }
     }
 
-    @Test fun newDialerResolvesAgainWhilePreviousLookupIsBlocked() {
+    @Test fun reconnectsOnTheSameNetworkReuseThePendingLookup() {
         server().use { mac ->
             mac.enqueue(syncUpgrade())
             val name = endpoint("moving-mac.local:${mac.port}")
             val calls = AtomicInteger()
             val started = CountDownLatch(1)
             val release = CountDownLatch(1)
-            val resolver = object : Dns {
-                override fun lookup(hostname: String): List<InetAddress> {
-                    if (calls.incrementAndGet() == 1) {
-                        started.countDown()
-                        while (release.count > 0) {
-                            try {
-                                release.await()
-                            } catch (_: InterruptedException) {
-                            }
-                        }
-                        return listOf(InetAddress.getByAddress(byteArrayOf(192.toByte(), 0, 2, 21)))
-                    }
-                    return listOf(InetAddress.getByName("127.0.0.1"))
-                }
+            val dns = LocalNameDns {
+                calls.incrementAndGet()
+                started.countDown()
+                release.await()
+                listOf(InetAddress.getByName("127.0.0.1"))
             }
-            val oldDns = LocalNameDns(resolver)
             val pair = pairing()
             try {
-                HostDialer(pair, { listOf(name) }, localDns = oldDns).use { previous ->
-                    previous.connect()
-                    assertTrue(started.await(2, SECONDS))
+                repeat(6) {
+                    HostDialer(pair, { listOf(name) }, localDns = dns).use { previous ->
+                        previous.connect()
+                        assertTrue(started.await(2, SECONDS))
+                    }
                 }
-                val closed = assertFailsWith<UnknownHostException> { oldDns.lookup(name.host) }
-                assertIs<IllegalStateException>(closed.cause)
-
-                HostDialer(pair, { listOf(name) }, localDns = LocalNameDns(resolver)).use { current ->
-                    current.connect().get(5, SECONDS)
-                    assertNotNull(mac.takeRequest(1, SECONDS))
-                    assertEquals(2, calls.get())
+                HostDialer(pair, { listOf(name) }, localDns = dns).use { current ->
+                    val connection = current.connect()
+                    release.countDown()
+                    connection.get(5, SECONDS)
+                    assertEquals(1, calls.get())
                 }
             } finally {
                 release.countDown()
+                dns.close()
+            }
+        }
+    }
+
+    @Test fun newNetworkResolvesWhileAllPreviousWorkersAreBlocked() {
+        server().use { mac ->
+            mac.enqueue(syncUpgrade())
+            val names = (1..4).map { endpoint("moving-mac-$it.local:${mac.port}") }
+            val started = CountDownLatch(names.size)
+            val release = CountDownLatch(1)
+            val oldDns = LocalNameDns {
+                started.countDown()
+                while (release.count > 0) {
+                    try {
+                        release.await()
+                    } catch (_: InterruptedException) {
+                    }
+                }
+                listOf(InetAddress.getByAddress(byteArrayOf(192.toByte(), 0, 2, 21)))
+            }
+            val pair = pairing()
+            try {
+                HostDialer(pair, { names }, localDns = oldDns).use { previous ->
+                    previous.connect()
+                    assertTrue(started.await(2, SECONDS))
+                }
+                oldDns.close()
+
+                LocalNameDns { listOf(InetAddress.getByName("127.0.0.1")) }.use { freshDns ->
+                    HostDialer(pair, { listOf(names.first()) }, localDns = freshDns).use { current ->
+                        current.connect().get(5, SECONDS)
+                        assertNotNull(mac.takeRequest(1, SECONDS))
+                    }
+                }
+            } finally {
+                release.countDown()
+                oldDns.close()
             }
         }
     }
