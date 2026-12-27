@@ -34,6 +34,7 @@ class Replica internal constructor(private val file: Path, private val checkpoin
 
     private var current: Document? = null
     internal var retryOriginal: (() -> Replica?)? = null
+    internal var beforeNextSave: (() -> Unit)? = null
     private class Replacement(val heads: Set<ChangeHash>, val pending: Int, val drafts: Drafts)
     private var replacement: Replacement? = null
     val needsRecovery get() = checkpoint.needsRecovery
@@ -227,6 +228,10 @@ class Replica internal constructor(private val file: Path, private val checkpoin
     }
 
     private fun persist(doc: Document, next: LocalState) {
+        // A failed cancellation may leave old consent visible on disk. Never
+        // commit newer changes until a restart can no longer reuse it.
+        beforeNextSave?.invoke()
+        beforeNextSave = null
         try {
             checkpoint.write { output ->
                 output.writeInt(1)

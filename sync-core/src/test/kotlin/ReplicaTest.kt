@@ -107,9 +107,15 @@ class ReplicaTest {
                 } else file
                 Checkpoint(marker).write { it.writeLong(1); it.writeLong(2) }
                 val location = ReplicaLocation(file) { throw java.io.IOException("Failed directory sync") }
-                location.open(false, ::Replica).use {
-                    assertEquals("Unsent", it.state.drafts.waiting.single().title)
-                    assertEquals(1, it.state.pending)
+                location.open(false, ::Replica).use { local ->
+                    assertEquals("Unsent", local.state.drafts.waiting.single().title)
+                    assertEquals(1, local.state.pending)
+                    val next = TodoItem("", work, "Wait until cancellation is durable")
+                    val edit = local.edit(next)
+                    repeat(2) {
+                        assertFailsWith<java.io.IOException> { local.save(edit, next) }
+                        assertEquals(1, local.state.pending)
+                    }
                 }
                 assertTrue(Files.notExists(marker))
                 assertEquals(active, ReplicaLocation(file).current())
@@ -191,6 +197,133 @@ class ReplicaTest {
                         }
                     }
                     saved.forEach { (path, bytes) -> assertContentEquals(bytes, Files.readAllBytes(path)) }
+                }
+            }
+        } finally {
+            remote.free()
+            directory.toFile().deleteRecursively()
+        }
+    }
+
+    @Test fun repairedEmptyDownloadRecoversTheOriginalAtFirstMergeAndRestart() {
+        val directory = Files.createTempDirectory("repaired-download")
+        val remote = seed()
+        try {
+            Repo.load().use { repo ->
+                val status = SyncStatus(repo.create().get().url)
+                for (restart in listOf(false, true)) {
+                    val folder = Files.createDirectory(directory.resolve("case-$restart"))
+                    val file = folder.resolve("local")
+                    Replica(file).use { local ->
+                        local.merge(remote, status)
+                        val item = TodoItem("", work, "Offline $restart")
+                        local.save(local.edit(item), item)
+                    }
+                    val marker = folder.resolve("local.download")
+                    Files.write(marker, byteArrayOf(0))
+                    val fresh = ReplicaLocation(file).open(true, ::Replica)
+                    writeSelector(marker, UUID.randomUUID())
+                    if (restart) fresh.close() else fresh.use { it.merge(remote, status) }
+                    ReplicaLocation(file).open(false, ::Replica).use {
+                        assertEquals("Offline $restart", it.state.drafts.waiting.single().title)
+                        assertEquals(1, it.state.pending)
+                    }
+                }
+            }
+        } finally {
+            remote.free()
+            directory.toFile().deleteRecursively()
+        }
+    }
+
+    private fun writeSelector(file: java.nio.file.Path, id: UUID) = Checkpoint(file).write {
+        it.writeLong(id.mostSignificantBits)
+        it.writeLong(id.leastSignificantBits)
+    }
+
+    @Test fun unreadableRecoveryPreservesTheSelectionUntilTheNewSnapshotHasSaved() {
+        val directory = Files.createTempDirectory("preserve-current")
+        val file = directory.resolve("local")
+        val remote = seed()
+        try {
+            Repo.load().use { repo ->
+                val status = SyncStatus(repo.create().get().url)
+                val id = UUID.randomUUID()
+                val chosen = directory.resolve("local.copy-$id")
+                Replica(chosen).use { local ->
+                    local.merge(remote, status)
+                    val item = TodoItem("", work, "Keep selected edit")
+                    local.save(local.edit(item), item)
+                }
+                val selection = directory.resolve("local.current")
+                writeSelector(selection, id)
+                val before = Files.readAllBytes(selection)
+                val broken = directory.resolve("local.recovery")
+                Files.write(broken, byteArrayOf(1))
+                ReplicaLocation(file).open(true, ::Replica).use {
+                    assertContentEquals(before, Files.readAllBytes(selection))
+                    assertContentEquals(byteArrayOf(1), Files.readAllBytes(broken))
+                }
+                val blocked = ReplicaLocation(file) {
+                    if (it == directory.resolve("local.repairs")) throw java.io.IOException("Unsynced repair")
+                }
+                blocked.open(false, ::Replica).use { pending ->
+                    assertFailsWith<java.io.IOException> { pending.merge(remote, status) }
+                    assertFalse(pending.state.initialized)
+                }
+                assertContentEquals(before, Files.readAllBytes(selection))
+                ReplicaLocation(file).open(false, ::Replica).use {
+                    it.merge(remote, status)
+                    assertEquals("Keep selected edit", it.state.drafts.waiting.single().title)
+                }
+                // The filename still identifies the finished repair if its
+                // contents are damaged before promotion.
+                val repair = directory.resolve("local.repairs").toFile().listFiles()!!.single {
+                    it.name.startsWith("local.repair-")
+                }
+                repair.writeBytes(byteArrayOf(0))
+                val interrupted = ReplicaLocation(file) { throw java.io.IOException("Interrupted promotion") }
+                assertFailsWith<java.io.IOException> { interrupted.open(false, ::Replica) }
+                assertTrue(repair.exists())
+                ReplicaLocation(file).open(false, ::Replica).use { assertEquals(1, it.state.pending) }
+                assertFalse(repair.exists())
+                val preserved = directory.toFile().listFiles()!!.single { it.name.startsWith("local.recovery.unreadable-") }
+                assertContentEquals(byteArrayOf(1), preserved.readBytes())
+            }
+        } finally {
+            remote.free()
+            directory.toFile().deleteRecursively()
+        }
+    }
+
+    @Test fun repairedFinishedRecoveryWinsOverTheOlderSelectedCheckpoint() {
+        val directory = Files.createTempDirectory("finished-recovery")
+        val file = directory.resolve("local")
+        val remote = seed()
+        try {
+            Repo.load().use { repo ->
+                val status = SyncStatus(repo.create().get().url)
+                val old = UUID.randomUUID()
+                val newer = UUID.randomUUID()
+                writeSelector(directory.resolve("local.current"), old)
+                for (id in listOf(old, newer)) {
+                    Replica(directory.resolve("local.copy-$id")).use { local ->
+                        local.merge(remote, status)
+                        val item = TodoItem("", work, id.toString())
+                        local.save(local.edit(item), item)
+                    }
+                }
+                val marker = directory.resolve("local.recovery")
+                Files.write(marker, byteArrayOf(1))
+                ReplicaLocation(file).open(true, ::Replica).use {
+                    assertContentEquals(byteArrayOf(1), Files.readAllBytes(marker))
+                    writeSelector(marker, newer)
+                    it.merge(remote, status)
+                    assertEquals(newer.toString(), it.state.drafts.waiting.single().title)
+                }
+                ReplicaLocation(file).open(false, ::Replica).use {
+                    assertEquals(newer.toString(), it.state.drafts.waiting.single().title)
+                    assertEquals(1, it.state.pending)
                 }
             }
         } finally {

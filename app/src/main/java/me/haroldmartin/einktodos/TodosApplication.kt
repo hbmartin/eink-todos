@@ -112,6 +112,7 @@ internal enum class NetworkMode { OFF, DISCOVER, SYNC }
 
 internal fun ScreenState.networkMode(active: Boolean) = when {
     !active || isAccessMissing -> NetworkMode.OFF
+    hasRenewalTarget -> NetworkMode.DISCOVER
     isPaired && startupBlock != null -> NetworkMode.OFF
     !isPaired || isStopped || isSaveBlocked -> NetworkMode.DISCOVER
     else -> NetworkMode.SYNC
@@ -214,6 +215,7 @@ internal class TodoRepository(
     }.getOrElse {
         val document = files.recoveryDocument()
         update { copy(startupBlock = StartupBlock.READ, recoveryDocument = document) }
+        if (isForeground && state.value.hasRenewalTarget) reconnect()
         false
     }
 
