@@ -73,6 +73,7 @@ internal data class Removal(val todo: TodoItem, val actionId: String, val isUndo
 internal data class ScreenState(
     val isReady: Boolean = false,
     val startupBlock: StartupBlock? = null,
+    val recoveryDocument: String? = null,
     val isPaired: Boolean = false,
     val pairingRevision: Int = 0,
     val isPairing: Boolean = false,
@@ -90,7 +91,8 @@ internal data class ScreenState(
     val removing: List<Removal> = emptyList(),
 ) {
     val isSaveBlocked get() = pause != null
-    val isPairingAllowed get() = isReady && startupBlock == null && !isSaveBlocked
+    val hasRenewalTarget get() = startupBlock == StartupBlock.READ && recoveryDocument != null
+    val isPairingAllowed get() = isReady && (startupBlock == null || hasRenewalTarget) && !isSaveBlocked
     val problem get() = (listOfNotNull(message) + failures.values).distinct().joinToString("\n").ifEmpty { null }
     val isStopped get() = event in setOf(HostEvent.REVOKED, HostEvent.UPDATE_MAC, HostEvent.REJECTED)
     val items get() = local.snapshot.items.filter { todo -> local.snapshot.lists.any { it.id == todo.listId } }
@@ -164,7 +166,6 @@ internal class TodoRepository(
     private val work by lazy { WorkManager.getInstance(app) }
     private val alerts = Alerts(app)
     private var pairing: Pairing? = null
-    private var unreadableDocument: String? = null
     private var replica: Replica? = null
     private var journal: ActionJournal? = null
     private var uncertainUndo: PendingAction? = null
@@ -202,22 +203,23 @@ internal class TodoRepository(
     }
 
     // A read failure is never evidence of an unpaired device.
-    private fun restorePairing(fresh: Boolean = false, restoreDocument: Boolean = false): Boolean = runCatching {
+    private fun restorePairing(fresh: Boolean = false, recovery: StartupBlock? = null): Boolean = runCatching {
         val saved = files.store.read()
         if (saved == null) {
             cleanUnpaired(fresh)
         } else {
-            open(saved, restoreDocument)
+            open(saved, recovery)
             false
         }
     }.getOrElse {
-        update { copy(startupBlock = StartupBlock.READ) }
+        val document = files.recoveryDocument()
+        update { copy(startupBlock = StartupBlock.READ, recoveryDocument = document) }
         false
     }
 
     private fun cleanUnpaired(fresh: Boolean = false): Boolean {
         val isCleaned = runCatching { files.cleanUnpaired(fresh) }.isSuccess
-        update { copy(startupBlock = if (isCleaned) null else StartupBlock.CLEANUP) }
+        update { copy(startupBlock = if (isCleaned) null else StartupBlock.CLEANUP, recoveryDocument = null) }
         return isCleaned
     }
 
@@ -231,9 +233,9 @@ internal class TodoRepository(
         }
     }
 
-    fun restoreFromMac() {
+    fun restoreFromMac(block: StartupBlock = StartupBlock.DOCUMENT) {
         scope.launch {
-            if (state.value.startupBlock == StartupBlock.DOCUMENT) restorePairing(restoreDocument = true)
+            if (state.value.startupBlock == block) restorePairing(recovery = block)
         }
     }
 
@@ -251,20 +253,19 @@ internal class TodoRepository(
         return loaded
     }
 
-    private fun open(pair: Pairing, restoreDocument: Boolean = false) {
-        val isConfirmed = restoreDocument && unreadableDocument == pair.document.toString()
-        val local = runCatching { files.open(pair, isConfirmed) }.getOrElse { failure ->
+    private fun open(pair: Pairing, recovery: StartupBlock? = null) {
+        val confirmed = recovery?.takeIf { state.value.recoveryDocument == pair.document.toString() }
+        val local = runCatching { files.open(pair, confirmed) }.getOrElse { failure ->
             val isInvalid = failure is InvalidCheckpointException
-            unreadableDocument = if (isInvalid) pair.document.toString() else null
             update {
                 copy(
                     startupBlock = if (isInvalid) StartupBlock.DOCUMENT else StartupBlock.STORAGE,
-                    message = if (restoreDocument) "Could not restore. Check device storage and retry." else null,
+                    recoveryDocument = pair.document.toString(),
+                    message = recovery?.let { "Could not restore. Check device storage and retry." },
                 )
             }
             return
         }
-        unreadableDocument = null
         activate(pair, local)
     }
 
@@ -280,6 +281,7 @@ internal class TodoRepository(
             copy(
                 isPaired = true,
                 startupBlock = null,
+                recoveryDocument = null,
                 pairingRevision = pairingRevision + 1,
                 local = local.state,
                 vpn = preferences.getString("vpn", "").orEmpty(),
@@ -455,7 +457,8 @@ internal class TodoRepository(
             if (!preparePairing()) return@launch
             update { copy(isPairing = true, message = null) }
             runCatching {
-                val pair = files.enroll(address, pin, pairing)
+                val expected = pairing?.document?.toString() ?: state.value.recoveryDocument
+                val pair = files.enroll(address, pin, expected)
                 val live = replica
                 if (live == null) open(pair) else activate(pair, live)
             }.onFailure {
@@ -469,8 +472,9 @@ internal class TodoRepository(
     private fun preparePairing(): Boolean {
         val current = state.value
         val isAllowed = current.isPairingAllowed && !current.isPairing && app.networkAllowed()
-        if (!isAllowed || (pairing == null && !restorePairing(fresh = true))) return false
-        val problem = files.pairingProblem(replica)
+        val isRenewal = pairing != null || current.hasRenewalTarget
+        if (!isAllowed || (!isRenewal && !restorePairing(fresh = true))) return false
+        val problem = files.pairingProblem(replica, current.recoveryDocument)
         if (problem != null) {
             if (replica?.needsRecovery == true) pauseForRecovery()
             update { copy(message = problem) }
@@ -494,7 +498,6 @@ internal class TodoRepository(
             replica?.close()
             replica = null
             pairing = null
-            unreadableDocument = null
             // An interrupted unpair also runs this cleanup on unpaired startup.
             cleanUnpaired()
             mutable.value = ScreenState(

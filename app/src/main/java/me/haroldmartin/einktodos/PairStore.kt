@@ -26,10 +26,12 @@ internal class PairStore(
     private val file = AtomicFile(File(context.noBackupFilesDir, "pairing"))
     private val keyStore by lazy { KeyStore.getInstance(KEYSTORE).apply { load(null) } }
 
-    private fun key(): SecretKey {
+    private fun key(allowCreation: Boolean = false): SecretKey {
         val existing = keyStore.getKey(ALIAS, null)
         if (existing is SecretKey) return existing
-        check(existing == null && isAbsent())
+        // Reads never create keys. Only enrollment can replace a missing key
+        // while the old encrypted credential is still present.
+        check(allowCreation && existing == null && !keyStore.containsAlias(ALIAS))
         val purposes = KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
         val spec = KeyGenParameterSpec.Builder(ALIAS, purposes)
             .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
@@ -53,9 +55,10 @@ internal class PairStore(
     }
 
     // A key can still be listed after Android stops allowing encryption or decryption.
-    fun verifyKey() {
+    fun verifyKey(renewing: Boolean) {
         val probe = "todos-sync".encodeToByteArray()
-        check(decrypt(encrypt(probe)).contentEquals(probe))
+        val candidate = key(allowCreation = renewing || isAbsent())
+        check(decrypt(encrypt(probe, candidate)).contentEquals(probe))
     }
 
     private fun decrypt(bytes: ByteArray): ByteArray {
@@ -64,14 +67,14 @@ internal class PairStore(
         return cipher.doFinal(bytes, IV_SIZE, bytes.size - IV_SIZE)
     }
 
-    private fun encrypt(bytes: ByteArray): ByteArray {
+    private fun encrypt(bytes: ByteArray, key: SecretKey): ByteArray {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.ENCRYPT_MODE, key())
+        cipher.init(Cipher.ENCRYPT_MODE, key)
         return cipher.iv + cipher.doFinal(bytes)
     }
 
     fun write(pair: Pairing) {
-        val encrypted = encrypt(pair.link.encodeToByteArray())
+        val encrypted = encrypt(pair.link.encodeToByteArray(), key(allowCreation = isAbsent()))
         val stream = file.startWrite()
         try {
             stream.write(encrypted)

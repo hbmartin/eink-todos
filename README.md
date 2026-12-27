@@ -14,9 +14,16 @@ If discovery fails, check local network permission and try a typed address. If a
 
 Android checks the pairing key before sending a PIN. **Pair again** also saves the open document, including unsent edits. If either check fails, the app tells you the PIN was not sent. You can reenter it after resolving the problem if the Mac still shows it as valid.
 
-If you see **Finish unpairing**, check storage and tap **Retry**. Android removes the remaining action files before you can enter a new PIN. If you see **Could not open local data**, **Retry** reads the saved pairing again and preserves its files. If you cannot recover it, choose **Unpair** and confirm to start a new pairing. This discards pending actions and their private recovery copies. Saved edits stay on the device.
+If you see **Finish unpairing**, check storage and tap **Retry**. Android removes the remaining action files before you can enter a new PIN.
 
-If you see **Could not open saved todos**, check memory and storage and tap **Retry** first. If Android detects damaged data, you can choose **Restore from Mac** and confirm. Android keeps a private copy, retains your pairing and waits for the Mac to send the lists. Pending actions can then be applied or reviewed. Edits that only existed in the unreadable file may be lost. **Unpair** is also available and requires confirmation. It discards pending actions and leaves the document file on the device.
+If you see **Could not open local data**, try **Retry** first. If Android lost the pairing key, **Pair again** can replace it using a new PIN for the same Mac document. After a restart, this option is available when the saved action journal identifies the document. Pairing again keeps pending actions. Confirming **Unpair** discards those actions and their recovery copies.
+
+If you see **Could not open saved todos**, check memory and storage and tap **Retry**. If opening the file keeps failing, there are two recovery paths.
+
+- **Restore from Mac** archives a file that Android recognizes as damaged.
+- **Download another copy** leaves the original file untouched when Android cannot determine why it won't open. Android tries the original once more before switching to a separate copy.
+
+Both choices require confirmation, keep the pairing and wait for the Mac to send the lists before applying or reviewing pending actions. Edits saved only in the original file may be unavailable in the new copy. Android keeps using the selected copy after a restart or pairing again with the same document.
 
 If you opened a reminder or widget while waiting for the lists, you can check connection status and use **Settings**. The app opens the todo when it becomes available.
 

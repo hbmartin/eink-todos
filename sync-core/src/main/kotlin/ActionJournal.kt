@@ -320,6 +320,13 @@ class ActionJournal(
         private const val ARCHIVE = "actions.archive-"
         private const val TEMP = "actions.recovery-"
 
+        /** Read only. A new PIN exchange still has to return this same document before renewal. */
+        fun recoveryDocument(file: Path, pairing: String): String? {
+            val records = ActionRecords(null, pairing)
+            records.read(file)
+            return records.recoveryDocument
+        }
+
         /** Can also run on startup after an interrupted unpair. No document files are touched. */
         fun forget(file: Path) {
             Files.deleteIfExists(file)

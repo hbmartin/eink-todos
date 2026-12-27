@@ -395,6 +395,66 @@ class NavigationTest {
         }
     }
 
+    @Test fun persistentReadFailureCanUseASeparateCopyWithoutUnpairing() {
+        phone.interruptSave("Bread")
+        assertTrue(runBlocking { phone.repository.complete(call.id, true) })
+        phone.kill()
+        phone.isCheckpointBroken = false
+        val file = phone.directory.resolve("local")
+        val original = file.readBytes()
+        val journal = phone.actions.readBytes()
+        phone.isOriginalUnreadable = true
+        phone.start()
+        phone.target.startActivity(intent())
+        awaitText("Could not open saved todos")
+        assertTrue(isShown("Download another copy"))
+        click("Retry")
+        phone.awaitStorage()
+        click("Download another copy")
+        click("Cancel")
+        assertTrue(original.contentEquals(file.readBytes()) && journal.contentEquals(phone.actions.readBytes()))
+        click("Download another copy")
+        click("Confirm download")
+        phone.await { it.isPaired }
+        assertTrue(!phone.state.local.initialized)
+        assertTrue(original.contentEquals(file.readBytes()) && journal.contentEquals(phone.actions.readBytes()))
+        phone.start()
+        assertTrue(phone.state.isPaired && !phone.state.local.initialized)
+        phone.sync()
+        phone.start()
+        assertTrue(phone.state.items.single { it.id == call.id }.completed)
+        assertEquals(1, phone.state.local.pending)
+        phone.repository.unpair()
+        phone.await { !it.isPaired }
+        phone.pair()
+        assertTrue(phone.state.items.single { it.id == call.id }.completed)
+        assertTrue(original.contentEquals(file.readBytes()))
+    }
+
+    @Test fun keyLossOffersPairAgainWithoutDiscardingTheJournal() {
+        phone.repository.remove(call)
+        phone.await { it.removing.isNotEmpty() }
+        phone.kill()
+        phone.loseKey()
+        val journal = phone.actions.readBytes()
+        phone.start()
+        phone.target.startActivity(intent())
+        awaitText("Could not open local data")
+        assertTrue(isShown("Pair again"))
+        click("Pair again")
+        awaitText("Pair with your Mac")
+        back()
+        awaitText("Could not open local data")
+        assertTrue(journal.contentEquals(phone.actions.readBytes()))
+        click("Pair again")
+        field(0).performTextReplacement("test.invalid")
+        field(1).performTextReplacement("012345")
+        click("Pair device")
+        phone.await { it.isPaired }
+        assertEquals(call.id, phone.state.removing.single().todo.id)
+        assertEquals(1, phone.pinAttempts)
+    }
+
     @Test fun unreadableDocumentAllowsConfirmedUnpairEvenAfterRestoreFails() {
         phone.kill()
         val local = phone.directory.resolve("local")
