@@ -172,8 +172,12 @@ class LocalNameDns internal constructor(
             queries.clear()
         }
 
-        fun needsQuery(session: Long, at: Long) =
-            completed?.let { it.session < routeSession } ?: shouldRetry(session, at)
+        fun needsQuery(session: Long, at: Long): Boolean {
+            completed?.let { return it.session < routeSession }
+            // An unused earlier answer may come from another route even if the pending query is recent.
+            val hasOnlyEarlierQueries = latest?.let { it.session < routeSession } == true
+            return earlier?.isUsed == false && hasOnlyEarlierQueries || shouldRetry(session, at)
+        }
 
         private fun shouldRetry(session: Long, at: Long) = latest?.let {
             it.session < session && at - it.submittedAt >= MILLISECONDS.toNanos(timeoutMs)

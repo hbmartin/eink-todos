@@ -344,6 +344,27 @@ class LocalNameDnsTest {
         }
     }
 
+    @Test fun aVpnDialSendsItsOwnQueryWhenARecentQueryIsPendingBesideAnUnusedAnswer() {
+        val caller = Executors.newSingleThreadExecutor()
+        lateinit var route: RouteChange
+        route = RouteChange {
+            if (route.calls.get() == 2) route.later.await()
+            listOf(address)
+        }
+        route.use {
+            try {
+                // A reconnect replaces this dial before its own query can time out.
+                caller.submit { runCatching { route.dial() } }
+                assertTrue(route.laterStarted.await(2, SECONDS))
+                route.answerEarlierQuery()
+                assertEquals(listOf(address), route.dial())
+                assertEquals(3, route.calls.get())
+            } finally {
+                caller.shutdownNow()
+            }
+        }
+    }
+
     @Test fun aLaterQueryDoesNotExtendTheEarlierQueriesDeadline() {
         val now = AtomicLong()
         val calls = AtomicInteger()
