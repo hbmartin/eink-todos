@@ -117,8 +117,8 @@ class ReplicaTest {
                         assertEquals(1, local.state.pending)
                     }
                 }
-                assertTrue(Files.notExists(marker))
                 assertEquals(active, ReplicaLocation(file).current())
+                assertTrue(Files.notExists(marker))
             }
         } finally {
             remote.free()
@@ -281,16 +281,112 @@ class ReplicaTest {
         val previous = Files.readAllBytes(recovery)
         val interrupted = ReplicaLocation(file) { throw java.io.IOException("Interrupted removal") }
         interrupted.open(false, ::Replica).use { assertEquals(1, it.state.pending) }
-        assertContentEquals(before, Files.readAllBytes(download))
+        assertContentEquals(before + "cancelled".encodeToByteArray(), Files.readAllBytes(download))
         // Simulate the unsynced unlink being lost on restart.
         Files.write(recovery, previous)
         ReplicaLocation(file).open(false, ::Replica).use { assertEquals(1, it.state.pending) }
         assertTrue(Files.notExists(download) && Files.notExists(recovery))
-        // A prior build may already have canceled the requests out of order.
-        Files.write(recovery, previous)
-        Files.write(download, before + "cancelled".encodeToByteArray())
+    }
+
+    @Test fun interruptedRepairRemovalRevokesTheRemainingRequests() = withRecovery { dir, remote, status ->
+        val file = dir.resolve("local")
+        Replica(file).use { it.seedOfflineEdit(remote, status) }
+        val repairs = dir.resolve("local.repairs")
+        val id = UUID.randomUUID()
+        val repair = repairs.resolve("local.repair-$id")
+        writeSelector(repair, id)
+        val requests = listOf(dir.resolve("local.recovery"), dir.resolve("local.download"))
+        requests.forEach { writeSelector(it, UUID.randomUUID()) }
+        val originalRequests = requests.map(Files::readAllBytes)
+        val interrupted = ReplicaLocation(file) {
+            if (it == repairs) throw java.io.IOException("Interrupted repair removal")
+        }
+        interrupted.open(false, ::Replica).use { assertEquals(1, it.state.pending) }
+        assertTrue(Files.notExists(repair))
+        requests.zip(originalRequests).forEach { (request, original) ->
+            assertContentEquals(original + "cancelled".encodeToByteArray(), Files.readAllBytes(request))
+        }
+        val failure = assertFailsWith<java.io.IOException> {
+            ReplicaLocation(file).open(false) {
+                assertEquals(file, it)
+                throw java.io.IOException("Original needs fresh consent")
+            }
+        }
+        assertEquals("Original needs fresh consent", failure.message)
+    }
+
+    @Test fun restartConfirmsRecoveryRemovalBeforeDeletingDownloadEvidence() = withRecovery { dir, remote, status ->
+        val file = dir.resolve("local")
+        Replica(file).use { it.seedOfflineEdit(remote, status) }
+        val download = dir.resolve("local.download")
+        val recovery = dir.resolve("local.recovery")
+        val cancelled = "cancelled".encodeToByteArray()
+        for (alreadyCancelled in listOf(false, true)) {
+            writeSelector(download, UUID.randomUUID())
+            writeSelector(recovery, UUID.randomUUID())
+            val before = Files.readAllBytes(download)
+            val previous = Files.readAllBytes(recovery)
+            if (alreadyCancelled) download.toFile().appendBytes(cancelled)
+            Files.delete(recovery) // The previous process stopped before syncing this unlink.
+            var syncAttempts = 0
+            val interrupted = ReplicaLocation(file) {
+                assertEquals(dir, it)
+                syncAttempts++
+                assertTrue(Files.exists(download))
+                throw java.io.IOException("Recovery removal still uncertain")
+            }
+            interrupted.open(false, ::Replica).use { assertEquals(1, it.state.pending) }
+            assertEquals(1, syncAttempts)
+            assertContentEquals(before + cancelled, Files.readAllBytes(download))
+            Files.write(recovery, previous)
+            ReplicaLocation(file).open(false, ::Replica).use { assertEquals(1, it.state.pending) }
+            assertTrue(Files.notExists(download) && Files.notExists(recovery))
+        }
+    }
+
+    @Test fun failedFinalCleanupSyncCannotReviveDownloadConsent() = withRecovery { dir, remote, status ->
+        val file = dir.resolve("local")
+        Replica(file).use { it.seedOfflineEdit(remote, status) }
+        val download = dir.resolve("local.download")
+        writeSelector(download, UUID.randomUUID())
+        val before = Files.readAllBytes(download)
+        val inode = Files.createLink(dir.resolve("original-download"), download)
+        val interrupted = ReplicaLocation(file) {
+            if (Files.notExists(download)) throw java.io.IOException("Interrupted download removal")
+        }
+        interrupted.open(false, ::Replica).use { assertEquals(1, it.state.pending) }
+        assertTrue(Files.notExists(download))
+        assertContentEquals(before + "cancelled".encodeToByteArray(), Files.readAllBytes(inode))
+        // Simulate the name reappearing after the interrupted unlink.
+        Files.createLink(download, inode)
+        val failure = assertFailsWith<java.io.IOException> {
+            ReplicaLocation(file).open(false) {
+                assertEquals(file, it)
+                throw java.io.IOException("Original needs fresh consent")
+            }
+        }
+        assertEquals("Original needs fresh consent", failure.message)
+    }
+
+    @Test fun damagedEmptyRepairMarkersCannotBlockStartupOrAuthorizeDownload() = withRecovery { dir, remote, status ->
+        val file = dir.resolve("local")
+        Replica(file).use { it.seedOfflineEdit(remote, status) }
+        val repairs = Files.createDirectory(dir.resolve("local.repairs"))
+        val marker = repairs.resolve("local.repair-${UUID.randomUUID()}")
+        val otherId = UUID.randomUUID()
+        for (broken in listOf(byteArrayOf(1), ByteArray(17))) {
+            Files.write(marker, broken)
+            ReplicaLocation(file).open(false, ::Replica).use { assertEquals(1, it.state.pending) }
+        }
+        writeSelector(marker, otherId)
         ReplicaLocation(file).open(false, ::Replica).use { assertEquals(1, it.state.pending) }
-        assertTrue(Files.notExists(download) && Files.notExists(recovery))
+        val failure = assertFailsWith<java.io.IOException> {
+            ReplicaLocation(file).open(false) {
+                assertEquals(file, it)
+                throw java.io.IOException("Original needs fresh consent")
+            }
+        }
+        assertEquals("Original needs fresh consent", failure.message)
     }
 
     @Test fun damagedRepairMarkerAtFirstMergeCannotOrphanLaterEdits() = withRecovery { dir, remote, status ->
@@ -351,17 +447,23 @@ class ReplicaTest {
         Replica(file).use { it.seedOfflineEdit(remote, status) }
         for (name in listOf("local.download", "local.recovery")) {
             val marker = dir.resolve(name)
-            for (length in 1..9) {
+            for (length in 1.."cancelled".length) {
                 writeSelector(marker, UUID.randomUUID())
-                val tail = if (length == 9) ByteArray(9) else "cancelled".take(length).encodeToByteArray()
-                marker.toFile().appendBytes(tail)
+                marker.toFile().appendText("cancelled".take(length))
                 ReplicaLocation(file).open(false, ::Replica).use { assertEquals(1, it.state.pending) }
                 assertTrue(Files.notExists(marker))
+            }
+            for (suffix in listOf(byteArrayOf(0), ByteArray(9), "cancX".encodeToByteArray(), "cancelled!".encodeToByteArray())) {
+                writeSelector(marker, UUID.randomUUID())
+                marker.toFile().appendBytes(suffix)
+                val broken = Files.readAllBytes(marker)
+                assertFailsWith<java.io.IOException> { ReplicaLocation(file).open(false, ::Replica) }
+                assertContentEquals(broken, Files.readAllBytes(marker))
             }
             val id = UUID.randomUUID()
             Files.copy(file, dir.resolve("local.copy-$id"))
             writeSelector(marker, id)
-            marker.toFile().appendBytes(byteArrayOf(1))
+            marker.toFile().appendText("cancelled")
             assertFailsWith<java.io.IOException> { ReplicaLocation(file).open(false, ::Replica) }
             Files.delete(marker)
         }
@@ -385,6 +487,41 @@ class ReplicaTest {
         val backup = dir.toFile().listFiles()!!.single { it.name.startsWith("local.repairs.unreadable-") }
         assertEquals(2, backup.listFiles()!!.size)
         ReplicaLocation(file).open(false, ::Replica).use { assertEquals(1, it.state.pending) }
+    }
+
+    @Test fun confirmedDownloadKeepsTheOnlyFinishedRepairAmongEmptyRequests() = withRecovery { dir, remote, status ->
+        val file = dir.resolve("local")
+        Replica(file).use { it.merge(remote, status) }
+        val repairs = Files.createDirectory(dir.resolve("local.repairs"))
+        val id = UUID.randomUUID()
+        val finished = dir.resolve("local.copy-$id")
+        Files.write(repairs.resolve("local.repair-$id"), byteArrayOf(0))
+        Replica(finished).use { it.seedOfflineEdit(remote, status) }
+        repeat(2) {
+            val empty = UUID.randomUUID()
+            writeSelector(repairs.resolve("local.repair-$empty"), empty)
+        }
+        ReplicaLocation(file).open(true, ::Replica).use { assertEquals(1, it.state.pending) }
+        assertEquals(finished, ReplicaLocation(file).current())
+        assertTrue(Files.notExists(repairs))
+    }
+
+    @Test fun confirmationCannotHideFinishedRepairsWhenTheirSelectionIsUncertain() = withRecovery { dir, remote, status ->
+        val file = dir.resolve("local")
+        Replica(file).use { it.merge(remote, status) }
+        val repairs = Files.createDirectory(dir.resolve("local.repairs"))
+        val ids = List(2) { UUID.randomUUID() }
+        val markers = ids.map { id ->
+            Replica(dir.resolve("local.copy-$id")).use { it.seedOfflineEdit(remote, status) }
+            repairs.resolve("local.repair-$id").also { writeSelector(it, id) }
+        }
+        assertFailsWith<java.io.IOException> { ReplicaLocation(file).open(true, ::Replica) }
+        assertTrue(markers.all(Files::exists))
+
+        val unidentifiable = repairs.resolve("local.repair-damaged")
+        Files.move(markers.last(), unidentifiable)
+        assertFailsWith<java.io.IOException> { ReplicaLocation(file).open(true, ::Replica) }
+        assertTrue(Files.exists(markers.first()) && Files.exists(unidentifiable))
     }
 
     @Test fun fullDiskDuringPublicationCanStillOpenTheFinishedRepair() = withRecovery { dir, remote, status ->
