@@ -221,19 +221,21 @@ class LocalNameDnsTest {
         }
     }
 
-    @Test fun aVpnRefreshPreservesAnUnusedLateAnswerAndDiscardsItAfterUse() {
+    @Test fun aVpnDialUsesAnUnusedLateAnswerOnceWhenItsOwnQueryFails() {
         val calls = AtomicInteger()
         val release = CountDownLatch(1)
         val finished = CountDownLatch(1)
         val worker = object : ThreadPoolExecutor(1, 1, 0, SECONDS, LinkedBlockingQueue()) {
             override fun afterExecute(task: Runnable, failure: Throwable?) = finished.countDown()
         }
-        val resolver = { _: String ->
-            if (calls.incrementAndGet() == 1) {
-                release.await()
-                listOf(oldAddress)
-            } else {
-                listOf(address)
+        val resolver = { name: String ->
+            when (calls.incrementAndGet()) {
+                1 -> {
+                    release.await()
+                    listOf(oldAddress)
+                }
+                2 -> throw UnknownHostException(name)
+                else -> listOf(address)
             }
         }
         LocalNameDns(resolver, timeoutMs = 300, workers = worker, now = { 0L }).use { dns ->
@@ -241,16 +243,104 @@ class LocalNameDnsTest {
                 assertFailsWith<UnknownHostException> { dns.lookup("slow-mac.local") }
                 release.countDown()
                 assertTrue(finished.await(2, SECONDS))
-                dns.discardUsedAnswers()
+                dns.routeMayHaveChanged()
                 assertEquals(listOf(oldAddress), dns.lookup("slow-mac.local"))
-                assertEquals(1, calls.get())
-
-                dns.discardUsedAnswers()
-                assertEquals(listOf(address), dns.lookup("slow-mac.local"))
                 assertEquals(2, calls.get())
+
+                dns.routeMayHaveChanged()
+                assertEquals(listOf(address), dns.lookup("slow-mac.local"))
+                assertEquals(3, calls.get())
             } finally {
                 release.countDown()
             }
+        }
+    }
+
+    /** Two queries for one name. The first was sent before the VPN changed route, the second by the current dial. */
+    private inner class RouteChange(second: () -> List<InetAddress>) : AutoCloseable {
+        val calls = AtomicInteger()
+        val earlier = CountDownLatch(1)
+        val laterStarted = CountDownLatch(1)
+        val later = CountDownLatch(1)
+        private val now = AtomicLong()
+        private val earlierFinished = CountDownLatch(1)
+        private val workers = object : ThreadPoolExecutor(2, 2, 0, SECONDS, LinkedBlockingQueue()) {
+            override fun afterExecute(task: Runnable, failure: Throwable?) = earlierFinished.countDown()
+        }
+        private val resolver = { _: String ->
+            if (calls.incrementAndGet() == 1) {
+                earlier.await()
+                listOf(oldAddress)
+            } else {
+                laterStarted.countDown()
+                second()
+            }
+        }
+        val dns = LocalNameDns(resolver, timeoutMs = 500, workers = workers, now = now::get)
+
+        init {
+            assertFailsWith<UnknownHostException> { dns.lookup("moving-mac.local") }
+            now.set(SECONDS.toNanos(4))
+        }
+
+        fun answerEarlierQuery() {
+            earlier.countDown()
+            assertTrue(earlierFinished.await(2, SECONDS))
+        }
+
+        fun dial(): List<InetAddress> {
+            dns.routeMayHaveChanged()
+            return dns.lookup("moving-mac.local")
+        }
+
+        override fun close() {
+            earlier.countDown()
+            later.countDown()
+            dns.close()
+        }
+    }
+
+    @Test fun aVpnDialPrefersItsOwnAnswerOverAnUnusedOneFromAnEarlierRoute() {
+        RouteChange { listOf(address) }.use { route ->
+            route.answerEarlierQuery()
+            assertEquals(listOf(address), route.dial())
+            assertEquals(2, route.calls.get())
+        }
+    }
+
+    @Test fun aVpnDialWaitsForItsOwnQueryWhenAnEarlierOneAnswersFirst() {
+        val caller = Executors.newSingleThreadExecutor()
+        lateinit var route: RouteChange
+        route = RouteChange {
+            route.later.await()
+            listOf(address)
+        }
+        route.use {
+            try {
+                val answer = caller.submit<List<InetAddress>> { route.dial() }
+                assertTrue(route.laterStarted.await(2, SECONDS))
+                route.answerEarlierQuery()
+                assertFailsWith<TimeoutException> { answer.get(50, MILLISECONDS) }
+                route.later.countDown()
+                assertEquals(listOf(address), answer.get(2, SECONDS))
+            } finally {
+                caller.shutdownNow()
+            }
+        }
+    }
+
+    @Test fun aVpnDialFallsBackToAnEarlierAnswerOnceWhenItsOwnQueryIsSlow() {
+        lateinit var route: RouteChange
+        route = RouteChange {
+            route.later.await()
+            listOf(address)
+        }
+        route.use {
+            route.answerEarlierQuery()
+            assertEquals(listOf(oldAddress), route.dial())
+            // That dial tried the old address. The next one needs the query that was too slow, or a new one.
+            route.later.countDown()
+            assertEquals(listOf(address), route.dial())
         }
     }
 

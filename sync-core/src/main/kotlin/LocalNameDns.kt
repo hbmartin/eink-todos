@@ -41,6 +41,21 @@ internal class PermissionSafeDns(private val resolver: Dns) : Dns {
     }
 }
 
+private class Answer(val addresses: List<InetAddress>, val session: Long, private val completedAt: Long) {
+    private var usedAt: Long? = null
+    val isUsed get() = usedAt != null
+
+    fun use(at: Long): List<InetAddress> {
+        if (usedAt == null) usedAt = at
+        return addresses
+    }
+
+    fun expired(at: Long): Boolean {
+        usedAt?.let { return at - it >= usedLookupLifetime }
+        return at - completedAt >= completedLookupLifetime
+    }
+}
+
 /** Keeps .local lookups across connection attempts on one network. Close it when that network changes. */
 class LocalNameDns internal constructor(
     private val resolve: (String) -> List<InetAddress>,
@@ -85,15 +100,16 @@ class LocalNameDns internal constructor(
         }
     }
 
-    // The first successful query that is still fresh answers every caller.
-    private inner class Lookup(private val key: String, val hostname: String) {
+    // The first successful query that is still fresh answers every caller. If the route may have changed since it was
+    // sent, a query from the current dial goes first. The earlier answer is used only if that query is slow or fails.
+    private inner class Lookup(private val key: String, val hostname: String, private var earlier: Answer? = null) {
         // Count absolute and relative spellings together while keeping their answers separate.
         val workerKey = key.removeSuffix(".")
-        val answer = CompletableFuture<List<InetAddress>>()
+        val answer = CompletableFuture<Answer>()
         private val queries = mutableListOf<Query>()
         private var latest: Query? = null
-        private var completedAt: Long? = null
-        private var usedAt: Long? = null
+        var completed: Answer? = null
+            private set
 
         fun query(session: Long, at: Long): Boolean {
             if (outstanding.count { it.lookup.workerKey == workerKey } >= MAX_QUERIES_PER_NAME) return false
@@ -113,23 +129,38 @@ class LocalNameDns internal constructor(
             if (!queries.remove(query)) return
             val fresh = if (query.expired(at)) Result.failure(expirationFailure()) else result
             fresh.onSuccess {
-                completedAt = at
-                answer.complete(it)
-                cancelQueries()
+                val found = Answer(it, query.session, at)
+                val hasCurrentQuery = queries.any { other -> other.session >= routeSession }
+                if (query.session < routeSession && hasCurrentQuery) earlier = found else complete(found)
             }.onFailure {
                 // Only successful answers may survive the caller's timeout.
                 if (queries.isEmpty()) {
-                    lookups.remove(key, this)
-                    answer.completeExceptionally(it)
+                    val fallback = available(at)
+                    if (fallback != null) {
+                        complete(fallback)
+                    } else {
+                        lookups.remove(key, this)
+                        answer.completeExceptionally(it)
+                    }
                 }
             }
         }
 
-        fun used() {
-            if (usedAt == null) usedAt = now()
+        private fun complete(found: Answer) {
+            completed = found
+            earlier = null
+            answer.complete(found)
+            cancelQueries()
         }
 
-        fun wasUsed() = usedAt != null
+        /** The best answer for a caller that can wait no longer. */
+        fun available(at: Long) = completed ?: earlier?.takeUnless { it.expired(at) }
+
+        /** Returns true if this lookup has nothing left to offer. */
+        fun discardUsed(): Boolean {
+            if (earlier?.isUsed == true) earlier = null
+            return completed?.isUsed == true
+        }
 
         fun cancel() {
             answer.cancel(true)
@@ -141,19 +172,25 @@ class LocalNameDns internal constructor(
             queries.clear()
         }
 
-        fun shouldRetry(session: Long, at: Long) = !answer.isDone && latest?.let {
+        fun needsQuery(session: Long, at: Long) =
+            completed?.let { it.session < routeSession } ?: shouldRetry(session, at)
+
+        private fun shouldRetry(session: Long, at: Long) = latest?.let {
             it.session < session && at - it.submittedAt >= MILLISECONDS.toNanos(timeoutMs)
         } == true
 
         fun expire(at: Long): Boolean {
-            usedAt?.let { return at - it >= usedLookupLifetime }
-            completedAt?.let { return at - it >= completedLookupLifetime }
+            completed?.let { return it.expired(at) }
             queries.removeIf {
                 val expired = it.expired(at)
                 if (expired) it.cancel()
                 expired
             }
             if (queries.isNotEmpty()) return false
+            available(at)?.let {
+                complete(it)
+                return false
+            }
             answer.completeExceptionally(expirationFailure())
             return true
         }
@@ -166,6 +203,8 @@ class LocalNameDns internal constructor(
     private val lookups = linkedMapOf<String, Lookup>()
     private val outstanding = mutableSetOf<Query>()
     private var nextSession = 0L
+    // Queries from earlier sessions may have used a different route.
+    private var routeSession = 0L
     private var closed = false
 
     /** Candidates in one dial share a session. A later dial can add a backup query after the caller timeout. */
@@ -180,9 +219,12 @@ class LocalNameDns internal constructor(
         // Waiting for a worker and waiting for DNS share the same caller timeout.
         val deadline = System.nanoTime() + MILLISECONDS.toNanos(timeoutMs)
         val lookup = awaitLookup(hostname.lowercase(), hostname, session, deadline)
-        val addresses = lookup.answer.get(deadline - System.nanoTime(), NANOSECONDS)
-        lock.withLock { lookup.used() }
-        addresses
+        val answer = try {
+            lookup.answer.get(deadline - System.nanoTime(), NANOSECONDS)
+        } catch (timeout: TimeoutException) {
+            lock.withLock { lookup.available(now()) } ?: throw timeout
+        }
+        lock.withLock { answer.use(now()) }
     } catch (failure: ExecutionException) {
         throw lookupFailure(hostname, failure.cause ?: failure)
     } catch (failure: Exception) {
@@ -202,13 +244,12 @@ class LocalNameDns internal constructor(
     private fun findOrStartLookup(key: String, hostname: String, session: Long): Lookup? {
         val at = now()
         lookups.values.removeIf { it.expire(at) }
-        lookups[key]?.let {
-            if (it.shouldRetry(session, at)) it.query(session, at)
-            return it
-        }
-        val lookup = Lookup(key, hostname)
-        if (!lookup.query(session, at)) return null
-        if (lookups.size >= MAX_TRACKED_LOOKUPS) {
+        val existing = lookups[key]
+        if (existing != null && !existing.needsQuery(session, at)) return existing
+        // A completed lookup cannot take another query. Its answer becomes the new lookup's fallback.
+        val lookup = existing?.takeIf { it.completed == null } ?: Lookup(key, hostname, existing?.completed)
+        if (!lookup.query(session, at) || lookup === existing) return existing
+        if (existing == null && lookups.size >= MAX_TRACKED_LOOKUPS) {
             lookups.entries.firstOrNull { it.value.answer.isDone }?.let { lookups.remove(it.key) }
         }
         lookups[key] = lookup
@@ -216,9 +257,16 @@ class LocalNameDns internal constructor(
         return lookup
     }
 
-    /** On a VPN, reuse pending work and late results that a dial hasn't tried yet. */
-    fun discardUsedAnswers() {
-        lock.withLock { lookups.values.removeIf { it.wasUsed() } }
+    /**
+     * Call this before a dial if the route can change while the network stays the same, as it can under a VPN.
+     * The dial then prefers its own query to an answer that an earlier one left unused. It falls back to that answer
+     * if its own query fails or is too slow.
+     */
+    fun routeMayHaveChanged() {
+        lock.withLock {
+            routeSession = nextSession
+            lookups.values.removeIf { it.discardUsed() }
+        }
     }
 
     override fun close() {
