@@ -77,6 +77,7 @@ internal class Sandbox : AutoCloseable {
     @Volatile var isJournalUnavailable = false
     @Volatile var isKeyDeletionBlocked = false
     @Volatile var openFailure: Throwable? = null
+    @Volatile var nextOriginalFailure: Throwable? = null
     @Volatile var isOriginalUnreadable = false
     @Volatile var isOtherMac = false
     @Volatile var pinAttempts = 0
@@ -143,6 +144,12 @@ internal class Sandbox : AutoCloseable {
             },
             replica = { file ->
                 openFailure?.let { throw it }
+                if (file == directory.resolve("local").toPath()) {
+                    nextOriginalFailure?.let {
+                        nextOriginalFailure = null
+                        throw it
+                    }
+                }
                 if (isOriginalUnreadable && file == directory.resolve("local").toPath()) {
                     throw IOException("Test persistent checkpoint read failure")
                 }
@@ -232,6 +239,8 @@ internal class Sandbox : AutoCloseable {
         withContext(checkNotNull(process)) {
             val local = checkNotNull(replica)
             repository.afterExchange(local, local.merge(mac, status))
+            // A first download can also open the previous checkpoint to merge its edits.
+            replica = local
         }
     }
 

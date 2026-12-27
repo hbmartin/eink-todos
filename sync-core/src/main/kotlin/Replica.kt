@@ -33,6 +33,7 @@ class Replica internal constructor(private val file: Path, private val checkpoin
     constructor(file: Path, syncDirectory: (Path) -> Unit) : this(file, Checkpoint(file, syncDirectory))
 
     private var current: Document? = null
+    internal var retryOriginal: (() -> Replica?)? = null
     private class Replacement(val heads: Set<ChangeHash>, val pending: Int, val drafts: Drafts)
     private var replacement: Replacement? = null
     val needsRecovery get() = checkpoint.needsRecovery
@@ -176,8 +177,15 @@ class Replica internal constructor(private val file: Path, private val checkpoin
     // Called within DocHandle.withDocument. Never retain the borrowed handle.
     fun merge(remote: Document, status: SyncStatus): Boolean {
         check(!needsRecovery)
-        val local = current
-        var drafts = state.drafts
+        val recovered = if (current == null) retryOriginal?.invoke() else null
+        return recovered.use { merge(remote, status, it ?: this) }
+    }
+
+    // If the old checkpoint became readable while waiting for the Mac, carry
+    // its unsent changes and draft journal into the first downloaded checkpoint.
+    private fun merge(remote: Document, status: SyncStatus, source: Replica): Boolean {
+        val local = source.current
+        var drafts = source.state.drafts
         val changed = local == null || !local.heads.contentEquals(remote.heads)
         if (changed && local != null) {
             remote.merge(local)
@@ -193,12 +201,12 @@ class Replica internal constructor(private val file: Path, private val checkpoin
             }
         }
         val synced = status.synced(remote.heads)
-        val needsConfirmation = synced && (state.pending > 0 ||
-            (state.drafts.waiting.isNotEmpty() && state.drafts.reconcile(state.snapshot, true) != state.drafts))
-        if (changed || needsConfirmation) {
+        val needsConfirmation = synced && (source.state.pending > 0 ||
+            (drafts.waiting.isNotEmpty() && drafts.reconcile(source.state.snapshot, true) != drafts))
+        if (current == null || changed || needsConfirmation) {
             val branch = remote.fork()
             try {
-                commit(branch, drafts, if (synced) 0 else state.pending, synced)
+                commit(branch, drafts, if (synced) 0 else source.state.pending, synced)
             } finally {
                 if (branch !== current) branch.free()
             }
