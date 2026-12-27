@@ -1,11 +1,13 @@
 package me.haroldmartin.todos.sync
 
+import mockwebserver3.MockResponse
+import mockwebserver3.MockWebServer
+import mockwebserver3.SocketEffect
+import okhttp3.Headers.Companion.headersOf
 import okhttp3.Protocol
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
-import okhttp3.mockwebserver.MockResponse
-import okhttp3.mockwebserver.MockWebServer
 import okhttp3.tls.HandshakeCertificates
 import okhttp3.tls.HeldCertificate
 import okio.ByteString.Companion.toByteString
@@ -21,7 +23,7 @@ class DialerTest {
 
     private fun server() = MockWebServer().also {
         it.protocols = listOf(Protocol.HTTP_1_1)
-        it.useHttps(HandshakeCertificates.Builder().heldCertificate(certificate).build().sslSocketFactory(), false)
+        it.useHttps(HandshakeCertificates.Builder().heldCertificate(certificate).build().sslSocketFactory())
         it.start()
     }
 
@@ -36,8 +38,8 @@ class DialerTest {
     @Test fun dialerShutdownClosesWinnerExactlyOnceEvenBeforeAttachment() {
         server().use { mac ->
             for (attachFirst in listOf(true, false)) {
-                mac.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {})
-                    .addHeader("X-Todos-Features", FEATURES))
+                mac.enqueue(MockResponse.Builder().webSocketUpgrade(object : WebSocketListener() {})
+                    .addHeader("X-Todos-Features", FEATURES).build())
                 val dialer = HostDialer(pairing(), { listOf(address(mac)) }) { event, _ -> events.offer(event) }
                 val transport = dialer.connect().get(6, SECONDS)
                 expect(HostEvent.CONNECTED)
@@ -56,7 +58,7 @@ class DialerTest {
 
     @Test fun shutdownCancelsPendingAttempts() {
         server().use { mac ->
-            mac.enqueue(MockResponse().setSocketPolicy(okhttp3.mockwebserver.SocketPolicy.NO_RESPONSE))
+            mac.enqueue(MockResponse.Builder().onResponseStart(SocketEffect.Stall).build())
             val dialer = HostDialer(pairing(), { listOf(address(mac)) }) { event, _ -> events.offer(event) }
             val future = dialer.connect()
             assertNotNull(mac.takeRequest(6, SECONDS))
@@ -70,10 +72,10 @@ class DialerTest {
     @Test fun slowerCompatibleCandidateWins() {
         server().use { bad ->
             server().use { good ->
-                bad.enqueue(MockResponse().setResponseCode(403))
-                good.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {})
-                    .setHeadersDelay(300, java.util.concurrent.TimeUnit.MILLISECONDS)
-                    .addHeader("X-Todos-Features", "more, revocation-v1, reminders-v1"))
+                bad.enqueue(MockResponse(code = 403))
+                good.enqueue(MockResponse.Builder().webSocketUpgrade(object : WebSocketListener() {})
+                    .headersDelay(300, java.util.concurrent.TimeUnit.MILLISECONDS)
+                    .addHeader("X-Todos-Features", "more, revocation-v1, reminders-v1").build())
                 val scoped = endpoint("[fe80::1234%7]:${bad.port}")
                 assertTrue(socketUrl(scoped).startsWith("wss://scoped.todos.invalid:"))
                 val candidates = listOf(java.net.URI("ws://invalid"), scoped, address(bad), address(good))
@@ -96,26 +98,26 @@ class DialerTest {
                     expect(event)
                 }
             }
-            check(MockResponse().setResponseCode(403), HostEvent.REJECTED)
-            check(MockResponse().setResponseCode(403).addHeader("X-Todos-Revoked", "true"), HostEvent.REJECTED)
-            check(MockResponse().setResponseCode(401).addHeader("X-Todos-Revoked", "1"), HostEvent.REJECTED)
+            check(MockResponse(code = 403), HostEvent.REJECTED)
+            check(MockResponse(403, headersOf("X-Todos-Revoked", "true")), HostEvent.REJECTED)
+            check(MockResponse(401, headersOf("X-Todos-Revoked", "1")), HostEvent.REJECTED)
             for (feature in FEATURES.split(",")) {
-                check(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {})
-                    .addHeader("X-Todos-Features", feature), HostEvent.UPDATE_MAC)
+                check(MockResponse.Builder().webSocketUpgrade(object : WebSocketListener() {})
+                    .addHeader("X-Todos-Features", feature).build(), HostEvent.UPDATE_MAC)
             }
             for ((code, reason) in listOf(4003 to "Revoked", 4003 to "revoked ", 1001 to "revoked")) {
-                mac.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+                mac.enqueue(MockResponse.Builder().webSocketUpgrade(object : WebSocketListener() {
                     override fun onOpen(webSocket: WebSocket, response: Response) {
                         webSocket.close(code, reason)
                     }
-                }).addHeader("X-Todos-Features", FEATURES))
+                }).addHeader("X-Todos-Features", FEATURES).build())
                 HostDialer(valid, { listOf(address(mac)) }) { e, _ -> events.offer(e) }.use {
                     it.connect()
                     expect(HostEvent.CONNECTED)
                     expect(HostEvent.OFFLINE)
                 }
             }
-            mac.enqueue(MockResponse().setResponseCode(403).addHeader("X-Todos-Revoked", "1"))
+            mac.enqueue(MockResponse(403, headersOf("X-Todos-Revoked", "1")))
             HostDialer(pairing("0".repeat(64)), { listOf(address(mac)) }) { e, _ -> events.offer(e) }.use {
                 it.connect()
                 expect(HostEvent.OFFLINE)
