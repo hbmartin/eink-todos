@@ -3,10 +3,13 @@ package me.haroldmartin.einktodos
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.SharedPreferences
+import android.os.Build
 import androidx.core.content.edit
 import me.haroldmartin.todos.sync.ActionJournal
+import me.haroldmartin.todos.sync.InvalidCheckpointException
 import me.haroldmartin.todos.sync.Pairing
 import me.haroldmartin.todos.sync.Replica
+import me.haroldmartin.todos.sync.pairWithPin
 import java.nio.channels.FileChannel
 import java.nio.file.Files
 import java.nio.file.Path
@@ -14,11 +17,13 @@ import java.nio.file.StandardCopyOption
 import java.util.UUID
 
 private const val PAIRING_ID = "pairing-id"
+internal const val REVOKED = "revoked"
 
 /** Device tests replace these to interrupt a save or move the clock. */
 @Suppress("AvoidMutableCollections") // java.nio.file.Path
 internal data class Storage(
     val now: () -> Long = System::currentTimeMillis,
+    val enroll: (String, String) -> Pairing = { address, pin -> Pairing(pairWithPin(address, Build.MODEL, pin)) },
     val pairStore: (Context) -> PairStore = { PairStore(it) },
     val replica: (Path) -> Replica = { Replica(it) },
     val journal: (Path, Pairing, String) -> ActionJournal = { file, pair, id ->
@@ -39,13 +44,32 @@ internal class LocalFiles(private val app: Context, private val storage: Storage
     fun open(pair: Pairing, restore: Boolean): Replica {
         val file = path(pair, "local")
         // Even after confirmation, keep the original if a transient read failure cleared.
-        return runCatching { storage.replica(file) }.getOrElse { failure ->
-            if (!restore) throw failure
+        return try {
+            storage.replica(file)
+        } catch (invalid: InvalidCheckpointException) {
+            if (!restore) throw invalid
             val backup = file.resolveSibling("local.unreadable-" + UUID.randomUUID())
             Files.move(file, backup, StandardCopyOption.ATOMIC_MOVE)
             FileChannel.open(file.parent).use { it.force(true) }
             storage.replica(file)
         }
+    }
+
+    fun pairingProblem(local: Replica?): String? {
+        runCatching { store.verifyKey() }.onFailure {
+            return "Android could not use the pairing key. The PIN was not sent. Check device security and retry."
+        }
+        return runCatching { local?.saveForPairing() }.exceptionOrNull()?.let {
+            "Could not save your local edits. The PIN was not sent. Check device storage and retry."
+        }
+    }
+
+    fun enroll(address: String, pin: String, previous: Pairing?): Pairing {
+        val pair = storage.enroll(address.trim(), pin)
+        require(previous == null || previous.document == pair.document)
+        store.write(pair)
+        preferences.edit { remove(REVOKED).remove("last") }
+        return pair
     }
 
     @SuppressLint("UseKtx") // Check the result of commit.

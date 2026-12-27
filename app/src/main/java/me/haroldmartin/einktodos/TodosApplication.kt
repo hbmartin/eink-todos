@@ -6,7 +6,6 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
-import android.os.Build
 import androidx.core.content.edit
 import androidx.glance.appwidget.updateAll
 import androidx.lifecycle.DefaultLifecycleObserver
@@ -25,6 +24,7 @@ import me.haroldmartin.todos.sync.ActionJournal
 import me.haroldmartin.todos.sync.Change
 import me.haroldmartin.todos.sync.EditSession
 import me.haroldmartin.todos.sync.HostEvent
+import me.haroldmartin.todos.sync.InvalidCheckpointException
 import me.haroldmartin.todos.sync.LocalState
 import me.haroldmartin.todos.sync.NetworkSession
 import me.haroldmartin.todos.sync.Pairing
@@ -32,7 +32,6 @@ import me.haroldmartin.todos.sync.PendingAction
 import me.haroldmartin.todos.sync.Replica
 import me.haroldmartin.todos.sync.TodoItem
 import me.haroldmartin.todos.sync.endpoint
-import me.haroldmartin.todos.sync.pairWithPin
 import java.io.IOException
 import java.net.URI
 import java.util.concurrent.TimeUnit
@@ -91,6 +90,7 @@ internal data class ScreenState(
     val removing: List<Removal> = emptyList(),
 ) {
     val isSaveBlocked get() = pause != null
+    val isPairingAllowed get() = isReady && startupBlock == null && !isSaveBlocked
     val problem get() = (listOfNotNull(message) + failures.values).distinct().joinToString("\n").ifEmpty { null }
     val isStopped get() = event in setOf(HostEvent.REVOKED, HostEvent.UPDATE_MAC, HostEvent.REJECTED)
     val items get() = local.snapshot.items.filter { todo -> local.snapshot.lists.any { it.id == todo.listId } }
@@ -145,7 +145,6 @@ private fun WorkManager.cancelSyncWork() {
 }
 
 private const val FP_LENGTH = 12
-private const val REVOKED = "revoked"
 
 // Only the serial dispatcher mutates this process-wide owner of the native document.
 @Suppress("AvoidVarsExceptWithDelegate", "TooManyFunctions")
@@ -226,7 +225,7 @@ internal class TodoRepository(
         scope.launch {
             when (state.value.startupBlock) {
                 StartupBlock.CLEANUP -> cleanUnpaired()
-                StartupBlock.READ, StartupBlock.DOCUMENT -> restorePairing()
+                StartupBlock.READ, StartupBlock.DOCUMENT, StartupBlock.STORAGE -> restorePairing()
                 null -> Unit
             }
         }
@@ -254,11 +253,12 @@ internal class TodoRepository(
 
     private fun open(pair: Pairing, restoreDocument: Boolean = false) {
         val isConfirmed = restoreDocument && unreadableDocument == pair.document.toString()
-        val local = runCatching { files.open(pair, isConfirmed) }.getOrElse {
-            unreadableDocument = pair.document.toString()
+        val local = runCatching { files.open(pair, isConfirmed) }.getOrElse { failure ->
+            val isInvalid = failure is InvalidCheckpointException
+            unreadableDocument = if (isInvalid) pair.document.toString() else null
             update {
                 copy(
-                    startupBlock = StartupBlock.DOCUMENT,
+                    startupBlock = if (isInvalid) StartupBlock.DOCUMENT else StartupBlock.STORAGE,
                     message = if (restoreDocument) "Could not restore. Check device storage and retry." else null,
                 )
             }
@@ -270,12 +270,12 @@ internal class TodoRepository(
 
     private fun activate(pair: Pairing, local: Replica) {
         disconnect()
-        replica?.close()
+        val isRenewal = replica === local
+        if (!isRenewal) replica?.close()
         pairing = pair
         replica = local
-        journal = null
         val opened = local.state
-        val isSettled = replayOnOpen(local)
+        val isSettled = isRenewal || replayOnOpen(local)
         watchRemovals {
             copy(
                 isPaired = true,
@@ -452,26 +452,30 @@ internal class TodoRepository(
 
     fun pair(address: String, pin: String) {
         scope.launch {
-            val current = state.value
-            if (!current.isReady || current.startupBlock != null || current.isPairing) return@launch
-            if (!app.networkAllowed()) return@launch
-            // Check the local files before sending a one-use PIN. A revoked
-            // pairing still owns its edits, journal and pairing ID.
-            if (pairing == null && !restorePairing(fresh = true)) return@launch
+            if (!preparePairing()) return@launch
             update { copy(isPairing = true, message = null) }
             runCatching {
-                val pair = Pairing(pairWithPin(address.trim(), Build.MODEL, pin))
-                require(pairing == null || pairing?.document == pair.document)
-                files.store.write(pair)
-                preferences.edit {
-                    remove(REVOKED).remove("last")
-                }
-                open(pair)
+                val pair = files.enroll(address, pin, pairing)
+                val live = replica
+                if (live == null) open(pair) else activate(pair, live)
             }.onFailure {
                 update { copy(message = "Pairing failed. Check the Mac address and request a fresh PIN.") }
             }
             update { copy(isPairing = false) }
         }
+    }
+
+    // Check local storage before spending a one-use PIN. Renewal keeps the open document and journal.
+    private fun preparePairing(): Boolean {
+        val current = state.value
+        val isAllowed = current.isPairingAllowed && !current.isPairing && app.networkAllowed()
+        if (!isAllowed || (pairing == null && !restorePairing(fresh = true))) return false
+        val problem = files.pairingProblem(replica)
+        if (problem != null) {
+            if (replica?.needsRecovery == true) pauseForRecovery()
+            update { copy(message = problem) }
+        }
+        return problem == null
     }
 
     fun unpair() {
@@ -677,7 +681,7 @@ internal class TodoRepository(
     private fun pauseForRecovery() {
         disconnect()
         watchRemovals { copy(local = replica?.state ?: local, pause = pauseReason(), message = null) }
-        refreshWidgets()
+        refreshSurfaces()
     }
 
     fun retryLocalSave() {

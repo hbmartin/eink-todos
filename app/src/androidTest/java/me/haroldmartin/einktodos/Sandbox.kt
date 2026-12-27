@@ -76,6 +76,8 @@ internal class Sandbox : AutoCloseable {
     @Volatile var isJournalDirectoryBroken = false
     @Volatile var isJournalUnavailable = false
     @Volatile var isKeyDeletionBlocked = false
+    @Volatile var openFailure: Throwable? = null
+    @Volatile var pinAttempts = 0
     @Volatile var keyDeletionAttempts = 0
     val repository get() = target.todos
     val state get() = repository.state.value
@@ -126,6 +128,10 @@ internal class Sandbox : AutoCloseable {
         val process = Process().also { this.process = it }
         val storage = Storage(
             now = { now },
+            enroll = { _, _ ->
+                pinAttempts++
+                pairing
+            },
             pairStore = { context ->
                 PairStore(context) { keys, alias ->
                     keyDeletionAttempts++
@@ -134,6 +140,7 @@ internal class Sandbox : AutoCloseable {
                 }
             },
             replica = { file ->
+                openFailure?.let { throw it }
                 Replica(file) { directory ->
                     if (isCheckpointBroken || checkpointChecksLeft-- <= 0) throw IOException("Test directory sync failure")
                     FileChannel.open(directory).use { it.force(true) }
@@ -174,6 +181,12 @@ internal class Sandbox : AutoCloseable {
     // A failed cleanup can leave the state unchanged. Wait for the serial
     // worker to finish before removing the test obstruction.
     fun awaitStorage() = runBlocking { withContext(checkNotNull(process)) { Unit } }
+
+    fun pair() {
+        assertTrue(target.networkAllowed())
+        repository.pair("test.invalid", "012345")
+        awaitStorage()
+    }
 
     fun await(predicate: (ScreenState) -> Boolean): ScreenState = runBlocking {
         try {

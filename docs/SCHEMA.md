@@ -21,9 +21,9 @@ One serialized repository serves the activity, widget, workers and notification 
 
 If directory sync fails after replacement, retry the directory sync once and reopen the visible checkpoint. Verify its heads, pending count and journal against the submitted change. If recovery still fails, suspend edits and merges until **Retry local save** succeeds. Never replay an addition or overwrite the new file from the previous in-memory document.
 
-If the pairing opens but the checkpoint does not, offer **Retry** and a confirmed **Restore from Mac**. Check the document ID and try opening the checkpoint again. If it still fails, atomically move only that checkpoint to a unique private `local.unreadable-*` sibling and sync the directory. Keep the pairing, action journal and Repo. The archived checkpoint stays with the document through unpairing. Edits confined to that file may be unrecoverable.
+If the pairing opens but the checkpoint does not, offer **Retry** and confirmed **Unpair**. Only a checkpoint decoding failure enables **Restore from Mac**. After confirmation, check the document ID and try opening the checkpoint again. An I/O error, memory failure or unexpected exception leaves the file in place. If decoding still fails, atomically move only that checkpoint to a unique private `local.unreadable-*` sibling and sync the directory. Keep the pairing, action journal and Repo. The archived checkpoint stays with the document through unpairing. Edits confined to that file may be unrecoverable.
 
-Check journal ownership on open and keep matching actions across restarts while waiting for the first Mac snapshot. Once the snapshot is saved, verify the journal again and replay eligible actions before publishing sync status. If replay changes the heads, wait for the Mac to confirm them. A damaged journal needs review against the restored lists.
+Check journal ownership on open and keep matching actions across restarts while waiting for the first Mac snapshot. Until it arrives, keep reminder and widget targets queued and show connection status. Once the snapshot is saved, verify the journal again and replay eligible actions before publishing sync status. If replay changes the heads, wait for the Mac to confirm them. A damaged journal needs review against the restored lists. Schedule timed reminders from the saved snapshot even when replay pauses.
 
 ### Accepted actions
 
@@ -61,7 +61,9 @@ Review can replace a damaged journal. Verify the original is unchanged, preserve
 
 Journal archives stay local and are never read for replay. Revocation keeps them and the saved edits. A failed credential read preserves the files and offers another read or an explicit, confirmed Unpair. The same confirmation is available during a journal directory pause. Keep the live session and scheduled sync work until credential removal succeeds.
 
-After verifying the credential is absent, remove the queue, journal recovery files and pairing ID. Block pairing and offer **Retry** if these steps fail. Try deleting the unused Keystore key independently. A refused key deletion allows file cleanup and pairing to proceed. Retry cleanup on a confirmed unpaired start and check again before sending a PIN. A fresh pairing saves a new ID even for the same document. **Pair again** after revocation preserves the existing ID and pending actions.
+After verifying the credential is absent, remove the queue, journal recovery files and pairing ID. Block pairing and offer **Retry** if these steps fail. Try deleting the unused Keystore key independently. A refused key deletion allows file cleanup to proceed. Retry cleanup on a confirmed unpaired start and check again before sending a PIN. A fresh pairing saves a new ID even for the same document.
+
+Before sending a PIN, verify that the pairing key can encrypt and decrypt a probe. **Pair again** also checkpoints the live document without changing its heads, drafts or pending count. Stop before contacting the Mac if either check fails. On renewal for the same document, keep the live replica, pairing ID, journal and Undo timers.
 
 ### Additions awaiting delivery
 

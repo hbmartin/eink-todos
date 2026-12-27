@@ -114,7 +114,7 @@ private fun TodosApp(repository: TodoRepository, browser: BrowserModel) {
                 isSettings = false
                 isPairAgain = true
             }
-            browser.pending != null -> Text("Opening reminder…")
+            browser.isOpeningTarget(state) -> Text("Opening reminder…")
             else -> TodosScreen(repository, state, browser)
         }
     }

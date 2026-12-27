@@ -395,6 +395,48 @@ class NavigationTest {
         }
     }
 
+    @Test fun unreadableDocumentAllowsConfirmedUnpairEvenAfterRestoreFails() {
+        phone.kill()
+        val local = phone.directory.resolve("local")
+        val broken = byteArrayOf(0)
+        local.writeBytes(broken)
+        phone.start()
+        phone.target.startActivity(intent())
+        awaitText("Could not open saved todos")
+        assertTrue(isShown("Unpair"))
+        click("Restore from Mac")
+        phone.openFailure = java.io.IOException("Temporary read failure")
+        click("Confirm restore")
+        phone.awaitStorage()
+        awaitText("Unpair")
+        click("Unpair")
+        click("Cancel")
+        assertTrue(PairStore(phone.target).read() != null && phone.actions.exists())
+        click("Unpair")
+        click("Confirm unpair")
+        awaitText("Pair with your Mac")
+        assertEquals(null, PairStore(phone.target).read())
+        assertTrue(!phone.actions.exists() && local.readBytes().contentEquals(broken))
+    }
+
+    @Test fun pendingWidgetTargetShowsMacStatusDuringRestoreAndOpensAfterSync() {
+        phone.kill()
+        phone.directory.resolve("local").writeBytes(byteArrayOf(0))
+        phone.start()
+        tapWidget(call)
+        awaitText("Restore from Mac")
+        click("Restore from Mac")
+        click("Confirm restore")
+        awaitText("Settings")
+        assertTrue(!isShown("Opening reminder…"))
+        awaitText("Pairing revoked")
+        press("Settings")
+        awaitText("Pair again")
+        press("Back")
+        phone.sync()
+        awaitDetails(call)
+    }
+
     @Test fun unreadableDocumentCanBeRestoredWithoutDiscardingActions() {
         phone.interruptSave("Bread")
         assertTrue(runBlocking { phone.repository.complete(call.id, true) })
@@ -409,7 +451,7 @@ class NavigationTest {
         phone.start()
         phone.target.startActivity(intent())
         awaitText("Retry")
-        assertTrue(!isShown("Unpair"))
+        assertTrue(isShown("Unpair"))
         click("Retry")
         phone.awaitStorage()
         click("Restore from Mac")

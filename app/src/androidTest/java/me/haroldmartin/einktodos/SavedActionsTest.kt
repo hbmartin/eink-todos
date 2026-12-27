@@ -1,5 +1,7 @@
 package me.haroldmartin.einktodos
 
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.work.ExistingWorkPolicy
 import androidx.work.OneTimeWorkRequestBuilder
@@ -16,6 +18,7 @@ import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.util.concurrent.TimeUnit
+import javax.crypto.KeyGenerator
 
 /** Swipes and queued completions when the process stops or storage fails. */
 @RunWith(AndroidJUnit4::class)
@@ -567,6 +570,120 @@ class SavedActionsTest {
             assertEquals(setOf("Tea", "Eggs", "Bread"), titles().toSet())
             assertTrue(isCompleted(tea) && isCompleted(eggs))
             assertEquals(4, phone.state.local.pending)
+        }
+    }
+
+    @Test fun unusableKeyStopsPairingBeforeThePinIsSent() {
+        phone.isKeyDeletionBlocked = true
+        phone.start()
+        // The sandbox holds a real key that cannot encrypt a new credential.
+        val spec = KeyGenParameterSpec.Builder("todos-sync", KeyProperties.PURPOSE_DECRYPT)
+            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+            .build()
+        KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore").run {
+            init(spec)
+            generateKey()
+        }
+        phone.pair()
+        assertEquals(0, phone.pinAttempts)
+        assertTrue(phone.state.problem.orEmpty().contains("PIN was not sent"))
+        assertFalse(phone.state.isPaired || phone.state.isPairing)
+        assertEquals(null, PairStore(phone.target).read())
+        phone.isKeyDeletionBlocked = false
+        phone.pair()
+        assertEquals(1, phone.pinAttempts)
+        assertTrue(phone.state.isPaired)
+        assertTrue(PairStore(phone.target).read() != null)
+    }
+
+    @Test fun pairAgainKeepsLiveEditsWhenTheCheckpointIsUnreadable() {
+        val tea = phone.add("Tea")
+        val milk = phone.add("Milk")
+        phone.install()
+        phone.start()
+        assertTrue(runBlocking { phone.repository.complete(tea.id, true) })
+        swipe(milk)
+        val swipeId = phone.state.removing.single().actionId
+        val file = phone.directory.resolve("local")
+        file.writeBytes(byteArrayOf(0))
+        phone.pair()
+        assertEquals(1, phone.pinAttempts)
+        assertEquals(null, phone.state.startupBlock)
+        assertTrue(isCompleted(tea))
+        assertEquals(swipeId, phone.state.removing.single().actionId)
+        phone.start()
+        assertTrue(isCompleted(tea))
+        assertEquals(1, phone.state.local.pending)
+        assertEquals(swipeId, phone.state.removing.single().actionId)
+        assertTrue(phone.directory.listFiles()!!.none { it.name.startsWith("local.unreadable-") })
+    }
+
+    @Test fun pairAgainWaitsForLocalDurabilityBeforeSendingPin() {
+        val tea = phone.add("Tea")
+        phone.install()
+        phone.start()
+        assertTrue(runBlocking { phone.repository.complete(tea.id, true) })
+        val credential = phone.target.noBackupFilesDir.resolve("pairing")
+        val original = credential.readBytes()
+        phone.isCheckpointBroken = true
+        phone.pair()
+        assertEquals(0, phone.pinAttempts)
+        assertEquals(SavePause.CHECKPOINT, phone.state.pause)
+        assertTrue(credential.readBytes().contentEquals(original))
+        assertTrue(phone.state.problem.orEmpty().contains("PIN was not sent"))
+        retry()
+        assertTrue(isCompleted(tea))
+        phone.pair()
+        assertEquals(1, phone.pinAttempts)
+        assertEquals(1, phone.state.local.pending)
+        assertTrue(isCompleted(tea))
+    }
+
+    @Test fun firstSnapshotSchedulesRemindersEvenWhenReplayIsBlocked() {
+        val tea = phone.add("Tea")
+        val milk = phone.add("Milk")
+        val future = java.time.LocalDate.now().plusDays(1).toString() + "T12:00"
+        val past = java.time.LocalDate.now().minusDays(1).toString() + "T12:00"
+        phone.mac.applyCommand(listOf("due", tea.id, future))
+        phone.mac.applyCommand(listOf("due", milk.id, past))
+        phone.install()
+        assertTrue(phone.directory.resolve("local").delete())
+        phone.isJournalUnavailable = true
+        phone.start()
+        val history = phone.target.getSharedPreferences("notifications", android.content.Context.MODE_PRIVATE)
+        assertFalse(history.contains("seen"))
+        phone.sync()
+        assertEquals(SavePause.JOURNAL, phone.state.pause)
+        assertTrue(phone.state.local.initialized && !phone.state.isSynced)
+        // Alerts commits the initial import history only after arming the next timed alarm.
+        assertEquals(setOf(milk.id + "/" + past), history.getStringSet("seen", null))
+        assertEquals(future, phone.state.items.single { it.id == tea.id }.due?.encode())
+        phone.isJournalUnavailable = false
+        retry()
+        assertEquals(setOf(milk.id + "/" + past), history.getStringSet("seen", null))
+    }
+
+    @Test fun resourceFailureDuringRestoreNeverMovesAHealthyCheckpoint() {
+        phone.add("Tea")
+        phone.install()
+        val local = phone.directory.resolve("local")
+        val original = local.readBytes()
+        for (failure in listOf(OutOfMemoryError("Test"), java.io.IOException("Test"), IllegalStateException("Test"))) {
+            phone.kill()
+            local.writeBytes(byteArrayOf(0))
+            phone.start()
+            assertEquals(StartupBlock.DOCUMENT, phone.state.startupBlock)
+            local.writeBytes(original)
+            phone.openFailure = failure
+            phone.repository.restoreFromMac()
+            phone.awaitStorage()
+            assertTrue(local.exists() && original.contentEquals(local.readBytes()))
+            assertTrue(phone.directory.listFiles()!!.none { it.name.startsWith("local.unreadable-") })
+            phone.openFailure = null
+            phone.repository.retryStartup()
+            phone.await { it.isPaired }
+            assertEquals(listOf("Tea"), titles())
         }
     }
 
