@@ -348,7 +348,6 @@ internal class TodoRepository(
     @Suppress("AvoidMutableCollections") // java.nio.file.Path
     private fun reconnect() {
         disconnect()
-        val dns = localDns.current()
         val isAllowed = app.networkAllowed()
         update { copy(isAccessMissing = !isAllowed) }
         // Pair again needs discovery even when dialing the old credential is disabled.
@@ -364,7 +363,7 @@ internal class TodoRepository(
                 pairing = pair,
                 directory = path,
                 addresses = candidates,
-                localDns = dns,
+                localDnsProvider = localDns::current,
             ) { event, uri ->
                 scope.launch { if (generation == token) onHost(event, uri) }
             }
