@@ -14,12 +14,13 @@ class NetworkSession(
     private val pairing: Pairing,
     directory: Path,
     addresses: () -> List<URI>,
+    localDns: LocalNameDns? = null,
     report: (HostEvent, URI) -> Unit,
 ) : AutoCloseable {
     private val repo = Repo.load(RepoConfig.builder().storage(FileSystemStorage(directory)).build())
     private val status = SyncStatus(pairing.document)
     @Volatile private var caughtUp = false
-    private val dialer = HostDialer(pairing, addresses, prefer = URI::isLocalName) { event, uri ->
+    private val dialer = HostDialer(pairing, addresses, prefer = URI::isLocalName, localDns = localDns) { event, uri ->
         if (event != HostEvent.HEALTHY && event != HostEvent.ATTENTION) {
             // The event can reach pump() before the transport close callback.
             status.reset()

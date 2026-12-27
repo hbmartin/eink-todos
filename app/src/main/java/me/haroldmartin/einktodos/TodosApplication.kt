@@ -159,6 +159,7 @@ internal class TodoRepository(
     private val files = LocalFiles(app, storage)
     private val preferences = files.preferences
     private val discovery = Discovery(app)
+    private val localDns = NetworkLocalDns { app.getSystemService(ConnectivityManager::class.java).activeNetwork }
     val macs = discovery.macs
     private val mutable = MutableStateFlow(ScreenState())
     val state = mutable.asStateFlow()
@@ -309,7 +310,7 @@ internal class TodoRepository(
     }
 
     fun onNetworkAvailable() {
-        scope.launch { if (isActive) reconnect() }
+        scope.launch { if (isActive) reconnect() else localDns.current() }
     }
 
     override fun onStart(owner: LifecycleOwner) {
@@ -347,6 +348,7 @@ internal class TodoRepository(
     @Suppress("AvoidMutableCollections") // java.nio.file.Path
     private fun reconnect() {
         disconnect()
+        val dns = localDns.current()
         val isAllowed = app.networkAllowed()
         update { copy(isAccessMissing = !isAllowed) }
         // Pair again needs discovery even when dialing the old credential is disabled.
@@ -358,7 +360,12 @@ internal class TodoRepository(
         val path = files.path(pair, "repo")
         runCatching {
             val candidates = { files.candidates(pair, macs.value, state.value.vpn) }
-            session = NetworkSession(pair, path, candidates) { event, uri ->
+            session = NetworkSession(
+                pairing = pair,
+                directory = path,
+                addresses = candidates,
+                localDns = dns,
+            ) { event, uri ->
                 scope.launch { if (generation == token) onHost(event, uri) }
             }
         }.onFailure { update { copy(message = "Could not start sync. Retry in Settings.") } }

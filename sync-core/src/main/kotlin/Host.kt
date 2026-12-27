@@ -274,7 +274,7 @@ class HostDialer internal constructor(
     private val addresses: () -> List<URI>,
     private val requireFeatures: Boolean = true,
     private val prefer: (URI) -> Boolean = { false },
-    private val localDns: LocalNameDns,
+    localDns: LocalNameDns?,
     private val report: (HostEvent, URI) -> Unit = { _, _ -> },
 ) : Dialer, AutoCloseable {
     constructor(
@@ -283,8 +283,10 @@ class HostDialer internal constructor(
         requireFeatures: Boolean = true,
         prefer: (URI) -> Boolean = { false },
         report: (HostEvent, URI) -> Unit = { _, _ -> },
-    ) : this(pairing, addresses, requireFeatures, prefer, LocalNameDns(), report)
+    ) : this(pairing, addresses, requireFeatures, prefer, null, report)
 
+    private val ownedDns = if (localDns == null) LocalNameDns() else null
+    private val localLookup = (localDns ?: checkNotNull(ownedDns)).dns
     private val sockets = mutableSetOf<WebSocket>()
     private var pending: Attempt? = null
     private var active: Transport? = null
@@ -335,7 +337,7 @@ class HostDialer internal constructor(
                 val request = Request.Builder().url(socketUrl(uri))
                     .header("Authorization", "Bearer " + pairing.secret)
                     .header("X-Todos-Features", FEATURES).build()
-                val dns = if (uri.isLocalName) localDns else Dns.SYSTEM
+                val dns = if (uri.isLocalName) localLookup else Dns.SYSTEM
                 sockets.add(client(PinnedTrust(pairing.fingerprint), uri, dns)
                     .newWebSocket(request, Candidate(this, address, uri)))
             } catch (_: Exception) {
@@ -438,7 +440,7 @@ class HostDialer internal constructor(
             sockets.cancelOthers()
             detached
         }
-        localDns.close()
+        ownedDns?.close()
         attempt?.completeExceptionally(IOException("Dialer closed"))
         transport?.onClose()
     }
