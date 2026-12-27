@@ -3,6 +3,7 @@ package me.haroldmartin.todos.sync
 import mockwebserver3.MockResponse
 import mockwebserver3.MockWebServer
 import mockwebserver3.SocketEffect
+import okhttp3.Dns
 import okhttp3.Headers.Companion.headersOf
 import okhttp3.Protocol
 import okhttp3.Response
@@ -13,6 +14,8 @@ import okhttp3.tls.HeldCertificate
 import okio.ByteString
 import okio.ByteString.Companion.toByteString
 import org.automerge.repo.Repo
+import java.net.InetAddress
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit.MILLISECONDS
@@ -75,6 +78,48 @@ class DialerTest {
                     assertNotNull(preferred.takeRequest(1, SECONDS))
                     assertEquals(ip, winner.poll())
                 }
+            }
+        }
+    }
+
+    @Test fun stalledLocalLookupDoesNotBlockRetryAfterIpFailure() {
+        server().use { fallback ->
+            fallback.enqueue(MockResponse(code = 503))
+            fallback.enqueue(syncUpgrade())
+            val name = endpoint("stalled-mac.local:${fallback.port}")
+            val ip = address(fallback)
+            val started = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            val resolver = object : Dns {
+                override fun lookup(hostname: String): List<InetAddress> {
+                    started.countDown()
+                    // Model a native lookup that ignores cancellation.
+                    while (release.count > 0) {
+                        try {
+                            release.await()
+                        } catch (_: InterruptedException) {
+                        }
+                    }
+                    return emptyList()
+                }
+            }
+            try {
+                val localDns = LocalNameDns(resolver, timeoutMs = 1_500)
+                HostDialer(pairing(), { listOf(name, ip) }, prefer = { it == name }, localDns = localDns) { event, _ ->
+                    events.offer(event)
+                }.use { dialer ->
+                    val first = dialer.connect()
+                    assertTrue(started.await(3, SECONDS))
+                    assertNotNull(fallback.takeRequest(3, SECONDS))
+                    assertFailsWith<ExecutionException> { first.get(4, SECONDS) }
+                    expect(HostEvent.OFFLINE)
+
+                    dialer.connect().get(4, SECONDS)
+                    expect(HostEvent.CONNECTED)
+                    assertNotNull(fallback.takeRequest(1, SECONDS))
+                }
+            } finally {
+                release.countDown()
             }
         }
     }

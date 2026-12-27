@@ -116,10 +116,11 @@ internal class LocalFiles(private val app: Context, private val storage: Storage
     }
 
     fun rememberRoute(pair: Pairing, uri: URI) = preferences.edit {
-        putString(LAST_ROUTE, uri.toString())
         if (uri.isLocalName) {
             putString(LAST_LOCAL_NAME, uri.toString())
             putString(LAST_LOCAL_FINGERPRINT, pair.fingerprint)
+        } else {
+            putString(LAST_ROUTE, uri.toString())
         }
     }
 
