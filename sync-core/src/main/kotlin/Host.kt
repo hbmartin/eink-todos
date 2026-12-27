@@ -131,11 +131,11 @@ internal fun socketUrl(uri: URI): String =
 
 private val localNameDns = LocalNameDns()
 
-private fun client(trust: PinnedTrust, uri: URI, localDns: Dns = localNameDns): OkHttpClient {
+internal fun client(trust: PinnedTrust, uri: URI, localDns: Dns? = null): OkHttpClient {
     val context = SSLContext.getInstance("TLS")
     context.init(null, arrayOf(trust), null)
     val builder = baseClient.newBuilder()
-    if (uri.isLocalName) builder.dns(localDns)
+    if (localDns != null && uri.isLocalName) builder.dns(localDns)
     if ('%' in uri.host) {
         val literal = uri.host.removeSurrounding("[", "]")
         require(':' in literal)

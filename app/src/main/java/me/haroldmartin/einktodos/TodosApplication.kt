@@ -277,7 +277,7 @@ internal class TodoRepository(
                 recoveryDocument = null,
                 pairingRevision = pairingRevision + 1,
                 local = local.state,
-                vpn = preferences.getString("vpn", "").orEmpty(),
+                vpn = preferences.vpnAddress,
                 event = if (preferences.getBoolean(REVOKED, false)) HostEvent.REVOKED else HostEvent.OFFLINE,
                 hasWarning = preferences.getBoolean("warning", false),
                 pause = if (isSettled) null else pauseReason(),
@@ -506,7 +506,7 @@ internal class TodoRepository(
                 update { copy(message = "Enter a hostname or host:port.") }
                 return@launch
             }
-            preferences.edit { putString("vpn", value) }
+            preferences.saveVpnAddress(value)
             update { copy(vpn = value, message = null) }
             if (state.value.event != HostEvent.REVOKED) update { copy(event = HostEvent.OFFLINE) }
             reconnect()

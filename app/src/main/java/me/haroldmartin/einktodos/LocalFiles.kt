@@ -21,10 +21,25 @@ private const val PAIRING_ID = "pairing-id"
 private const val LAST_ROUTE = "last"
 private const val LAST_LOCAL_NAME = "last-local-name"
 private const val LAST_LOCAL_FINGERPRINT = "last-local-fingerprint"
+private const val VPN_ADDRESS = "vpn"
 private const val DISCOVERY_FINGERPRINT_LENGTH = 12
 internal const val REVOKED = "revoked"
 
 private fun String?.toRoute() = this?.takeIf { it.isNotBlank() }?.let { runCatching { endpoint(it) }.getOrNull() }
+
+internal val SharedPreferences.vpnAddress get() = getString(VPN_ADDRESS, "").orEmpty()
+
+internal fun SharedPreferences.saveVpnAddress(value: String) = edit {
+    val previous = vpnAddress.toRoute()
+    putString(VPN_ADDRESS, value)
+    if (previous != null && previous != value.toRoute()) {
+        if (previous == getString(LAST_ROUTE, null).toRoute()) remove(LAST_ROUTE)
+        if (previous == getString(LAST_LOCAL_NAME, null).toRoute()) {
+            remove(LAST_LOCAL_NAME)
+            remove(LAST_LOCAL_FINGERPRINT)
+        }
+    }
+}
 
 internal sealed interface PairingCheck {
     data class Ready(val key: PairingKey, val document: String?) : PairingCheck
@@ -115,12 +130,15 @@ internal class LocalFiles(private val app: Context, private val storage: Storage
         }
     }
 
-    fun rememberRoute(pair: Pairing, uri: URI) = preferences.edit {
-        if (uri.isLocalName) {
-            putString(LAST_LOCAL_NAME, uri.toString())
-            putString(LAST_LOCAL_FINGERPRINT, pair.fingerprint)
-        } else {
-            putString(LAST_ROUTE, uri.toString())
+    fun rememberRoute(pair: Pairing, uri: URI) {
+        if (uri == preferences.vpnAddress.toRoute()) return
+        preferences.edit {
+            if (uri.isLocalName) {
+                putString(LAST_LOCAL_NAME, uri.toString())
+                putString(LAST_LOCAL_FINGERPRINT, pair.fingerprint)
+            } else {
+                putString(LAST_ROUTE, uri.toString())
+            }
         }
     }
 
