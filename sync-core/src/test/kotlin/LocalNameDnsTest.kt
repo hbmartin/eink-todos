@@ -262,7 +262,7 @@ class LocalNameDnsTest {
         val earlier = CountDownLatch(1)
         val laterStarted = CountDownLatch(1)
         val later = CountDownLatch(1)
-        private val now = AtomicLong()
+        val now = AtomicLong()
         private val earlierFinished = CountDownLatch(1)
         private val workers = object : ThreadPoolExecutor(2, 2, 0, SECONDS, LinkedBlockingQueue()) {
             override fun afterExecute(task: Runnable, failure: Throwable?) = earlierFinished.countDown()
@@ -359,6 +359,106 @@ class LocalNameDnsTest {
                 route.answerEarlierQuery()
                 assertEquals(listOf(address), route.dial())
                 assertEquals(3, route.calls.get())
+            } finally {
+                caller.shutdownNow()
+            }
+        }
+    }
+
+    @Test fun aReplacedVpnDialDoesNotUseUpTheAnswerThatItsReplacementNeeds() {
+        val caller = Executors.newSingleThreadExecutor()
+        lateinit var route: RouteChange
+        route = RouteChange {
+            route.later.await()
+            listOf(address)
+        }
+        route.use {
+            try {
+                val replaced = caller.submit<List<InetAddress>> { route.dial() }
+                assertTrue(route.laterStarted.await(2, SECONDS))
+                route.answerEarlierQuery()
+                // Cancelling a socket does not interrupt its DNS wait, so the old dial still takes the answer.
+                route.dns.routeMayHaveChanged()
+                assertEquals(listOf(oldAddress), replaced.get(2, SECONDS))
+
+                assertEquals(listOf(oldAddress), route.dial())
+                assertEquals(3, route.calls.get())
+            } finally {
+                caller.shutdownNow()
+            }
+        }
+    }
+
+    @Test fun aVpnDialCanFallBackToAnAnswerThatExpiresDuringItsDnsWait() {
+        lateinit var route: RouteChange
+        route = RouteChange {
+            route.now.addAndGet(MILLISECONDS.toNanos(500))
+            route.later.await()
+            listOf(address)
+        }
+        route.use {
+            route.answerEarlierQuery()
+            route.now.addAndGet(MILLISECONDS.toNanos(34_900))
+            assertEquals(listOf(oldAddress), route.dial())
+            assertEquals(2, route.calls.get())
+        }
+    }
+
+    @Test fun aVpnDialCannotFallBackToAnAnswerFromBeforeTheDeviceSlept() {
+        lateinit var route: RouteChange
+        route = RouteChange {
+            route.now.addAndGet(HOURS.toNanos(8))
+            route.later.await()
+            listOf(address)
+        }
+        route.use {
+            route.answerEarlierQuery()
+            val failure = assertFailsWith<UnknownHostException> { route.dial() }
+            assertIs<TimeoutException>(failure.cause)
+        }
+    }
+
+    @Test fun candidatesInOneVpnDialShareTheEarlierAnswerThatItAccepted() {
+        lateinit var route: RouteChange
+        route = RouteChange {
+            if (route.calls.get() == 2) throw UnknownHostException("moving-mac.local")
+            route.later.await()
+            listOf(address)
+        }
+        route.use {
+            route.answerEarlierQuery()
+            route.dns.routeMayHaveChanged()
+            val dial = route.dns.session()
+            assertEquals(listOf(oldAddress), dial.lookup("moving-mac.local"))
+            assertEquals(listOf(oldAddress), dial.lookup("moving-mac.local"))
+            assertEquals(2, route.calls.get())
+        }
+    }
+
+    @Test fun aVpnDialFallsBackAtOnceWhenItsOwnQueryFailsBesideAStalledOne() {
+        val caller = Executors.newSingleThreadExecutor()
+        val stalledCancelled = CountDownLatch(1)
+        lateinit var route: RouteChange
+        route = RouteChange {
+            if (route.calls.get() > 2) throw UnknownHostException("moving-mac.local")
+            try {
+                route.later.await()
+            } catch (failure: InterruptedException) {
+                stalledCancelled.countDown()
+                throw failure
+            }
+            listOf(address)
+        }
+        route.use {
+            try {
+                // A reconnect replaces this dial while its own query stalls.
+                caller.submit<List<InetAddress>> { route.dial() }
+                assertTrue(route.laterStarted.await(2, SECONDS))
+                route.answerEarlierQuery()
+                assertEquals(listOf(oldAddress), route.dial())
+                assertEquals(3, route.calls.get())
+                // Settling the lookup cancels the stalled query. A dial that timed out would leave it running.
+                assertTrue(stalledCancelled.await(2, SECONDS))
             } finally {
                 caller.shutdownNow()
             }
