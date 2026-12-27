@@ -168,7 +168,7 @@ class LocalNameDns internal constructor(
     private var nextSession = 0L
     private var closed = false
 
-    /** Attempts in one session share a query. A new session sends its own if it finds an earlier one stuck. */
+    /** Candidates in one dial share a session. A later dial can add a backup query after the caller timeout. */
     internal fun session(): Dns {
         val session = lock.withLock { nextSession++ }
         return Dns { hostname -> lookup(hostname, session) }
