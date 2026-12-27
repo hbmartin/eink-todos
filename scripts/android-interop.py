@@ -62,6 +62,7 @@ BASELINE_TESTS = {
     "SavedActionsTest#damagedJournalStaysPrivateAndCannotFollowAPairing",
     "SavedActionsTest#failedCleanupIsRetriedOnlyWhenCredentialsAreAbsent",
     "SavedActionsTest#failedRecoveryKeepsQueuedActionsForTheNextRetry",
+    "SavedActionsTest#failedRecoveryRevocationKeepsTheDownloadThatIdentifiesTheOriginal",
     "SavedActionsTest#failedReopenCancelsOnlyItsSwipeWhenTheJournalReturns",
     "SavedActionsTest#failedUndoStopsOfferingRetryWhenTheSwipeExpires",
     "SavedActionsTest#failedUnlinkCannotReuseConsentAfterRestartEvenBeforeTheNextEdit",
@@ -91,6 +92,7 @@ BASELINE_TESTS = {
     "SavedActionsTest#restartConfirmsCheckpointEvenBeforeAnyActionIsDue",
     "SavedActionsTest#restoreKeepsTheOriginalWhenItBecomesReadableAgain",
     "SavedActionsTest#restoreWaitsForMacBeforeReviewingADamagedJournal",
+    "SavedActionsTest#restoringAnOlderCopyKeepsUnreadableRecoveryAcrossRestart",
     "SavedActionsTest#retryRestoresDirectoryCompletionsWithoutAnotherTap",
     "SavedActionsTest#reviewApprovalReplacesAnActiveSwipeTimer",
     "SavedActionsTest#saveWaitsForDurableCancellationAndBackKeepsLastVersion",
@@ -109,6 +111,7 @@ BASELINE_TESTS = {
     "SavedActionsTest#unreadableCredentialCanRenewOnlyForTheVerifiedDocument",
     "SavedActionsTest#unreadableCurrentSelectorCanBeReplacedWithoutChoosingTheOldCheckpoint",
     "SavedActionsTest#unreadableFinishedRecoveryCanRejoinTheFirstMergeAfterRestart",
+    "SavedActionsTest#unreadableRepairsFolderAllowsConfirmedRecoveryOfSelectedEdits",
     "SavedActionsTest#unusableKeyStopsPairingBeforeThePinIsSent",
     "SavedActionsTest#unverifiedDirectoryCannotAcceptTapsOrCreateAnotherJournal",
 }

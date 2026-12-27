@@ -619,6 +619,65 @@ class SavedActionsTest {
         assertFalse(request.exists())
     }
 
+    @Test fun failedRecoveryRevocationKeepsTheDownloadThatIdentifiesTheOriginal() {
+        val tea = phone.add("Tea")
+        phone.install()
+        phone.start()
+        assertTrue(runBlocking { phone.repository.complete(tea.id, true) })
+        phone.kill()
+        val download = phone.directory.resolve("local.download")
+        val recovery = phone.directory.resolve("local.recovery")
+        download.writeBytes(ByteArray(16) { 1 })
+        recovery.writeBytes(ByteArray(16) { 2 })
+        try {
+            assertTrue(recovery.setWritable(false, false))
+            assertTrue(phone.directory.setWritable(false, false))
+            phone.start()
+            assertTrue(isCompleted(tea))
+            assertEquals(16L, download.length())
+            phone.start()
+            assertTrue(isCompleted(tea))
+        } finally {
+            assertTrue(phone.directory.setWritable(true, true))
+            recovery.setWritable(true, true)
+        }
+        phone.start()
+        assertTrue(isCompleted(tea))
+        assertFalse(download.exists() || recovery.exists())
+    }
+
+    private fun selectorBytes(id: java.util.UUID) = java.nio.ByteBuffer.allocate(16)
+        .putLong(id.mostSignificantBits).putLong(id.leastSignificantBits).array()
+
+    @Test fun unreadableRepairsFolderAllowsConfirmedRecoveryOfSelectedEdits() {
+        val tea = phone.add("Tea")
+        phone.install()
+        phone.start()
+        assertTrue(runBlocking { phone.repository.complete(tea.id, true) })
+        phone.kill()
+        val id = java.util.UUID.randomUUID()
+        val directory = phone.directory
+        assertTrue(directory.resolve("local").renameTo(directory.resolve("local.copy-$id")))
+        directory.resolve("local.current").writeBytes(selectorBytes(id))
+        val repairs = directory.resolve("local.repairs")
+        assertTrue(repairs.mkdir())
+        try {
+            assertTrue(repairs.setReadable(false, false))
+            phone.start()
+            if (phone.state.startupBlock == StartupBlock.STORAGE) {
+                phone.repository.restoreFromMac(StartupBlock.STORAGE)
+                phone.awaitStorage()
+            }
+            assertTrue(phone.state.isPaired && isCompleted(tea))
+            phone.start()
+            assertEquals(1, phone.state.local.pending)
+        } finally {
+            directory.listFiles()?.filter { it.name.startsWith("local.repairs") }?.forEach {
+                it.setReadable(true, true)
+            }
+        }
+    }
+
     @Test fun failedUnlinkCannotReuseConsentAfterRestartEvenBeforeTheNextEdit() {
         val tea = phone.add("Tea")
         phone.install()
@@ -677,7 +736,13 @@ class SavedActionsTest {
         assertEquals(1, phone.state.local.pending)
     }
 
-    @Test fun unreadableFinishedRecoveryCanRejoinTheFirstMergeAfterRestart() {
+    @Test fun unreadableFinishedRecoveryCanRejoinTheFirstMergeAfterRestart() =
+        recoverCompletionAfterRestart(restoreOlderCopy = false)
+
+    @Test fun restoringAnOlderCopyKeepsUnreadableRecoveryAcrossRestart() =
+        recoverCompletionAfterRestart(restoreOlderCopy = true)
+
+    private fun recoverCompletionAfterRestart(restoreOlderCopy: Boolean) {
         val tea = phone.add("Tea")
         phone.install()
         val file = phone.directory.resolve("local")
@@ -689,9 +754,13 @@ class SavedActionsTest {
         val finished = phone.directory.resolve("local.copy-$id")
         file.copyTo(finished)
         file.writeBytes(earlier)
+        if (restoreOlderCopy) {
+            val old = java.util.UUID.randomUUID()
+            phone.directory.resolve("local.current").writeBytes(selectorBytes(old))
+            phone.directory.resolve("local.copy-$old").writeBytes(byteArrayOf(0))
+        }
         val recovery = phone.directory.resolve("local.recovery")
-        val pointer = java.nio.ByteBuffer.allocate(16).putLong(id.mostSignificantBits)
-            .putLong(id.leastSignificantBits).array()
+        val pointer = selectorBytes(id)
         recovery.writeBytes(pointer)
         try {
             assertTrue(recovery.setReadable(false, false))
@@ -700,6 +769,13 @@ class SavedActionsTest {
             phone.repository.restoreFromMac(StartupBlock.STORAGE)
             phone.awaitStorage()
             assertTrue(phone.state.isPaired)
+            if (restoreOlderCopy) {
+                phone.sync()
+                assertEquals(StartupBlock.DOCUMENT, phone.state.startupBlock)
+                phone.repository.restoreFromMac()
+                phone.awaitStorage()
+                assertEquals(null, phone.state.startupBlock)
+            }
             phone.start()
             assertTrue(recovery.setReadable(true, true))
             assertTrue(pointer.contentEquals(recovery.readBytes()))
