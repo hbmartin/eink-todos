@@ -9,9 +9,12 @@ plugins {
 tasks.withType<com.github.benmanes.gradle.versions.updates.DependencyUpdatesTask> {
     checkForGradleUpdate = true
     rejectVersionIf {
-        listOf("-RC", "-Beta", "-alpha", "-rc", "-beta", "-dev").any { word ->
-            candidate.version.contains(word)
-        }
+        // Keep the pinned Detekt release visible until a v2 beta is published.
+        val detekt = candidate.group == "dev.detekt" ||
+            (candidate.group == "me.haroldmartin" && candidate.module == "hbmartin-detekt-rules") ||
+            (candidate.group == "io.nlopez.compose.rules" && candidate.module == "detekt")
+        val detektBeta = detekt && candidate.version.matches(Regex("""2\.\d+\.\d+-beta\.?\d+"""))
+        candidate.version != currentVersion && !detektBeta && isPreRelease(candidate.version)
     }
 }
 

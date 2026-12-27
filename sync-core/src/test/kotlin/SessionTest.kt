@@ -1,12 +1,13 @@
 package me.haroldmartin.todos.sync
 
 import com.fasterxml.jackson.dataformat.cbor.databind.CBORMapper
+import mockwebserver3.MockResponse
+import mockwebserver3.MockWebServer
+import okhttp3.Headers.Companion.headersOf
 import okhttp3.Protocol
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
-import okhttp3.mockwebserver.MockResponse
-import okhttp3.mockwebserver.MockWebServer
 import okhttp3.tls.HandshakeCertificates
 import okhttp3.tls.HeldCertificate
 import okio.ByteString
@@ -250,7 +251,7 @@ class SessionTest {
         val digest = cert.certificate.encoded.toByteString().sha256().hex()
         val server = MockWebServer()
         server.protocols = listOf(Protocol.HTTP_1_1)
-        server.useHttps(tls.sslSocketFactory(), false)
+        server.useHttps(tls.sslSocketFactory())
         server.start()
         val address = endpoint("127.0.0.1:${server.port}")
         val seed = Document()
@@ -308,7 +309,8 @@ class SessionTest {
                         override fun onClosed(webSocket: WebSocket, code: Int, reason: String) = disconnected()
                         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) = disconnected()
                     }
-                    server.enqueue(MockResponse().withWebSocketUpgrade(listener).addHeader("X-Todos-Features", FEATURES))
+                    server.enqueue(MockResponse.Builder().webSocketUpgrade(listener)
+                        .addHeader("X-Todos-Features", FEATURES).build())
                     return NetworkSession(pairing, directory.resolve("repo"), { listOf(invalid, address) }) { event, _ ->
                         events.offer(event)
                         // Exercise pump before the transport close callback can run.
@@ -331,7 +333,7 @@ class SessionTest {
                 Replica(file).use { local ->
                     connect().use { live ->
                         expect(HostEvent.CONNECTED)
-                        assertEquals(FEATURES, server.takeRequest().getHeader("X-Todos-Features"))
+                        assertEquals(FEATURES, server.takeRequest().headers["X-Todos-Features"])
                         awaitSync(live, local, "initial sync")
                         val socket = sockets.remove()
                         fun report(state: String) {
@@ -376,7 +378,7 @@ class SessionTest {
                         expect(HostEvent.REVOKED)
                     }
                 }
-                server.enqueue(MockResponse().setResponseCode(403).addHeader("X-Todos-Revoked", "1"))
+                server.enqueue(MockResponse(403, headersOf("X-Todos-Revoked", "1")))
                 HostDialer(pairing, { listOf(invalid, address) }) { event, _ -> events.offer(event) }.use { dialer ->
                     dialer.connect()
                     expect(HostEvent.REVOKED)
@@ -385,7 +387,7 @@ class SessionTest {
             }
         } finally {
             seed.free()
-            server.shutdown()
+            server.close()
             directory.toFile().deleteRecursively()
         }
     }
