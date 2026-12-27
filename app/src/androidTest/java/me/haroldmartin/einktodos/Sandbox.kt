@@ -65,7 +65,6 @@ internal class Sandbox : AutoCloseable {
     private val status: SyncStatus
     private val pairing: Pairing
     private var process: Process? = null
-    private var replica: Replica? = null
 
     @Volatile var now = 1_000_000L
     @Volatile var isCheckpointBroken = false
@@ -156,7 +155,7 @@ internal class Sandbox : AutoCloseable {
                 Replica(file) { directory ->
                     if (isCheckpointBroken || checkpointChecksLeft-- <= 0) throw IOException("Test directory sync failure")
                     FileChannel.open(directory).use { it.force(true) }
-                }.also { replica = it }
+                }
             },
             journal = { file, pair, id ->
                 if (isJournalUnavailable) throw IOException("Test journal open failure")
@@ -237,10 +236,9 @@ internal class Sandbox : AutoCloseable {
     /** Merge with the Mac as a connected session does, then publish the result. */
     fun sync() = runBlocking {
         withContext(checkNotNull(process)) {
-            val local = checkNotNull(replica)
-            repository.afterExchange(local, local.merge(mac, status))
-            // A first download can also open the previous checkpoint to merge its edits.
-            replica = local
+            repository.exchange {
+                java.util.concurrent.CompletableFuture.completedFuture(mac).thenApply { merge(it, status) }.get()
+            }
         }
     }
 

@@ -14,12 +14,31 @@ import androidx.compose.ui.Modifier
 import me.haroldmartin.riso.RisoButton
 import me.haroldmartin.riso.RisoButtonEmphasis
 import me.haroldmartin.todos.sync.Change
+import me.haroldmartin.todos.sync.InvalidCheckpointException
 import me.haroldmartin.todos.sync.LocalState
+import me.haroldmartin.todos.sync.Pairing
 import me.haroldmartin.todos.sync.PendingAction
 import me.haroldmartin.todos.sync.TodoItem
+import java.util.concurrent.CompletionException
+import java.util.concurrent.ExecutionException
 
 internal enum class SavePause { CHECKPOINT, DIRECTORY, JOURNAL }
 internal enum class StartupBlock { READ, DOCUMENT, STORAGE, CLEANUP }
+
+// DocHandle.withDocument returns a future. Only a checkpoint decode failure
+// authorizes offering Restore, even when discovered inside the first merge.
+internal fun Throwable.isInvalidCheckpoint(): Boolean = when (this) {
+    is InvalidCheckpointException -> true
+    is ExecutionException, is CompletionException -> cause?.isInvalidCheckpoint() == true
+    else -> false
+}
+
+internal fun ScreenState.blockOpen(pair: Pairing, failure: Throwable, retrying: Boolean = false) = copy(
+    startupBlock = if (failure.isInvalidCheckpoint()) StartupBlock.DOCUMENT else StartupBlock.STORAGE,
+    recoveryDocument = pair.document.toString(),
+    message = if (retrying) "Could not restore. Check device storage and retry." else null,
+)
+
 internal enum class Operation { COMPLETE, REOPEN, REMOVE, UNDO }
 internal data class ActionKey(val todo: String, val operation: Operation)
 

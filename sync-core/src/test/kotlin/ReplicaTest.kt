@@ -49,6 +49,82 @@ class ReplicaTest {
         }
     }
 
+    @Test fun damagedSelectorsRequireConsentAndKeepAllEarlierCopiesAcrossInterruptions() {
+        val directory = Files.createTempDirectory("selectors")
+        val remote = seed()
+        try {
+            Repo.load().use { repo ->
+                val status = SyncStatus(repo.create().get().url)
+                for (name in listOf("local.current", "local.download", "local.recovery")) {
+                    val folder = Files.createDirectory(directory.resolve(name))
+                    val file = folder.resolve("local")
+                    val previous = folder.resolve("local.copy-" + UUID.randomUUID())
+                    for (path in listOf(file, previous)) Replica(path).use { it.merge(remote, status) }
+                    val saved = listOf(file, previous).associateWith { Files.readAllBytes(it) }
+                    val selector = folder.resolve(name)
+                    val broken = ByteArray(if (name == "local.current") 3 else 17)
+                    Files.write(selector, broken)
+                    fun location() = ReplicaLocation(file)
+                    assertFailsWith<java.io.IOException> { location().open(false, ::Replica) }
+                    val blocked = ReplicaLocation(file) { throw java.io.IOException("Interrupted staging") }
+                    assertFailsWith<java.io.IOException> { blocked.open(true, ::Replica) }
+                    assertFailsWith<java.io.IOException> { location().open(false, ::Replica) }
+                    assertContentEquals(broken, Files.readAllBytes(selector))
+                    location().open(true, ::Replica).use { assertFalse(it.state.initialized) }
+                    location().open(false, ::Replica).use { fresh ->
+                        assertFalse(fresh.state.initialized)
+                        fresh.merge(remote, status)
+                        val item = TodoItem("", work, "New edit")
+                        fresh.save(fresh.edit(item), item)
+                    }
+                    assertFailsWith<java.io.IOException> { blocked.open(false, ::Replica) }
+                    repeat(2) {
+                        location().open(false, ::Replica).use { local ->
+                            assertEquals("New edit", local.state.drafts.waiting.single().title)
+                        }
+                    }
+                    saved.forEach { (path, bytes) -> assertContentEquals(bytes, Files.readAllBytes(path)) }
+                }
+            }
+        } finally {
+            remote.free()
+            directory.toFile().deleteRecursively()
+        }
+    }
+
+    @Test fun repairedSelectorRecoversUnsentEditsBeforeTheFirstMacSnapshot() {
+        val directory = Files.createTempDirectory("selector-retry")
+        val file = directory.resolve("local")
+        val id = UUID.randomUUID()
+        val selector = directory.resolve("local.current")
+        val remote = seed()
+        try {
+            Repo.load().use { repo ->
+                val status = SyncStatus(repo.create().get().url)
+                Replica(directory.resolve("local.copy-$id")).use { previous ->
+                    previous.merge(remote, status)
+                    val item = TodoItem("", work, "Recovered")
+                    previous.save(previous.edit(item), item)
+                }
+                Files.write(selector, byteArrayOf(1))
+                ReplicaLocation(file).open(true, ::Replica).use { fresh ->
+                    Checkpoint(selector).write {
+                        it.writeLong(id.mostSignificantBits)
+                        it.writeLong(id.leastSignificantBits)
+                    }
+                    fresh.merge(remote, status)
+                }
+                ReplicaLocation(file).open(false, ::Replica).use {
+                    assertEquals("Recovered", it.state.drafts.waiting.single().title)
+                    assertEquals(1, it.state.pending)
+                }
+            }
+        } finally {
+            remote.free()
+            directory.toFile().deleteRecursively()
+        }
+    }
+
     @Test fun firstDownloadMergesRecoveredDraftsAndKeepsLaterEditsOnTheSelectedCopy() {
         val directory = Files.createTempDirectory("download")
         val file = directory.resolve("local")

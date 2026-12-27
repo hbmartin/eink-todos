@@ -24,7 +24,6 @@ import me.haroldmartin.todos.sync.ActionJournal
 import me.haroldmartin.todos.sync.Change
 import me.haroldmartin.todos.sync.EditSession
 import me.haroldmartin.todos.sync.HostEvent
-import me.haroldmartin.todos.sync.InvalidCheckpointException
 import me.haroldmartin.todos.sync.LocalState
 import me.haroldmartin.todos.sync.NetworkSession
 import me.haroldmartin.todos.sync.Pairing
@@ -113,6 +112,7 @@ internal enum class NetworkMode { OFF, DISCOVER, SYNC }
 
 internal fun ScreenState.networkMode(active: Boolean) = when {
     !active || isAccessMissing -> NetworkMode.OFF
+    isPaired && startupBlock != null -> NetworkMode.OFF
     !isPaired || isStopped || isSaveBlocked -> NetworkMode.DISCOVER
     else -> NetworkMode.SYNC
 }
@@ -193,7 +193,7 @@ internal class TodoRepository(
         scope.launch {
             while (true) {
                 delay(POLL_MS)
-                if (isActive && session != null) exchange()
+                if (isActive) session?.let { live -> exchange { live.pump(this) } }
             }
         }
     }
@@ -256,14 +256,7 @@ internal class TodoRepository(
     private fun open(pair: Pairing, recovery: StartupBlock? = null) {
         val confirmed = recovery?.takeIf { state.value.recoveryDocument == pair.document.toString() }
         val local = runCatching { files.open(pair, confirmed) }.getOrElse { failure ->
-            val isInvalid = failure is InvalidCheckpointException
-            update {
-                copy(
-                    startupBlock = if (isInvalid) StartupBlock.DOCUMENT else StartupBlock.STORAGE,
-                    recoveryDocument = pair.document.toString(),
-                    message = recovery?.let { "Could not restore. Check device storage and retry." },
-                )
-            }
+            update { blockOpen(pair, failure, retrying = recovery != null) }
             return
         }
         activate(pair, local)
@@ -402,23 +395,30 @@ internal class TodoRepository(
         }
     }
 
-    private fun exchange() {
-        val live = session ?: return
+    // The production session and isolated test Mac both run on the serial dispatcher.
+    internal fun exchange(pump: Replica.() -> Boolean) {
         val local = replica ?: return
+        val pair = pairing
+        if (pair == null || state.value.startupBlock != null) return
         runCatching {
-            afterExchange(local, live.pump(local))
-        }.onFailure {
+            afterExchange(local, local.pump())
+        }.onFailure { failure ->
             if (local.needsRecovery) {
                 pauseForRecovery()
             } else {
                 disconnect()
-                update { copy(message = "Could not sync. Your saved edits are on this device.") }
+                update {
+                    if (!local.state.initialized && failure.isInvalidCheckpoint()) {
+                        blockOpen(pair, failure)
+                    } else {
+                        copy(message = "Could not sync. Your saved edits are on this device.")
+                    }
+                }
             }
         }
     }
 
-    // The production session and isolated test Mac both publish merges on the serial dispatcher.
-    internal fun afterExchange(local: Replica, isSent: Boolean) {
+    private fun afterExchange(local: Replica, isSent: Boolean) {
         val received = local.state
         if (!state.value.local.initialized && received.initialized) {
             if (!replayOnOpen(local)) return pauseForRecovery()

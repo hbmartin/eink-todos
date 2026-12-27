@@ -592,6 +592,39 @@ class SavedActionsTest {
         assertTrue(original.contentEquals(file.readBytes()))
     }
 
+    @Test fun lateCorruptionSurvivesRestartAndRetryCanRecoverTheUnsentEdit() {
+        val tea = phone.add("Tea")
+        phone.install()
+        phone.start()
+        assertTrue(runBlocking { phone.repository.complete(tea.id, true) })
+        phone.kill()
+        val file = phone.directory.resolve("local")
+        val original = file.readBytes()
+        phone.isOriginalUnreadable = true
+        phone.start()
+        phone.repository.restoreFromMac(StartupBlock.STORAGE)
+        phone.await { it.isPaired }
+        phone.isOriginalUnreadable = false
+        phone.nextOriginalFailure = OutOfMemoryError("Test resource failure")
+        phone.sync()
+        assertEquals(null, phone.state.startupBlock)
+        assertFalse(phone.state.local.initialized)
+        file.writeBytes(byteArrayOf(1))
+        phone.sync()
+        assertEquals(StartupBlock.DOCUMENT, phone.state.startupBlock)
+        val expected = checkNotNull(phone.state.recoveryDocument)
+        phone.start()
+        assertEquals(StartupBlock.DOCUMENT, phone.state.startupBlock)
+        assertEquals(expected, phone.state.recoveryDocument)
+        file.writeBytes(original)
+        phone.repository.retryStartup()
+        phone.awaitStorage()
+        assertEquals(null, phone.state.startupBlock)
+        assertTrue(isCompleted(tea))
+        assertEquals(1, phone.state.local.pending)
+        assertTrue(phone.directory.listFiles()!!.none { it.name.startsWith("local.unreadable-") })
+    }
+
     @Test fun transientConfirmationFailureKeepsUnsentEditsOnTheOriginal() {
         val tea = phone.add("Tea")
         phone.install()
