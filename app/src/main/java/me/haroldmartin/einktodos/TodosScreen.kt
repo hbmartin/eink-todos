@@ -68,6 +68,9 @@ internal class BrowserModel : ViewModel() {
     var pending by mutableStateOf<LaunchTarget?>(null)
     val hasPrevious get() = pages.size > 1
 
+    // Keep the target queued while the list screen shows connection status and access to Settings.
+    fun isOpeningTarget(state: ScreenState) = pending != null && state.local.initialized
+
     fun receive(intent: Intent) {
         // Recents restarts a finished task with the intent from its last tap.
         val isReplay = intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0

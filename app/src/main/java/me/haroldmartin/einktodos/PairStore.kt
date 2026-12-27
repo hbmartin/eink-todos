@@ -29,6 +29,7 @@ internal class PairStore(
     private fun key(): SecretKey {
         val existing = keyStore.getKey(ALIAS, null)
         if (existing is SecretKey) return existing
+        check(existing == null && isAbsent())
         val purposes = KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
         val spec = KeyGenParameterSpec.Builder(ALIAS, purposes)
             .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
@@ -48,15 +49,29 @@ internal class PairStore(
             if (!isAbsent()) throw missing
             return null
         }
+        return Pairing(decrypt(bytes).decodeToString())
+    }
+
+    // A key can still be listed after Android stops allowing encryption or decryption.
+    fun verifyKey() {
+        val probe = "todos-sync".encodeToByteArray()
+        check(decrypt(encrypt(probe)).contentEquals(probe))
+    }
+
+    private fun decrypt(bytes: ByteArray): ByteArray {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(TAG_BITS, bytes.copyOf(IV_SIZE)))
-        return Pairing(cipher.doFinal(bytes, IV_SIZE, bytes.size - IV_SIZE).decodeToString())
+        return cipher.doFinal(bytes, IV_SIZE, bytes.size - IV_SIZE)
+    }
+
+    private fun encrypt(bytes: ByteArray): ByteArray {
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, key())
+        return cipher.iv + cipher.doFinal(bytes)
     }
 
     fun write(pair: Pairing) {
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.ENCRYPT_MODE, key())
-        val encrypted = cipher.iv + cipher.doFinal(pair.link.encodeToByteArray())
+        val encrypted = encrypt(pair.link.encodeToByteArray())
         val stream = file.startWrite()
         try {
             stream.write(encrypted)

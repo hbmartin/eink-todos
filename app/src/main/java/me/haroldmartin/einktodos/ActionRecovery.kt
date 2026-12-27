@@ -19,7 +19,7 @@ import me.haroldmartin.todos.sync.PendingAction
 import me.haroldmartin.todos.sync.TodoItem
 
 internal enum class SavePause { CHECKPOINT, DIRECTORY, JOURNAL }
-internal enum class StartupBlock { READ, DOCUMENT, CLEANUP }
+internal enum class StartupBlock { READ, DOCUMENT, STORAGE, CLEANUP }
 internal enum class Operation { COMPLETE, REOPEN, REMOVE, UNDO }
 internal data class ActionKey(val todo: String, val operation: Operation)
 
@@ -65,10 +65,17 @@ internal fun RetryStartup(block: StartupBlock, repository: TodoRepository) {
                 Heading("Could not open saved todos")
                 Text("Your pairing and pending actions are still saved. Check device storage and retry.")
             }
+            StartupBlock.STORAGE -> {
+                Heading("Could not open saved todos")
+                Text("Check available memory and device storage, then retry. Your pending actions are still saved.")
+            }
         }
         RisoButton(onClick = repository::retryStartup) { Text("Retry") }
-        if (block == StartupBlock.READ) UnpairControls(repository)
-        if (block == StartupBlock.DOCUMENT) RestoreControls(repository)
+        when (block) {
+            StartupBlock.DOCUMENT -> RestoreControls(repository)
+            StartupBlock.READ, StartupBlock.STORAGE -> UnpairControls(repository)
+            StartupBlock.CLEANUP -> Unit
+        }
     }
 }
 
@@ -83,6 +90,7 @@ private fun RestoreControls(repository: TodoRepository) {
             RisoButton(onClick = { isConfirming = false }) { Text("Cancel") }
         } else {
             RisoButton(onClick = { isConfirming = true }) { Text("Restore from Mac") }
+            UnpairControls(repository)
         }
     }
 }

@@ -39,11 +39,13 @@ BASELINE_TESTS = {
     "NavigationTest#deleteInConfirmationDiscardsDraftOnce",
     "NavigationTest#directoryPauseOffersRetryAndConfirmedUnpair",
     "NavigationTest#failedCleanupBlocksPairingUntilRetry",
+    "NavigationTest#pendingWidgetTargetShowsMacStatusDuringRestoreAndOpensAfterSync",
     "NavigationTest#quickAddReturnsToTheFilteredList",
     "NavigationTest#repeatedWidgetTapsKeepEditsAndTheList",
     "NavigationTest#rotationAndRecentsKeepTheOpenReminderAndTheList",
     "NavigationTest#saveDuringUndoKeepsTheDraftPastExpiryAndRotation",
     "NavigationTest#singleAndGroupedRemindersReturnToTheFilteredList",
+    "NavigationTest#unreadableDocumentAllowsConfirmedUnpairEvenAfterRestoreFails",
     "NavigationTest#unreadableDocumentCanBeRestoredWithoutDiscardingActions",
     "NavigationTest#unreadablePairingCanBeDiscardedOnlyAfterConfirmation",
     "NavigationTest#widgetKeepsRecoveryInstructionsAfterAnError",
@@ -58,13 +60,17 @@ BASELINE_TESTS = {
     "SavedActionsTest#failedReopenCancelsOnlyItsSwipeWhenTheJournalReturns",
     "SavedActionsTest#failedUndoStopsOfferingRetryWhenTheSwipeExpires",
     "SavedActionsTest#failedUnpairKeepsScheduledSyncUntilCredentialRemovalSucceeds",
+    "SavedActionsTest#firstSnapshotSchedulesRemindersEvenWhenReplayIsBlocked",
     "SavedActionsTest#fullDiskDuringProofUpgradeKeepsTheVerifiedDocumentUsable",
     "SavedActionsTest#keyDeletionFailureDoesNotBlockCleanupOrReuseOfTheDocument",
     "SavedActionsTest#macCompletionRetiresOnlyApplicableWarnings",
     "SavedActionsTest#missingJournalCannotTurnAFailedCompletionIntoADeletion",
     "SavedActionsTest#missingJournalDuringCheckpointRetryPreservesTheQueue",
+    "SavedActionsTest#pairAgainKeepsLiveEditsWhenTheCheckpointIsUnreadable",
+    "SavedActionsTest#pairAgainWaitsForLocalDurabilityBeforeSendingPin",
     "SavedActionsTest#partialReplayRebuildsTimersEvenAfterAnotherFailure",
     "SavedActionsTest#previouslyConfirmedQueueAcceptsTapsDuringDirectoryFailure",
+    "SavedActionsTest#resourceFailureDuringRestoreNeverMovesAHealthyCheckpoint",
     "SavedActionsTest#restartConfirmsCheckpointEvenBeforeAnyActionIsDue",
     "SavedActionsTest#restoreKeepsTheOriginalWhenItBecomesReadableAgain",
     "SavedActionsTest#restoreWaitsForMacBeforeReviewingADamagedJournal",
@@ -79,6 +85,7 @@ BASELINE_TESTS = {
     "SavedActionsTest#uncertainUndoKeepsItsIdentityThroughFailedRetriesAndDamage",
     "SavedActionsTest#uncertainUndoSurvivesRetryAndRestart",
     "SavedActionsTest#unpairForgetsAcceptedActionsAndKeepsSavedEdits",
+    "SavedActionsTest#unusableKeyStopsPairingBeforeThePinIsSent",
     "SavedActionsTest#unverifiedDirectoryCannotAcceptTapsOrCreateAnotherJournal",
 }
 # The app stops after each phase, including during the editor confirmation.
@@ -249,7 +256,7 @@ def reset(*permissions):
 
 
 def baseline():
-    reset("POST_NOTIFICATIONS")
+    reset("POST_NOTIFICATIONS", "ACCESS_LOCAL_NETWORK")
     classes = sorted({test.partition("#")[0] for test in BASELINE_TESTS})
     run_tests(classes, BASELINE_TESTS, timeout=600)
     print("Passed launch, navigation, saved actions and grouped alerts", flush=True)

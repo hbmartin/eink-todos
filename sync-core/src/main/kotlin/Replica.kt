@@ -5,8 +5,16 @@ import org.automerge.Document
 import org.automerge.ObjectId
 import java.io.DataInputStream
 import java.io.DataOutputStream
+import java.io.EOFException
+import java.io.IOException
+import java.io.UTFDataFormatException
 import java.nio.file.Files
 import java.nio.file.Path
+import java.time.DateTimeException
+
+/** The stored bytes failed decoding. Only this failure permits archiving a checkpoint for restore. */
+class InvalidCheckpointException internal constructor(cause: Exception) :
+    IOException("Invalid local checkpoint", cause)
 
 data class LocalState(
     val snapshot: Snapshot = Snapshot(),
@@ -38,18 +46,20 @@ class Replica internal constructor(private val file: Path, private val checkpoin
 
     private fun load() {
         DataInputStream(Files.newInputStream(file).buffered()).use { input ->
-            require(input.readInt() == 1)
-            val count = input.readInt()
-            require(count >= 0)
-            val drafts = Drafts(input.items(), input.items())
-            val doc = Document.load(input.readBytes())
+            val (count, drafts, doc) = decodeCheckpoint {
+                require(input.readInt() == 1)
+                val count = input.readInt()
+                require(count >= 0)
+                val drafts = Drafts(input.items(), input.items())
+                Triple(count, drafts, Document.load(input.readBytes()))
+            }
             try {
                 replacement?.let {
                     check(doc.heads.toSet() == it.heads && count == it.pending && drafts == it.drafts) {
                         "Local checkpoint does not match the interrupted save"
                     }
                 }
-                val next = LocalState(doc.snapshot(), drafts, count, true)
+                val next = LocalState(decodeCheckpoint { doc.snapshot() }, drafts, count, true)
                 current?.free()
                 current = doc
                 state = next
@@ -199,10 +209,20 @@ class Replica internal constructor(private val file: Path, private val checkpoin
     private fun commit(doc: Document, drafts: Drafts, pending: Int, confirmed: Boolean = false) {
         val snapshot = doc.snapshot()
         val next = LocalState(snapshot, drafts.reconcile(snapshot, confirmed), pending, true)
+        persist(doc, next)
+    }
+
+    /** The live replica remains authoritative during renewal, even if its file has disappeared. */
+    fun saveForPairing() {
+        check(!needsRecovery)
+        current?.let { persist(it, state) }
+    }
+
+    private fun persist(doc: Document, next: LocalState) {
         try {
             checkpoint.write { output ->
                 output.writeInt(1)
-                output.writeInt(pending)
+                output.writeInt(next.pending)
                 output.items(next.drafts.waiting)
                 output.items(next.drafts.orphaned)
                 output.write(doc.save())
@@ -213,10 +233,10 @@ class Replica internal constructor(private val file: Path, private val checkpoin
             // document still has a legacy alias such as UTC.
             fun canonical(item: TodoItem) = item.copy(due = item.due?.let { DueDate.parse(it.encode()) })
             val journal = Drafts(next.drafts.waiting.map(::canonical), next.drafts.orphaned.map(::canonical))
-            replacement = Replacement(doc.heads.toSet(), pending, journal)
+            replacement = Replacement(doc.heads.toSet(), next.pending, journal)
             return retryCheckpoint()
         }
-        current?.free()
+        if (doc !== current) current?.free()
         current = doc
         state = next
     }
@@ -225,6 +245,18 @@ class Replica internal constructor(private val file: Path, private val checkpoin
         current?.free()
         current = null
     }
+}
+
+private inline fun <T> decodeCheckpoint(decode: () -> T): T = try {
+    decode()
+} catch (failure: Exception) {
+    // Automerge's native decoder reports malformed bytes with a package-private exception.
+    when (failure) {
+        is EOFException, is UTFDataFormatException, is IllegalArgumentException, is DateTimeException,
+        is ClassCastException, is NoSuchElementException, is IndexOutOfBoundsException -> Unit
+        else -> if (failure.javaClass.name != "org.automerge.AutomergeException") throw failure
+    }
+    throw InvalidCheckpointException(failure)
 }
 
 private fun DataOutputStream.items(values: List<TodoItem>) {
@@ -243,8 +275,11 @@ private fun DataOutputStream.items(values: List<TodoItem>) {
     }
 }
 
-private fun DataInputStream.items() = List(readInt()) {
-    fun text() = ByteArray(readInt()).also { readFully(it) }.decodeToString()
+// This input is a buffered regular file. Reject impossible counts before allocating from them.
+private fun DataInputStream.sizeField() = readInt().also { require(it in 0..available()) }
+
+private fun DataInputStream.items() = List(sizeField()) {
+    fun text() = ByteArray(sizeField()).also { readFully(it) }.decodeToString()
     TodoItem(readUTF(), readUTF(), text(), text(), readBoolean(),
         readUTF().takeIf { it.isNotEmpty() }?.let(DueDate::parse), Priority.entries[readInt()])
 }

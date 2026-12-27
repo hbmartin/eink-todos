@@ -18,6 +18,55 @@ class ReplicaTest {
     private val work = UUID.randomUUID().toString()
     private val home = UUID.randomUUID().toString()
 
+    @Test fun restoreRequiresMalformedCheckpointBytes() {
+        val directory = Files.createTempDirectory("decode")
+        val file = directory.resolve("local")
+        try {
+            val failure = assertFailsWith<java.io.IOException> { Replica(directory) }
+            assertFalse(failure is InvalidCheckpointException)
+            for (bytes in listOf(
+                byteArrayOf(1),
+                java.nio.ByteBuffer.allocate(12).putInt(1).putInt(0).putInt(Int.MAX_VALUE).array(),
+                java.nio.ByteBuffer.allocate(20).putInt(1).putInt(0).putInt(0).putInt(0).putInt(1234).array(),
+            )) {
+                Files.write(file, bytes)
+                assertFailsWith<InvalidCheckpointException> { Replica(file) }
+                assertContentEquals(bytes, Files.readAllBytes(file))
+            }
+        } finally {
+            directory.toFile().deleteRecursively()
+        }
+    }
+
+    @Test fun renewalRestoresTheLiveCheckpointWithoutCreatingAnEdit() {
+        val directory = Files.createTempDirectory("renew")
+        val file = directory.resolve("local")
+        val remote = seed()
+        try {
+            Repo.load().use { repo ->
+                Replica(file).use { local ->
+                    local.saveForPairing()
+                    assertTrue(Files.notExists(file))
+                    local.merge(remote, SyncStatus(repo.create().get().url))
+                    val draft = TodoItem("", work, "Unsent", notes = "Keep these notes")
+                    local.save(local.edit(draft), draft)
+                    val before = local.state
+                    Files.delete(file)
+                    local.saveForPairing()
+                    assertSame(before, local.state)
+                    Replica(file).use { assertEquals(before, it.state) }
+                    val item = before.drafts.waiting.single()
+                    local.complete(item.id, true)
+                    assertEquals(2, local.state.pending)
+                    assertTrue(local.state.snapshot.items.single { it.id == item.id }.completed)
+                }
+            }
+        } finally {
+            remote.free()
+            directory.toFile().deleteRecursively()
+        }
+    }
+
     @Test fun legacyZoneDeadlinesAndDateEdits() {
         val phone = ZoneId.of("America/Los_Angeles")
         for (zone in listOf("UTC", "GMT", "Etc/UTC", "UT")) {

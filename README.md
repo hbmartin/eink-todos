@@ -12,9 +12,13 @@ Use Apple Reminders on an Android 10+ device through [Todos-Mac](https://github.
 
 If discovery fails, check local network permission and try a typed address. If a pairing was revoked, choose **Pair again** for the same document. **Unpair** forgets the credential and cancels background tasks and alerts. The private document and unsent edits remain available when you pair with the same document again. Clearing Android app data erases them.
 
+Android checks the pairing key before sending a PIN. **Pair again** also saves the open document, including unsent edits. If either check fails, the app tells you the PIN was not sent. You can reenter it after resolving the problem if the Mac still shows it as valid.
+
 If you see **Finish unpairing**, check storage and tap **Retry**. Android removes the remaining action files before you can enter a new PIN. If you see **Could not open local data**, **Retry** reads the saved pairing again and preserves its files. If you cannot recover it, choose **Unpair** and confirm to start a new pairing. This discards pending actions and their private recovery copies. Saved edits stay on the device.
 
-If you see **Could not open saved todos**, check storage and tap **Retry** first. If the file remains unreadable, choose **Restore from Mac** and confirm. Android keeps a private copy of the unreadable file, keeps your pairing and waits for the Mac to send the lists. Pending actions can then be applied or reviewed. Edits that only existed in the unreadable file may be lost.
+If you see **Could not open saved todos**, check memory and storage and tap **Retry** first. If Android detects damaged data, you can choose **Restore from Mac** and confirm. Android keeps a private copy, retains your pairing and waits for the Mac to send the lists. Pending actions can then be applied or reviewed. Edits that only existed in the unreadable file may be lost. **Unpair** is also available and requires confirmation. It discards pending actions and leaves the document file on the device.
+
+If you opened a reminder or widget while waiting for the lists, you can check connection status and use **Settings**. The app opens the todo when it becomes available.
 
 | Status | What to do |
 | --- | --- |
