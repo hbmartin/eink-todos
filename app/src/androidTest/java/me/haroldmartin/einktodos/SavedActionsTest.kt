@@ -592,6 +592,128 @@ class SavedActionsTest {
         assertTrue(original.contentEquals(file.readBytes()))
     }
 
+    @Test fun readOnlyDirectoryDoesNotHideRecoveredTodosAndCleanupRetriesOnRestart() {
+        val tea = phone.add("Tea")
+        phone.install()
+        phone.start()
+        assertTrue(runBlocking { phone.repository.complete(tea.id, true) })
+        phone.isOriginalUnreadable = true
+        phone.start()
+        phone.repository.restoreFromMac(StartupBlock.STORAGE)
+        phone.await { it.isPaired }
+        phone.kill()
+        phone.isOriginalUnreadable = false
+        val request = phone.directory.resolve("local.download")
+        assertTrue(request.exists())
+        try {
+            assertTrue(phone.directory.setWritable(false, false))
+            phone.start()
+            assertTrue(phone.state.local.initialized && isCompleted(tea))
+            assertEquals(1, phone.state.local.pending)
+            assertTrue(request.exists())
+        } finally {
+            assertTrue(phone.directory.setWritable(true, true))
+        }
+        phone.start()
+        assertTrue(isCompleted(tea))
+        assertFalse(request.exists())
+    }
+
+    @Test fun persistentMemoryFailureAllowsConfirmedDownloadWithoutMovingTheOriginal() {
+        val tea = phone.add("Tea")
+        phone.install()
+        val file = phone.directory.resolve("local")
+        val saved = file.readBytes()
+        phone.originalFailure = OutOfMemoryError("Test oversized document")
+        phone.start()
+        assertEquals(StartupBlock.STORAGE, phone.state.startupBlock)
+        phone.repository.retryStartup()
+        phone.awaitStorage()
+        assertEquals(StartupBlock.STORAGE, phone.state.startupBlock)
+        phone.repository.restoreFromMac(StartupBlock.STORAGE)
+        phone.awaitStorage()
+        assertTrue(phone.state.isPaired && !phone.state.local.initialized)
+        phone.start()
+        assertTrue(phone.state.isPaired && !phone.state.local.initialized)
+        phone.sync()
+        assertTrue(phone.state.items.any { it.id == tea.id })
+        assertTrue(runBlocking { phone.repository.complete(tea.id, true) })
+        phone.start()
+        assertTrue(isCompleted(tea))
+        assertTrue(saved.contentEquals(file.readBytes()))
+    }
+
+    @Test fun oversizedOriginalAtFirstSyncCanFinishDownloadingAndReplayActions() {
+        val tea = phone.add("Tea")
+        phone.install()
+        phone.start()
+        phone.interruptSave("Bread")
+        assertTrue(runBlocking { phone.repository.complete(tea.id, true) })
+        phone.kill()
+        phone.isCheckpointBroken = false
+        val file = phone.directory.resolve("local")
+        val saved = file.readBytes()
+        phone.isOriginalUnreadable = true
+        phone.start()
+        phone.repository.restoreFromMac(StartupBlock.STORAGE)
+        phone.await { it.isPaired }
+        phone.isOriginalUnreadable = false
+        phone.originalFailure = OutOfMemoryError("Test oversized original")
+        phone.sync()
+        assertTrue(phone.state.local.initialized && isCompleted(tea))
+        phone.start()
+        assertEquals(1, phone.state.local.pending)
+        assertTrue(isCompleted(tea))
+        assertTrue(saved.contentEquals(file.readBytes()))
+    }
+
+    @Test fun transientMemoryFailureAtFirstSyncKeepsTheRecoveredEdits() {
+        val tea = phone.add("Tea")
+        phone.install()
+        phone.start()
+        assertTrue(runBlocking { phone.repository.complete(tea.id, true) })
+        phone.isOriginalUnreadable = true
+        phone.start()
+        phone.repository.restoreFromMac(StartupBlock.STORAGE)
+        phone.await { it.isPaired }
+        phone.isOriginalUnreadable = false
+        phone.nextOriginalFailure = OutOfMemoryError("Test resource failure")
+        phone.sync()
+        assertTrue(phone.state.local.initialized && isCompleted(tea))
+        assertEquals(1, phone.state.local.pending)
+    }
+
+    @Test fun lateCorruptionSurvivesRestartAndRetryCanRecoverTheUnsentEdit() {
+        val tea = phone.add("Tea")
+        phone.install()
+        phone.start()
+        assertTrue(runBlocking { phone.repository.complete(tea.id, true) })
+        phone.kill()
+        val file = phone.directory.resolve("local")
+        val original = file.readBytes()
+        phone.isOriginalUnreadable = true
+        phone.start()
+        phone.repository.restoreFromMac(StartupBlock.STORAGE)
+        phone.await { it.isPaired }
+        phone.isOriginalUnreadable = false
+        assertEquals(null, phone.state.startupBlock)
+        assertFalse(phone.state.local.initialized)
+        file.writeBytes(byteArrayOf(1))
+        phone.sync()
+        assertEquals(StartupBlock.DOCUMENT, phone.state.startupBlock)
+        val expected = checkNotNull(phone.state.recoveryDocument)
+        phone.start()
+        assertEquals(StartupBlock.DOCUMENT, phone.state.startupBlock)
+        assertEquals(expected, phone.state.recoveryDocument)
+        file.writeBytes(original)
+        phone.repository.retryStartup()
+        phone.awaitStorage()
+        assertEquals(null, phone.state.startupBlock)
+        assertTrue(isCompleted(tea))
+        assertEquals(1, phone.state.local.pending)
+        assertTrue(phone.directory.listFiles()!!.none { it.name.startsWith("local.unreadable-") })
+    }
+
     @Test fun transientConfirmationFailureKeepsUnsentEditsOnTheOriginal() {
         val tea = phone.add("Tea")
         phone.install()
@@ -604,11 +726,7 @@ class SavedActionsTest {
             phone.nextOriginalFailure = failure
             phone.repository.restoreFromMac(StartupBlock.STORAGE)
             phone.awaitStorage()
-            if (failure !is java.io.IOException) assertEquals(StartupBlock.STORAGE, phone.state.startupBlock)
-            if (phone.state.startupBlock != null) {
-                phone.repository.retryStartup()
-                phone.awaitStorage()
-            }
+            assertEquals(null, phone.state.startupBlock)
             assertTrue(phone.state.local.initialized && isCompleted(tea))
             assertEquals(1, phone.state.local.pending)
             phone.start()
@@ -637,6 +755,88 @@ class SavedActionsTest {
             phone.start()
             assertTrue(isCompleted(tea))
             assertTrue(original.contentEquals(phone.directory.resolve("local").readBytes()))
+        }
+    }
+
+    @Test fun unreadableCurrentSelectorCanBeReplacedWithoutChoosingTheOldCheckpoint() {
+        phone.install()
+        val original = phone.directory.resolve("local")
+        val previous = original.readBytes()
+        val selector = phone.directory.resolve("local.current")
+        selector.writeBytes(ByteArray(16))
+        try {
+            assertTrue(selector.setReadable(false, false))
+            phone.start()
+            assertEquals(StartupBlock.STORAGE, phone.state.startupBlock)
+            phone.repository.restoreFromMac(StartupBlock.STORAGE)
+            phone.awaitStorage()
+            assertTrue(phone.state.isPaired && !phone.state.local.initialized)
+            phone.start()
+            assertTrue(phone.state.isPaired && !phone.state.local.initialized)
+            val milk = phone.add("New on Mac")
+            phone.sync()
+            phone.start()
+            assertTrue(phone.state.items.any { it.id == milk.id })
+            assertTrue(previous.contentEquals(original.readBytes()))
+        } finally {
+            selector.setReadable(true, true)
+        }
+    }
+
+    @Test fun unreadableCredentialCanRenewOnlyForTheVerifiedDocument() {
+        val tea = phone.add("Tea")
+        phone.install()
+        phone.start()
+        swipe(tea)
+        val action = phone.state.removing.single().actionId
+        phone.kill()
+        val credential = phone.target.noBackupFilesDir.resolve("pairing")
+        val saved = credential.readBytes()
+        val journal = phone.actions.readBytes()
+        try {
+            assertTrue(credential.setReadable(false, false))
+            phone.start()
+            assertEquals(StartupBlock.READ, phone.state.startupBlock)
+            phone.isOtherMac = true
+            phone.pair()
+            assertEquals(1, phone.pinAttempts)
+            assertFalse(phone.state.isPaired)
+            assertTrue(credential.setReadable(true, true))
+            assertTrue(saved.contentEquals(credential.readBytes()) && journal.contentEquals(phone.actions.readBytes()))
+            assertTrue(credential.setReadable(false, false))
+            phone.isOtherMac = false
+            phone.pair()
+            assertEquals(2, phone.pinAttempts)
+            assertTrue(phone.state.isPaired)
+            phone.start()
+            assertEquals(action, phone.state.removing.single().actionId)
+        } finally {
+            credential.setReadable(true, true)
+        }
+    }
+
+    @Test fun blockedCredentialReplacementReportsStorageBeforeSpendingThePin() {
+        phone.install()
+        phone.start()
+        phone.kill()
+        val credential = phone.target.noBackupFilesDir.resolve("pairing")
+        val saved = credential.readBytes()
+        assertTrue(credential.delete() && credential.mkdir())
+        val child = credential.resolve("blocked")
+        try {
+            child.writeText("keep")
+            phone.start()
+            assertEquals(StartupBlock.READ, phone.state.startupBlock)
+            phone.pair()
+            assertEquals(0, phone.pinAttempts)
+            val problem = phone.state.problem.orEmpty()
+            assertTrue(problem.contains("storage") && problem.contains("PIN was not sent"))
+            assertFalse(problem.contains("pairing key"))
+            assertEquals("keep", child.readText())
+        } finally {
+            child.delete()
+            credential.delete()
+            credential.writeBytes(saved)
         }
     }
 

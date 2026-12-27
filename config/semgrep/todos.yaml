@@ -44,3 +44,22 @@ rules:
             uncertain = false
             ...
           }
+  - id: replica-selector-recovery
+    languages: [kotlin]
+    severity: ERROR
+    message: Resolve selectors through resolve(allowDownload) so unreadable metadata can enter confirmed recovery.
+    paths:
+      include:
+        - '**/Checkpoint.kt'
+        - '**/todos.kt'
+    patterns:
+      - pattern-inside: |
+          fun open(...): Replica {
+            ...
+          }
+      - pattern-either:
+          - pattern: current()
+          - pattern: read(selection)
+          - pattern: read(download)
+          - pattern: read(recovery)
+          - pattern: selected(...)

@@ -20,6 +20,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
 import androidx.test.runner.lifecycle.Stage
 import kotlinx.coroutines.runBlocking
+import me.haroldmartin.todos.sync.HostEvent
 import me.haroldmartin.todos.sync.TodoItem
 import me.haroldmartin.todos.sync.applyCommand
 import org.junit.After
@@ -393,6 +394,78 @@ class NavigationTest {
             child.delete()
             blocker.delete()
         }
+    }
+
+    @Test fun lateCorruptionOffersRestoreBeforeReconnectingAndKeepsPendingActions() {
+        phone.interruptSave("Bread")
+        assertTrue(runBlocking { phone.repository.complete(call.id, true) })
+        phone.kill()
+        phone.isCheckpointBroken = false
+        val file = phone.directory.resolve("local")
+        val broken = byteArrayOf(1, 2)
+        file.writeBytes(broken)
+        val journal = phone.actions.readBytes()
+        phone.isOriginalUnreadable = true
+        phone.start()
+        phone.target.startActivity(intent())
+        awaitText("Download another copy")
+        click("Download another copy")
+        click("Confirm download")
+        phone.await { it.isPaired }
+        phone.isOriginalUnreadable = false
+        phone.sync()
+        assertEquals(StartupBlock.DOCUMENT, phone.state.startupBlock)
+        assertEquals(NetworkMode.OFF, phone.state.copy(event = HostEvent.OFFLINE).networkMode(true))
+        awaitText("Restore from Mac")
+        click("Restore from Mac")
+        click("Cancel")
+        phone.repository.retry()
+        phone.awaitStorage()
+        assertEquals(StartupBlock.DOCUMENT, phone.state.startupBlock)
+        assertTrue(file.readBytes().contentEquals(broken) && phone.actions.readBytes().contentEquals(journal))
+        click("Restore from Mac")
+        click("Confirm restore")
+        phone.awaitStorage()
+        assertEquals(null, phone.state.startupBlock)
+        assertTrue(phone.directory.listFiles()!!.single { it.name.startsWith("local.unreadable-") }
+            .readBytes().contentEquals(broken))
+        assertTrue(!phone.directory.resolve("local.download").exists())
+        phone.sync()
+        phone.isOriginalUnreadable = true
+        phone.start()
+        assertEquals(StartupBlock.STORAGE, phone.state.startupBlock)
+        phone.isOriginalUnreadable = false
+        phone.start()
+        assertTrue(phone.state.items.single { it.id == call.id }.completed)
+        assertEquals(1, phone.state.local.pending)
+    }
+
+    @Test fun brokenSelectorRequiresConsentAndResumesWithoutChoosingAnOlderFile() {
+        phone.kill()
+        val original = phone.directory.resolve("local")
+        val prior = original.readBytes()
+        val selector = phone.directory.resolve("local.download")
+        selector.writeBytes(byteArrayOf(1))
+        phone.start()
+        phone.target.startActivity(intent())
+        awaitText("Download another copy")
+        click("Retry")
+        phone.awaitStorage()
+        assertEquals(StartupBlock.STORAGE, phone.state.startupBlock)
+        click("Download another copy")
+        click("Cancel")
+        assertTrue(selector.readBytes().contentEquals(byteArrayOf(1)))
+        click("Download another copy")
+        click("Confirm download")
+        phone.awaitStorage()
+        assertTrue(phone.state.isPaired && !phone.state.local.initialized)
+        phone.start()
+        assertTrue(phone.state.isPaired && !phone.state.local.initialized)
+        val added = phone.add("New on Mac")
+        phone.sync()
+        phone.start()
+        assertTrue(phone.state.items.any { it.id == added.id })
+        assertTrue(prior.contentEquals(original.readBytes()))
     }
 
     @Test fun persistentReadFailureCanUseASeparateCopyWithoutUnpairing() {

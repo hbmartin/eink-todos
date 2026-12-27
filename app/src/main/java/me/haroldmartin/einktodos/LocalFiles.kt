@@ -6,15 +6,12 @@ import android.content.SharedPreferences
 import android.os.Build
 import androidx.core.content.edit
 import me.haroldmartin.todos.sync.ActionJournal
-import me.haroldmartin.todos.sync.InvalidCheckpointException
 import me.haroldmartin.todos.sync.Pairing
 import me.haroldmartin.todos.sync.Replica
 import me.haroldmartin.todos.sync.ReplicaLocation
 import me.haroldmartin.todos.sync.pairWithPin
-import java.nio.channels.FileChannel
-import java.nio.file.Files
+import java.io.IOException
 import java.nio.file.Path
-import java.nio.file.StandardCopyOption
 import java.util.UUID
 
 private const val PAIRING_ID = "pairing-id"
@@ -49,16 +46,10 @@ internal class LocalFiles(private val app: Context, private val storage: Storage
 
     fun open(pair: Pairing, recovery: StartupBlock?): Replica {
         val location = ReplicaLocation(path(pair, "local"))
-        // Even after confirmation, keep the original if a transient read failure cleared.
-        return try {
+        return if (recovery == StartupBlock.DOCUMENT) {
+            location.restore(storage.replica)
+        } else {
             location.open(allowDownload = recovery == StartupBlock.STORAGE, storage.replica)
-        } catch (invalid: InvalidCheckpointException) {
-            if (recovery != StartupBlock.DOCUMENT) throw invalid
-            val file = location.current()
-            val backup = file.resolveSibling("local.unreadable-" + UUID.randomUUID())
-            Files.move(file, backup, StandardCopyOption.ATOMIC_MOVE)
-            FileChannel.open(file.parent).use { it.force(true) }
-            storage.replica(file)
         }
     }
 
@@ -72,6 +63,9 @@ internal class LocalFiles(private val app: Context, private val storage: Storage
         }
         val verified = runCatching { store.verifyKey(renewing = expected != null) }
         return when {
+            verified.exceptionOrNull() is IOException -> PairingCheck.Blocked(
+                "Android could not access pairing storage. The PIN was not sent. Check device storage and retry.",
+            )
             verified.isFailure -> PairingCheck.Blocked(
                 "Android could not use the pairing key. The PIN was not sent. Check device security and retry.",
             )

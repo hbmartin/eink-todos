@@ -27,3 +27,21 @@ class Checkpoint {
         uncertain = false
     }
 }
+
+class ReplicaLocation {
+    fun open(allowDownload: Boolean, open: (Path) -> Replica): Replica {
+        // ruleid: replica-selector-recovery
+        val active = current()
+        // ruleid: replica-selector-recovery
+        val pending = read(download)
+        // ruleid: replica-selector-recovery
+        val previous = read(selection)
+        // ruleid: replica-selector-recovery
+        val fallback = read(recovery)
+        // ruleid: replica-selector-recovery
+        val unsafe = selected(fallback)
+        // ok: replica-selector-recovery
+        val choice = resolve(allowDownload)
+        return open(choice.active)
+    }
+}
