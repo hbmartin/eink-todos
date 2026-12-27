@@ -159,7 +159,7 @@ internal class TodoRepository(
     private val files = LocalFiles(app, storage)
     private val preferences = files.preferences
     private val discovery = Discovery(app)
-    private val localDns = NetworkLocalDns { app.getSystemService(ConnectivityManager::class.java).activeNetwork }
+    private val localDns = NetworkLocalDns { app.getSystemService(ConnectivityManager::class.java).dnsNetworks() }
     val macs = discovery.macs
     private val mutable = MutableStateFlow(ScreenState())
     val state = mutable.asStateFlow()

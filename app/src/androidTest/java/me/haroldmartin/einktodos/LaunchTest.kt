@@ -190,19 +190,38 @@ class LaunchTest {
         }
     }
 
+    private fun dnsNetworks(default: Int, vararg others: Int) =
+        DnsNetworks(networkWithId(default), (others.toList() + default).map { networkWithId(it) }.toSet())
+
     @Test fun localDnsIsReusedUntilTheDefaultNetworkChanges() {
-        var active = networkWithId(51)
+        var active = dnsNetworks(51)
         val dns = NetworkLocalDns { active }
         val first = dns.current()
-        active = networkWithId(51)
+        active = dnsNetworks(51)
         assertSame(first, dns.current())
-        active = networkWithId(52)
+        active = dnsNetworks(52)
         val second = dns.current()
         try {
             assertNotSame(first, second)
             assertSame(second, dns.current())
         } finally {
             second.close()
+        }
+    }
+
+    @Test fun localDnsIsReplacedWhenTheWifiUnderAVpnChanges() {
+        val vpn = 60
+        var active = dnsNetworks(vpn, 51)
+        val dns = NetworkLocalDns { active }
+        val office = dns.current()
+        active = dnsNetworks(vpn, 51)
+        assertSame(office, dns.current())
+        active = dnsNetworks(vpn, 52)
+        val home = dns.current()
+        try {
+            assertNotSame(office, home)
+        } finally {
+            home.close()
         }
     }
 

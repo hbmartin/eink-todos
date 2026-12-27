@@ -286,7 +286,7 @@ class HostDialer internal constructor(
     ) : this(pairing, addresses, requireFeatures, prefer, null, report)
 
     private val ownedDns = if (localDns == null) LocalNameDns() else null
-    private val localLookup = (localDns ?: checkNotNull(ownedDns)).dns
+    private val localLookup = (localDns ?: checkNotNull(ownedDns)).session()
     private val sockets = mutableSetOf<WebSocket>()
     private var pending: Attempt? = null
     private var active: Transport? = null
