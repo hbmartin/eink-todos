@@ -6,16 +6,42 @@ import android.net.NetworkCapabilities
 import android.os.SystemClock
 import me.haroldmartin.todos.sync.LocalNameDns
 
-/** A VPN stays the same default network when the Wi-Fi under it changes. Compare every network to notice that. */
-internal data class DnsNetworks(val default: Network?, val all: Set<Network>, val isVpnOrUnknown: Boolean = false)
+internal data class DnsNetworks(val default: Network?, val all: Set<Network>, val transports: Set<Int>? = emptySet()) {
+    val isVpnOrUnknown get() = transports == null || NetworkCapabilities.TRANSPORT_VPN in transports
+}
+
+private fun DnsNetworks.matches(previous: DnsNetworks) = default == previous.default && all == previous.all &&
+    (transports == null || previous.transports == null || transports == previous.transports)
+
+private val trackedTransports = listOf(
+    NetworkCapabilities.TRANSPORT_VPN,
+    NetworkCapabilities.TRANSPORT_WIFI,
+    NetworkCapabilities.TRANSPORT_CELLULAR,
+    NetworkCapabilities.TRANSPORT_ETHERNET,
+    NetworkCapabilities.TRANSPORT_BLUETOOTH,
+)
 
 // A callback can report a new network after the reconnect that needs it. Read the current set instead.
 @Suppress("DEPRECATION")
-internal fun ConnectivityManager.dnsNetworks(): DnsNetworks {
-    val network = activeNetwork
-    val capabilities = network?.let(::getNetworkCapabilities)
-    val isVpnOrUnknown = network != null && capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) != false
-    return DnsNetworks(network, allNetworks.toSet(), isVpnOrUnknown)
+internal fun ConnectivityManager.dnsNetworks() = dnsNetworks(
+    activeNetwork,
+    allNetworks.toSet(),
+    ::getNetworkCapabilities,
+)
+
+@Suppress("NoCallbacksInFunctions") // A synchronous platform read that can throw on the caller's thread.
+internal fun dnsNetworks(
+    network: Network?,
+    all: Set<Network>,
+    capabilitiesFor: (Network) -> NetworkCapabilities?,
+): DnsNetworks {
+    if (network == null) return DnsNetworks(null, all)
+    val capabilities = try {
+        capabilitiesFor(network)
+    } catch (_: SecurityException) {
+        null
+    }
+    return DnsNetworks(network, all, capabilities?.let { trackedTransports.filter(it::hasTransport).toSet() })
 }
 
 private fun dnsOn(network: Network?): LocalNameDns {
@@ -36,9 +62,10 @@ internal class NetworkLocalDns(
     fun current(): LocalNameDns {
         val found = networks()
         val previous = cached
-        if (previous != null && previous.first == found) {
+        if (previous != null && found.matches(previous.first)) {
             // The VPN can switch between networks that are already connected.
-            if (found.isVpnOrUnknown) previous.second.invalidate()
+            if (found.isVpnOrUnknown) previous.second.discardUsedAnswers()
+            if (found.transports != null) cached = found to previous.second
             return previous.second
         }
         previous?.run { second.close() }

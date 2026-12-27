@@ -10,8 +10,11 @@ import java.util.concurrent.FutureTask
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit.MILLISECONDS
+import java.util.concurrent.TimeUnit.NANOSECONDS
 import java.util.concurrent.TimeUnit.SECONDS
 import java.util.concurrent.TimeoutException
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 private const val MAX_TRACKED_LOOKUPS = 32
 private const val MAX_QUERIES_PER_NAME = 2
@@ -51,7 +54,7 @@ class LocalNameDns internal constructor(
         resolve: (String) -> List<InetAddress> = Dns.SYSTEM::lookup,
     ) : this(resolve, 3_000, now = now)
 
-    // The lock on lookups guards the resolver, including queries retired while native DNS still runs.
+    // The lock guards the resolver, including queries retired while native DNS still runs.
     private inner class Query(val lookup: Lookup, val session: Long, val submittedAt: Long) : Runnable {
         private val task = FutureTask {
             runCatching {
@@ -60,10 +63,13 @@ class LocalNameDns internal constructor(
         }
 
         override fun run() {
+            // Taking this task off the queue can admit a different hostname.
+            lock.withLock { capacityChanged.signalAll() }
             task.run()
-            synchronized(lookups) {
+            lock.withLock {
                 outstanding.remove(this)
                 if (!task.isCancelled) lookup.finish(this, task.get(), now())
+                capacityChanged.signalAll()
             }
         }
 
@@ -72,7 +78,10 @@ class LocalNameDns internal constructor(
         fun cancel() {
             task.cancel(true)
             // A running FutureTask can report cancellation before native DNS returns.
-            if (workers.remove(this)) outstanding.remove(this)
+            if (workers.remove(this)) {
+                outstanding.remove(this)
+                capacityChanged.signalAll()
+            }
         }
     }
 
@@ -120,6 +129,8 @@ class LocalNameDns internal constructor(
             if (usedAt == null) usedAt = now()
         }
 
+        fun wasUsed() = usedAt != null
+
         fun cancel() {
             answer.cancel(true)
             cancelQueries()
@@ -150,6 +161,8 @@ class LocalNameDns internal constructor(
         private fun expirationFailure() = TimeoutException("DNS query for $hostname expired")
     }
 
+    private val lock = ReentrantLock()
+    private val capacityChanged = lock.newCondition()
     private val lookups = linkedMapOf<String, Lookup>()
     private val outstanding = mutableSetOf<Query>()
     private var nextSession = 0L
@@ -157,17 +170,18 @@ class LocalNameDns internal constructor(
 
     /** Attempts in one session share a query. A new session sends its own if it finds an earlier one stuck. */
     internal fun session(): Dns {
-        val session = synchronized(lookups) { nextSession++ }
+        val session = lock.withLock { nextSession++ }
         return Dns { hostname -> lookup(hostname, session) }
     }
 
     internal fun lookup(hostname: String) = session().lookup(hostname)
 
     private fun lookup(hostname: String, session: Long): List<InetAddress> = try {
-        val lookup = pendingLookup(hostname.lowercase(), hostname, session)
-        // A timeout belongs to this caller. The next dial can use the same lookup or its result.
-        val addresses = lookup.answer.get(timeoutMs, MILLISECONDS)
-        synchronized(lookups) { lookup.used() }
+        // Waiting for a worker and waiting for DNS share the same caller timeout.
+        val deadline = System.nanoTime() + MILLISECONDS.toNanos(timeoutMs)
+        val lookup = awaitLookup(hostname.lowercase(), hostname, session, deadline)
+        val addresses = lookup.answer.get(deadline - System.nanoTime(), NANOSECONDS)
+        lock.withLock { lookup.used() }
         addresses
     } catch (failure: ExecutionException) {
         throw lookupFailure(hostname, failure.cause ?: failure)
@@ -176,37 +190,45 @@ class LocalNameDns internal constructor(
         throw lookupFailure(hostname, failure)
     }
 
-    private fun pendingLookup(key: String, hostname: String, session: Long): Lookup = synchronized(lookups) {
-        check(!closed)
+    private fun awaitLookup(key: String, hostname: String, session: Long, deadline: Long): Lookup = lock.withLock {
+        while (!closed) {
+            if (deadline - System.nanoTime() <= 0) throw TimeoutException("Waiting for DNS workers for $hostname")
+            findOrStartLookup(key, hostname, session)?.let { return it }
+            capacityChanged.awaitNanos(deadline - System.nanoTime())
+        }
+        error("DNS resolver is closed")
+    }
+
+    private fun findOrStartLookup(key: String, hostname: String, session: Long): Lookup? {
         val at = now()
         lookups.values.removeIf { it.expire(at) }
         lookups[key]?.let {
             if (it.shouldRetry(session, at)) it.query(session, at)
             return it
         }
+        val lookup = Lookup(key, hostname)
+        if (!lookup.query(session, at)) return null
         if (lookups.size >= MAX_TRACKED_LOOKUPS) {
             lookups.entries.firstOrNull { it.value.answer.isDone }?.let { lookups.remove(it.key) }
         }
-        Lookup(key, hostname).also {
-            if (!it.query(session, at)) throw RejectedExecutionException("DNS workers are busy for $hostname")
-            lookups[key] = it
-        }
+        lookups[key] = lookup
+        capacityChanged.signalAll()
+        return lookup
     }
 
-    /** Discard answers and pending queries while keeping the same bounded worker pool. */
-    fun invalidate() {
-        synchronized(lookups) {
-            lookups.values.forEach { it.cancel() }
-            lookups.clear()
-        }
+    /** On a VPN, reuse pending work and late results that a dial hasn't tried yet. */
+    fun discardUsedAnswers() {
+        lock.withLock { lookups.values.removeIf { it.wasUsed() } }
     }
 
     override fun close() {
-        synchronized(lookups) {
+        lock.withLock {
             if (closed) return
             closed = true
-            invalidate()
+            lookups.values.forEach { it.cancel() }
+            lookups.clear()
             workers.shutdownNow()
+            capacityChanged.signalAll()
         }
     }
 }
