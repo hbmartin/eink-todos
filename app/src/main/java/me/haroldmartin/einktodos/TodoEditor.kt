@@ -10,7 +10,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
@@ -24,9 +23,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Dialog
 import me.haroldmartin.riso.RisoButton
 import me.haroldmartin.riso.RisoButtonEmphasis
+import me.haroldmartin.riso.RisoDialog
 import me.haroldmartin.riso.RisoTextField
 import me.haroldmartin.riso.RisoTheme
 import me.haroldmartin.todos.sync.DueDate
@@ -206,22 +205,18 @@ internal fun Details(
     val lists = local.snapshot.lists
     val selected = lists.find { it.id == list }
     if (isChoosingRemoval) {
-        Dialog(onDismissRequest = ::dismissRemoval) {
-            Surface(color = RisoTheme.colors.background) {
-                Column(Modifier.padding(20.dp)) {
-                    Form {
-                        Heading("Keep or delete this todo?")
-                        Text("You swiped away “${item.title}”. The timed deletion has been canceled.")
-                        RisoButton(
-                            onClick = { save(lists, repository) },
-                            enabled = canSave(lists),
-                            modifier = Modifier.fillMaxWidth(),
-                            emphasis = RisoButtonEmphasis.Strong,
-                        ) { Text("Keep and save") }
-                        ListOption("Delete") { delete(repository) }
-                        ListOption("Back to editing", ::dismissRemoval)
-                    }
-                }
+        RisoDialog(onDismissRequest = ::dismissRemoval) {
+            Form(Modifier.padding(horizontal = RisoTheme.spacing.medium)) {
+                Heading("Keep or delete this todo?")
+                Text("You swiped away “${item.title}”. The timed deletion has been canceled.")
+                RisoButton(
+                    onClick = { save(lists, repository) },
+                    enabled = canSave(lists),
+                    modifier = Modifier.fillMaxWidth(),
+                    emphasis = RisoButtonEmphasis.Strong,
+                ) { Text("Keep and save") }
+                ListOption("Delete") { delete(repository) }
+                ListOption("Back to editing", ::dismissRemoval)
             }
         }
     }

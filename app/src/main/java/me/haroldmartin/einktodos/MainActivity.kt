@@ -163,9 +163,9 @@ internal fun Rule() {
 }
 
 @Composable
-internal fun Form(content: @Composable ColumnScope.() -> Unit) {
+internal fun Form(modifier: Modifier = Modifier, content: @Composable ColumnScope.() -> Unit) {
     Column(
-        modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(vertical = 16.dp),
+        modifier = modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(vertical = 16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
         content = content,
     )

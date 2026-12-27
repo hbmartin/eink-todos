@@ -3,8 +3,9 @@ package me.haroldmartin.einktodos
 import android.content.Intent
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.LocalActivity
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -13,7 +14,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -21,6 +21,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -29,12 +30,14 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Dialog
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import me.haroldmartin.riso.RisoButton
 import me.haroldmartin.riso.RisoButtonEmphasis
+import me.haroldmartin.riso.RisoCard
 import me.haroldmartin.riso.RisoCheckbox
+import me.haroldmartin.riso.RisoDialog
+import me.haroldmartin.riso.RisoOptionGroup
 import me.haroldmartin.riso.RisoTheme
 import me.haroldmartin.todos.sync.EditSession
 import me.haroldmartin.todos.sync.LocalState
@@ -234,11 +237,9 @@ private fun ListPicker(state: ScreenState, page: Browse) {
 
 @Composable
 private fun WidgetAdd(editor: EditorDraft, local: LocalState, repository: TodoRepository, close: () -> Unit) {
-    Dialog(onDismissRequest = close) {
-        Surface(color = RisoTheme.colors.background) {
-            Column(Modifier.padding(horizontal = 18.dp)) {
-                key(editor) { Details(editor, local, repository) { close() } }
-            }
+    RisoDialog(onDismissRequest = close) {
+        Box(Modifier.padding(horizontal = RisoTheme.spacing.medium)) {
+            key(editor) { Details(editor = editor, local = local, repository = repository, close = close) }
         }
     }
 }
@@ -259,7 +260,10 @@ private fun TodoListView(
         Summary(state)
         ListControls(state.local.snapshot.lists, page, open)
         Removals(state, repository)
-        LazyColumn(state = page.scroll) {
+        LazyColumn(
+            state = page.scroll,
+            verticalArrangement = Arrangement.spacedBy(RisoTheme.spacing.extraSmall),
+        ) {
             if (drafts.isNotEmpty() && !isDraft) {
                 item { ListOption("Needs a list (${drafts.size})") { page.select(DRAFTS) } }
             }
@@ -315,16 +319,13 @@ private fun ListControls(lists: List<TodoList>, page: Browse, open: (TodoItem) -
             ) { Text("＋ Add") }
         }
         if (page.listId != DRAFTS) {
-            Row(Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
-                Filter.entries.forEach { option ->
-                    val isSelected = page.filter == option
-                    RisoButton(
-                        onClick = { page.filter = option },
-                        modifier = Modifier.weight(1f),
-                        emphasis = if (isSelected) RisoButtonEmphasis.Strong else RisoButtonEmphasis.Standard,
-                    ) { Text(option.label) }
-                }
-            }
+            RisoOptionGroup(
+                options = Filter.entries,
+                selected = page.filter,
+                onSelectionChange = { page.filter = it },
+                modifier = Modifier.padding(vertical = 8.dp),
+                optionLabel = { it.label },
+            )
         }
     }
 }
@@ -358,26 +359,23 @@ private fun TodoRow(
     onComplete: () -> Unit,
     onRemove: () -> Unit,
 ) {
-    val latestRemove by androidx.compose.runtime.rememberUpdatedState(onRemove)
-    Column {
-        Rule()
-        Row(
-            Modifier.fillMaxWidth().pointerInput(todo.id, draft) {
-                // The drag accumulator lives only for the duration of this pointer handler.
-                @Suppress("AvoidVarsExceptWithDelegate")
-                var distance = 0f
-                detectHorizontalDragGestures(
-                    onDragStart = { distance = 0f },
-                    onHorizontalDrag = { _, delta -> distance += delta },
-                    onDragEnd = { if (!draft && distance < -swipeDistance.toPx()) latestRemove() },
-                )
-            },
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            if (!draft) RisoCheckbox(checked = todo.completed, onCheckedChange = { onComplete() })
-            Column(Modifier.weight(1f).clickable(onClick = onEdit).padding(vertical = 14.dp, horizontal = 8.dp)) {
-                TodoLabel(todo)
-            }
+    val latestRemove by rememberUpdatedState(onRemove)
+    Row(
+        Modifier.fillMaxWidth().pointerInput(todo.id, draft) {
+            // The drag accumulator lives only for the duration of this pointer handler.
+            @Suppress("AvoidVarsExceptWithDelegate")
+            var distance = 0f
+            detectHorizontalDragGestures(
+                onDragStart = { distance = 0f },
+                onHorizontalDrag = { _, delta -> distance += delta },
+                onDragEnd = { if (!draft && distance < -swipeDistance.toPx()) latestRemove() },
+            )
+        },
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (!draft) RisoCheckbox(checked = todo.completed, onCheckedChange = { onComplete() })
+        RisoCard(onClick = onEdit, modifier = Modifier.weight(1f)) {
+            TodoLabel(todo)
         }
     }
 }
