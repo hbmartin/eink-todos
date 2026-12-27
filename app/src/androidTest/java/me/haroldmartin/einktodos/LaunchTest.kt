@@ -256,15 +256,21 @@ class LaunchTest {
     @Test fun aSlowVpnLookupSurvivesAnAutomaticRedial() {
         val directory = Files.createTempDirectory(target.cacheDir.toPath(), "vpn-dns")
         val release = CountDownLatch(1)
-        val dials = CountDownLatch(2)
+        val backupStarted = CountDownLatch(1)
+        val releaseBackup = CountDownLatch(1)
         val calls = AtomicInteger()
         val events = LinkedBlockingQueue<HostEvent>()
         val loopback = InetAddress.getByName("127.0.0.1")
         try {
             LocalNameDns {
-                calls.incrementAndGet()
-                release.await()
-                listOf(loopback)
+                if (calls.incrementAndGet() == 1) {
+                    release.await()
+                    listOf(loopback)
+                } else {
+                    backupStarted.countDown()
+                    releaseBackup.await()
+                    emptyList()
+                }
             }.use { resolver ->
                 val snapshot = dnsNetworks(60, 51, 52).copy(transports = setOf(NetworkCapabilities.TRANSPORT_VPN))
                 val dns = NetworkLocalDns(createResolver = { resolver }) { snapshot }
@@ -275,20 +281,20 @@ class LaunchTest {
                     ServerSocket(0, 1, loopback).use { server ->
                         server.soTimeout = 5_000
                         val candidates = { listOf(endpoint("moving-mac.local:${server.localPort}")) }
-                        val provider = { dns.current().also { dials.countDown() } }
-                        NetworkSession(pair, directory, candidates, localDnsProvider = provider) { event, _ ->
+                        NetworkSession(pair, directory, candidates, localDnsProvider = dns::current) { event, _ ->
                             events.offer(event)
                         }.use {
                             assertEquals(HostEvent.OFFLINE, events.poll(6, SECONDS))
-                            assertTrue(dials.await(5, SECONDS))
+                            assertTrue(backupStarted.await(5, SECONDS))
                             release.countDown()
-                            server.accept().use { assertEquals(1, calls.get()) }
+                            server.accept().use { assertEquals(2, calls.get()) }
                         }
                     }
                 }
             }
         } finally {
             release.countDown()
+            releaseBackup.countDown()
             directory.toFile().deleteRecursively()
         }
     }

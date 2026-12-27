@@ -286,19 +286,12 @@ class HostDialer internal constructor(
     ) : this(pairing, addresses, requireFeatures, prefer, { null }, report)
 
     private val ownedDns = lazy { LocalNameDns() }
-    private var localLookup: Pair<LocalNameDns, Dns>? = null
     private val sockets = mutableSetOf<WebSocket>()
     private var pending: Attempt? = null
     private var active: Transport? = null
     private var closed = false
     private var terminal: HostEvent? = null
     override fun getUrl() = "wss://todos-sync.local/"
-
-    private fun localDnsForAttempt(): Dns {
-        val resolver = localDnsProvider() ?: ownedDns.value
-        localLookup?.let { if (it.first === resolver) return it.second }
-        return resolver.session().also { localLookup = resolver to it }
-    }
 
     override fun connect(): CompletableFuture<Transport> {
         val candidates = try {
@@ -321,7 +314,9 @@ class HostDialer internal constructor(
     // All callbacks and the candidate set are serialized on this dialer.
     private inner class Attempt(candidates: List<URI>) {
         val future = CompletableFuture<Transport>()
-        private val localDns by lazy(LazyThreadSafetyMode.NONE) { localDnsForAttempt() }
+        private val localDns by lazy(LazyThreadSafetyMode.NONE) {
+            (localDnsProvider() ?: ownedDns.value).session()
+        }
         private val preferred = candidates.firstOrNull(prefer)
         private val otherAddresses = candidates.filterNot { it == preferred }
         private val fallback = Fallback(this@HostDialer) { otherAddresses.forEach(::dial) }

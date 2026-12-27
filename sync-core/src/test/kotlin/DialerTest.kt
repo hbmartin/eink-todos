@@ -292,6 +292,38 @@ class DialerTest {
         }
     }
 
+    @Test fun automaticRedialCanResolveWhileTheEarlierQueryIsStillBlocked() {
+        val directory = Files.createTempDirectory("session-redial-dns")
+        val release = CountDownLatch(1)
+        val calls = AtomicInteger()
+        val now = AtomicLong()
+        try {
+            server().use { mac ->
+                mac.enqueue(syncUpgrade())
+                val name = endpoint("stalled-mac.local:${mac.port}")
+                val loopback = InetAddress.getByName("127.0.0.1")
+                val resolver = { _: String ->
+                    if (calls.incrementAndGet() == 1) release.await()
+                    listOf(loopback)
+                }
+                LocalNameDns(resolver, timeoutMs = 300, now = now::get).use { dns ->
+                    NetworkSession(pairing(), directory, { listOf(name) }, localDns = dns) { event, _ ->
+                        if (event == HostEvent.OFFLINE) now.set(SECONDS.toNanos(4))
+                        events.offer(event)
+                    }.use {
+                        expect(HostEvent.OFFLINE)
+                        expect(HostEvent.CONNECTED)
+                        assertEquals(2, calls.get())
+                        assertNotNull(mac.takeRequest(2, SECONDS))
+                    }
+                }
+            }
+        } finally {
+            release.countDown()
+            directory.toFile().deleteRecursively()
+        }
+    }
+
     @Test fun aDnsPermissionDenialFailsPinEnrollmentNormally() {
         val denied = SecurityException("Local network permission denied")
         val resolver = object : Dns {
