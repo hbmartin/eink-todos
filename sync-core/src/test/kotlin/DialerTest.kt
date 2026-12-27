@@ -10,9 +10,12 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okhttp3.tls.HandshakeCertificates
 import okhttp3.tls.HeldCertificate
+import okio.ByteString
 import okio.ByteString.Companion.toByteString
 import org.automerge.repo.Repo
+import java.util.concurrent.ExecutionException
 import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit.MILLISECONDS
 import java.util.concurrent.TimeUnit.SECONDS
 import kotlin.test.*
 
@@ -34,6 +37,95 @@ class DialerTest {
     private fun address(server: MockWebServer) = endpoint("127.0.0.1:${server.port}")
 
     private fun expect(event: HostEvent) = assertEquals(event, events.poll(6, SECONDS))
+
+    private fun syncUpgrade() = MockResponse.Builder().webSocketUpgrade(object : WebSocketListener() {})
+        .addHeader("X-Todos-Features", FEATURES).build()
+
+    @Test fun preferredRouteStartsFirstAndWinsBeforeFallback() {
+        server().use { preferred ->
+            server().use { fallback ->
+                preferred.enqueue(syncUpgrade())
+                fallback.enqueue(syncUpgrade())
+                val name = address(preferred)
+                val ip = address(fallback)
+                val winner = LinkedBlockingQueue<java.net.URI>()
+                HostDialer(pairing(), { listOf(ip, name) }, prefer = { it == name }) { event, uri ->
+                    if (event == HostEvent.CONNECTED) winner.offer(checkNotNull(uri))
+                }.use { dialer ->
+                    dialer.connect().get(6, SECONDS)
+                    assertEquals(name, winner.poll())
+                    assertNull(fallback.takeRequest(500, MILLISECONDS))
+                }
+            }
+        }
+    }
+
+    @Test fun stalledPreferredRouteReleasesFallbackBeforeItsSocketTimesOut() {
+        server().use { preferred ->
+            server().use { fallback ->
+                preferred.enqueue(MockResponse.Builder().onResponseStart(SocketEffect.Stall).build())
+                fallback.enqueue(syncUpgrade())
+                val name = address(preferred)
+                val ip = address(fallback)
+                val winner = LinkedBlockingQueue<java.net.URI>()
+                HostDialer(pairing(), { listOf(name, ip) }, prefer = { it == name }) { event, uri ->
+                    if (event == HostEvent.CONNECTED) winner.offer(checkNotNull(uri))
+                }.use { dialer ->
+                    dialer.connect().get(4, SECONDS)
+                    assertNotNull(preferred.takeRequest(1, SECONDS))
+                    assertEquals(ip, winner.poll())
+                }
+            }
+        }
+    }
+
+    @Test fun pairingTriesFallbackWhenPreferredSocketFails() {
+        server().use { preferred ->
+            server().use { fallback ->
+                preferred.enqueue(MockResponse(code = 503))
+                fallback.enqueue(MockResponse(code = 403))
+                assertFailsWith<ExecutionException> {
+                    pairWithPin(listOf(address(preferred), address(fallback)), "Phone", "012345")
+                }
+                assertEquals("1", fallback.takeRequest(1, SECONDS)?.headers?.get("X-Todos-Pair"))
+            }
+        }
+    }
+
+    @Test fun pairingCommitsOnlyOneProofWhenBothRoutesAreOpen() {
+        server().use { preferred ->
+            server().use { fallback ->
+                val proofs = LinkedBlockingQueue<Unit>()
+                val preferredHello = LinkedBlockingQueue<WebSocket>()
+                val challenge = ByteArray(400).apply { this[lastIndex] = 2 }.toByteString()
+                fun pairingSocket(onHello: (WebSocket) -> Unit) = MockResponse.Builder().webSocketUpgrade(
+                    object : WebSocketListener() {
+                        private var receivedHello = false
+                        override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                            if (!receivedHello) {
+                                receivedHello = true
+                                onHello(webSocket)
+                            } else {
+                                proofs.offer(Unit)
+                                webSocket.close(1000, "Stop after proof")
+                            }
+                        }
+                    },
+                ).build()
+                preferred.enqueue(pairingSocket { preferredHello.offer(it) })
+                fallback.enqueue(pairingSocket { socket ->
+                    preferredHello.poll(4, SECONDS)?.send(challenge)
+                    socket.send(challenge)
+                })
+                assertFailsWith<ExecutionException> {
+                    pairWithPin(listOf(address(preferred), address(fallback)), "Phone", "012345")
+                }
+                assertNotNull(fallback.takeRequest(1, SECONDS))
+                assertNotNull(proofs.poll(1, SECONDS))
+                assertNull(proofs.poll(300, MILLISECONDS))
+            }
+        }
+    }
 
     @Test fun dialerShutdownClosesWinnerExactlyOnceEvenBeforeAttachment() {
         server().use { mac ->

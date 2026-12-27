@@ -9,18 +9,45 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.ext.SdkExtensions
+import me.haroldmartin.todos.sync.endpoint
+import java.net.InetAddress
 import java.net.URI
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 internal const val NETWORK_PERMISSION_API = 37
 private const val SERVICE = "_todos-sync._tcp."
+private const val MAX_PORT = 65_535
 
 internal fun Context.networkAllowed() = Build.VERSION.SDK_INT < NETWORK_PERMISSION_API ||
     checkSelfPermission(Manifest.permission.ACCESS_LOCAL_NETWORK) == PackageManager.PERMISSION_GRANTED
 
-internal data class Mac(val name: String, val fingerprint: String, val endpoints: List<URI>) {
-    val endpoint get() = checkNotNull(endpoints.firstOrNull())
+internal data class Mac(
+    val name: String,
+    val fingerprint: String,
+    val endpoints: List<URI>,
+    val namedEndpoint: URI? = null,
+) {
+    val endpoint get() = namedEndpoint ?: checkNotNull(endpoints.firstOrNull())
+}
+
+internal fun discoveredMac(
+    name: String,
+    fingerprint: String,
+    host: String?,
+    port: Int,
+    addresses: List<InetAddress>,
+): Mac? {
+    if (port !in 1..MAX_PORT) return null
+    val hostname = host?.takeIf { it.isNotBlank() }?.let { runCatching { endpoint("$it.local", port) }.getOrNull() }
+    val endpoints = addresses.sortedBy { it.isLinkLocalAddress }.mapNotNull { address ->
+        runCatching { URI("wss", null, address.hostAddress, port, "/", null, null) }.getOrNull()
+    }
+    return if (hostname == null && endpoints.isEmpty()) {
+        null
+    } else {
+        Mac(name = name, fingerprint = fingerprint, endpoints = endpoints, namedEndpoint = hostname)
+    }
 }
 
 private const val RESOLUTION_TIMEOUT_MS = 10_000L
@@ -28,6 +55,7 @@ private const val MAX_TIMEOUT_STEPS = 3
 private const val RETRY_MS = 1_000L
 private const val MAX_RETRY_STEPS = 5
 private const val STOP_RESOLUTION_EXTENSION = 7
+private const val HOSTNAME_EXTENSION = 17
 
 // Legacy NSD permits one pending resolve per client and cannot cancel it. Keep
 // each service until it resolves, fails or is lost, so slow Macs still appear.
@@ -264,10 +292,21 @@ internal class Discovery(private val context: Context) {
         private fun resolvedMac(info: NsdServiceInfo): Mac? {
             val addresses = if (Build.VERSION.SDK_INT >= 34) info.hostAddresses else listOfNotNull(info.host)
             val fp = info.attributes["fp"]?.decodeToString().orEmpty()
-            val endpoints = addresses.sortedBy { it.isLinkLocalAddress }.mapNotNull { host ->
-                runCatching { URI("wss", null, host.hostAddress, info.port, "/", null, null) }.getOrNull()
+            val host = when {
+                Build.VERSION.SDK_INT >= 36 -> { info.hostname }
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+                    SdkExtensions.getExtensionVersion(Build.VERSION_CODES.TIRAMISU) >= HOSTNAME_EXTENSION -> {
+                    info.hostname
+                }
+                else -> { null }
             }
-            return if (endpoints.isEmpty()) null else Mac(info.serviceName, fp, endpoints)
+            return discoveredMac(
+                name = info.serviceName,
+                fingerprint = fp,
+                host = host,
+                port = info.port,
+                addresses = addresses,
+            )
         }
 
         override fun onServiceLost(serviceInfo: NsdServiceInfo) {

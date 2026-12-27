@@ -1,11 +1,31 @@
 package me.haroldmartin.einktodos
 
+import java.net.Inet6Address
+import java.net.InetAddress
 import me.haroldmartin.todos.sync.HostEvent
 import org.junit.Assert.*
 import org.junit.Test
 
 class ResolutionQueueTest {
     private val queue = ResolutionQueue<String> { it }
+
+    @Test
+    fun discoveredHostnameUsesAdvertisedPortAndKeepsScopedAddresses() {
+        val ipv4 = InetAddress.getByName("192.0.2.21")
+        val linkLocal = Inet6Address.getByAddress(null, InetAddress.getByName("fe80::1").address, 4)
+        val mac = checkNotNull(discoveredMac("Studio display name", "fp", "studio-mac", 47322, listOf(linkLocal, ipv4)))
+        assertEquals("studio-mac.local:47322", mac.endpoint.authority)
+        assertEquals(listOf("192.0.2.21:47322", "[fe80:0:0:0:0:0:0:1%4]:47322"), mac.endpoints.map { it.authority })
+    }
+
+    @Test
+    fun discoveryWithoutHostnameUsesResolvedIp() {
+        val ip = InetAddress.getByName("192.0.2.21")
+        val mac = checkNotNull(discoveredMac("Studio", "fp", null, 47322, listOf(ip)))
+        assertNull(mac.namedEndpoint)
+        assertEquals("192.0.2.21:47322", mac.endpoint.authority)
+        assertNull(discoveredMac("Studio", "fp", null, 47322, emptyList()))
+    }
 
     @Test
     fun replacementWaitsForPreviousScanAndDiscardsItsQueue() {

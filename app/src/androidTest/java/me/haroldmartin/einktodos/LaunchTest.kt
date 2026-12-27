@@ -1,6 +1,9 @@
 package me.haroldmartin.einktodos
 
+import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Network
 import android.net.nsd.NsdServiceInfo
 import android.os.Build
@@ -12,9 +15,11 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import me.haroldmartin.todos.sync.Pairing
 import me.haroldmartin.todos.sync.Replica
 import me.haroldmartin.todos.sync.SyncStatus
 import me.haroldmartin.todos.sync.TodoItem
+import me.haroldmartin.todos.sync.endpoint
 import org.automerge.Document
 import org.automerge.ObjectId
 import org.automerge.ObjectType
@@ -82,6 +87,39 @@ class LaunchTest {
             } else {
                 composeTestRule.onNodeWithText("Allow local network").assertIsDisplayed()
             }
+        }
+    }
+
+    @Test
+    fun freshDiscoveryLeadsAndIpOrVpnFallbackPreservesVerifiedName() {
+        val testPreferences = "routes-${UUID.randomUUID()}"
+        val isolated = object : ContextWrapper(target) {
+            override fun checkSelfPermission(permission: String) = PackageManager.PERMISSION_GRANTED
+            override fun getSharedPreferences(name: String, mode: Int) = target.getSharedPreferences(testPreferences, mode)
+        }
+        try {
+            Repo.load().use { repo ->
+                val document = repo.create().get().url
+                fun pair(fingerprint: String) = Pairing(
+                    "todos-sync://pair?fingerprint=$fingerprint&secret=${"0".repeat(64)}&document=$document",
+                )
+                val pair = pair("a".repeat(64))
+                val files = LocalFiles(isolated, Storage())
+                val name = endpoint("study-mac.local:47321")
+                val ip = endpoint("192.0.2.20:47321")
+                val vpn = endpoint("mac.example.com:47321")
+                files.rememberRoute(pair, name)
+                files.rememberRoute(pair, ip)
+                assertEquals(listOf(name, ip, vpn), files.candidates(pair, emptyList(), vpn.authority))
+
+                files.rememberRoute(pair, vpn)
+                val moved = endpoint("study-mac.local:47322")
+                val mac = Mac(name = "Studio", fingerprint = "a".repeat(12), endpoints = listOf(ip), namedEndpoint = moved)
+                assertEquals(listOf(moved, name, vpn, ip), files.candidates(pair, listOf(mac), ""))
+                assertEquals(listOf(vpn), files.candidates(pair("b".repeat(64)), listOf(mac), ""))
+            }
+        } finally {
+            target.deleteSharedPreferences(testPreferences)
         }
     }
 
