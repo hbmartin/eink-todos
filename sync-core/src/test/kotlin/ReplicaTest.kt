@@ -375,11 +375,42 @@ class ReplicaTest {
         val marker = repairs.resolve("local.repair-${UUID.randomUUID()}")
         val otherId = UUID.randomUUID()
         for (broken in listOf(byteArrayOf(1), ByteArray(17))) {
+            Files.createDirectories(repairs)
             Files.write(marker, broken)
             ReplicaLocation(file).open(false, ::Replica).use { assertEquals(1, it.state.pending) }
+            assertTrue(Files.notExists(marker))
         }
         writeSelector(marker, otherId)
         ReplicaLocation(file).open(false, ::Replica).use { assertEquals(1, it.state.pending) }
+        val failure = assertFailsWith<java.io.IOException> {
+            ReplicaLocation(file).open(false) {
+                assertEquals(file, it)
+                throw java.io.IOException("Original needs fresh consent")
+            }
+        }
+        assertEquals("Original needs fresh consent", failure.message)
+    }
+
+    @Test fun unreadableEmptyRepairConsentMustBeRetiredBeforeSavingNewerEdits() = withRecovery { dir, remote, status ->
+        val file = dir.resolve("local")
+        Replica(file).use { it.seedOfflineEdit(remote, status) }
+        val id = UUID.randomUUID()
+        val marker = dir.resolve("local.repairs").resolve("local.repair-$id")
+        // Model a marker whose read and unlink fail until storage recovers.
+        val inaccessible = Files.createDirectories(marker).resolve("blocked")
+        Files.write(inaccessible, byteArrayOf(1))
+        ReplicaLocation(file).open(false, ::Replica).use { local ->
+            assertEquals(1, local.state.pending)
+            assertFailsWith<java.io.IOException> { local.addOfflineEdit() }
+            assertEquals(1, local.state.pending)
+
+            Files.delete(inaccessible)
+            Files.delete(marker)
+            writeSelector(marker, id)
+            local.addOfflineEdit()
+            assertEquals(2, local.state.pending)
+            assertTrue(Files.notExists(marker))
+        }
         val failure = assertFailsWith<java.io.IOException> {
             ReplicaLocation(file).open(false) {
                 assertEquals(file, it)
@@ -453,7 +484,17 @@ class ReplicaTest {
                 ReplicaLocation(file).open(false, ::Replica).use { assertEquals(1, it.state.pending) }
                 assertTrue(Files.notExists(marker))
             }
-            for (suffix in listOf(byteArrayOf(0), ByteArray(9), "cancX".encodeToByteArray(), "cancelled!".encodeToByteArray())) {
+            for (suffix in listOf(ByteArray(9), "canc".encodeToByteArray() + ByteArray(5))) {
+                for (confirmed in listOf(false, true)) {
+                    writeSelector(marker, UUID.randomUUID())
+                    marker.toFile().appendBytes(suffix)
+                    ReplicaLocation(file).open(confirmed, ::Replica).use {
+                        assertEquals("Offline", it.state.drafts.waiting.single().title)
+                    }
+                    assertTrue(Files.notExists(marker))
+                }
+            }
+            for (suffix in listOf(byteArrayOf(0, 1), "cancX".encodeToByteArray(), "cancelled!".encodeToByteArray())) {
                 writeSelector(marker, UUID.randomUUID())
                 marker.toFile().appendBytes(suffix)
                 val broken = Files.readAllBytes(marker)
@@ -461,11 +502,16 @@ class ReplicaTest {
                 assertContentEquals(broken, Files.readAllBytes(marker))
             }
             val id = UUID.randomUUID()
-            Files.copy(file, dir.resolve("local.copy-$id"))
+            val unidentified = Files.copy(file, dir.resolve("local.copy-$id"))
+            writeSelector(marker, UUID.randomUUID())
+            marker.toFile().appendBytes(ByteArray(9))
+            assertFailsWith<java.io.IOException> { ReplicaLocation(file).open(false, ::Replica) }
+            assertTrue(Files.exists(marker))
             writeSelector(marker, id)
             marker.toFile().appendText("cancelled")
             assertFailsWith<java.io.IOException> { ReplicaLocation(file).open(false, ::Replica) }
             Files.delete(marker)
+            Files.delete(unidentified)
         }
         val selection = dir.resolve("local.current")
         writeSelector(selection, UUID.randomUUID())
@@ -523,6 +569,87 @@ class ReplicaTest {
         assertFailsWith<java.io.IOException> { ReplicaLocation(file).open(true, ::Replica) }
         assertTrue(Files.exists(markers.first()) && Files.exists(unidentifiable))
     }
+
+    @Test fun confirmedDownloadAccountsForSupersededCopiesWhenRepairsAreUnidentifiable() = withRecovery { dir, remote, status ->
+        val file = dir.resolve("local")
+        val old = UUID.randomUUID()
+        val selected = UUID.randomUUID()
+        val oldCopy = dir.resolve("local.copy-$old")
+        val selectedCopy = dir.resolve("local.copy-$selected")
+        Replica(oldCopy).use { it.merge(remote, status) }
+        Replica(selectedCopy).use { it.seedOfflineEdit(remote, status) }
+        writeSelector(dir.resolve("local.current"), old)
+        writeSelector(dir.resolve("local.download"), selected)
+        assertEquals(selectedCopy, ReplicaLocation(file).current())
+        val repairs = Files.createDirectory(dir.resolve("local.repairs"))
+        Files.write(repairs.resolve("local.repair-damaged"), byteArrayOf(1))
+        assertFailsWith<java.io.IOException> { ReplicaLocation(file).open(false, ::Replica) }
+        ReplicaLocation(file).open(true, ::Replica).use {
+            assertEquals("Offline", it.state.drafts.waiting.single().title)
+        }
+        assertTrue(Files.notExists(repairs))
+        assertTrue(Files.exists(oldCopy))
+        assertEquals(selectedCopy, ReplicaLocation(file).current())
+    }
+
+    @Test fun confirmedDownloadCanClearAnInvalidRepairPathWithLegacySupersededCopies() = withRecovery { dir, remote, status ->
+        val file = dir.resolve("local")
+        val id = UUID.randomUUID()
+        val selected = dir.resolve("local.copy-$id")
+        val old = dir.resolve("local.copy-${UUID.randomUUID()}")
+        Replica(selected).use { it.seedOfflineEdit(remote, status) }
+        Replica(old).use { it.merge(remote, status) }
+        writeSelector(dir.resolve("local.current"), id)
+        val repairs = Files.write(dir.resolve("local.repairs"), byteArrayOf(1))
+        ReplicaLocation(file).open(true, ::Replica).use {
+            assertEquals("Offline", it.state.drafts.waiting.single().title)
+        }
+        assertTrue(Files.notExists(repairs) && Files.exists(old))
+    }
+
+    @Test fun repairMarkerContentsKeepItsSavedCopyReachableWhenTheNameIsDamaged() = withRecovery { dir, remote, status ->
+        val file = dir.resolve("local")
+        Replica(file).use { it.merge(remote, status) }
+        val id = UUID.randomUUID()
+        val finished = dir.resolve("local.copy-$id")
+        Replica(finished).use { it.seedOfflineEdit(remote, status) }
+        val marker = dir.resolve("local.repairs").resolve("local.repair-${UUID.randomUUID()}")
+        writeSelector(marker, id)
+        ReplicaLocation(file).open(false, ::Replica).use {
+            assertEquals("Offline", it.state.drafts.waiting.single().title)
+        }
+        assertEquals(finished, ReplicaLocation(file).current())
+    }
+
+    @Test fun confirmedDownloadCanReplaceTheSelectedRepairAfterARepairDirectorySyncFailure() =
+        withRecovery { dir, remote, status ->
+            val file = dir.resolve("local")
+            val id = UUID.randomUUID()
+            val finished = dir.resolve("local.copy-$id")
+            val repairs = dir.resolve("local.repairs")
+            val selection = dir.resolve("local.current")
+            Replica(finished).use { it.seedOfflineEdit(remote, status) }
+            writeSelector(repairs.resolve("local.repair-$id"), id)
+            writeSelector(selection, id)
+            var readable = false
+            fun open(path: java.nio.file.Path): Replica {
+                if (path == finished && !readable) throw java.io.IOException("Selected repair temporarily unavailable")
+                return Replica(path)
+            }
+            fun location() = ReplicaLocation(file) {
+                if (it == repairs) throw java.io.IOException("Could not sync repairs")
+            }
+            location().open(true, ::open).use { assertFalse(it.state.initialized) }
+            assertTrue(Files.notExists(repairs))
+            location().open(false, ::open).use { fresh ->
+                assertFalse(fresh.state.initialized)
+                readable = true
+                fresh.merge(remote, status)
+                assertEquals("Offline", fresh.state.drafts.waiting.single().title)
+            }
+            assertNotEquals(finished, location().current())
+            location().open(false, ::open).use { assertEquals(1, it.state.pending) }
+        }
 
     @Test fun fullDiskDuringPublicationCanStillOpenTheFinishedRepair() = withRecovery { dir, remote, status ->
         val file = dir.resolve("local")

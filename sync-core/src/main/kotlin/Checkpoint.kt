@@ -2,6 +2,7 @@ package me.haroldmartin.todos.sync
 
 import java.io.DataInputStream
 import java.io.DataOutputStream
+import java.io.EOFException
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InterruptedIOException
@@ -9,6 +10,7 @@ import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 import java.nio.file.DirectoryIteratorException
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.NoSuchFileException
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
@@ -38,6 +40,8 @@ class ReplicaLocation(
         val pending: Path?,
         val request: Path,
         val unreadableRecovery: Boolean = false,
+        val obsoleteRepairs: List<Path>? = null,
+        val unpublishedRepair: UUID? = null,
     )
 
     // If local.recovery itself cannot be read it may still name a finished
@@ -45,51 +49,103 @@ class ReplicaLocation(
     // Ordinary startup only needs access to known names, not a directory listing.
     private val repairs = original.resolveSibling("local.repairs")
     private val repairPrefix = "local.repair-"
-    private val Choice.unpublishedRepair get() = request.takeIf { pending == null && it.parent == repairs }
+    private data class RepairMarker(val file: Path, val finished: UUID?, val pending: Boolean, val identifiable: Boolean)
 
     private fun repairMarkers() = try {
-        Files.newDirectoryStream(repairs, "$repairPrefix*").use { it.associateWith(::repairTarget) }
+        Files.newDirectoryStream(repairs, "$repairPrefix*").use { it.toList() }
     } catch (failure: Exception) {
         when (failure) {
-            is IOException, is DirectoryIteratorException, is SecurityException,
-            is IllegalArgumentException -> throw UnreadableSelector(repairs, failure)
+            is IOException, is DirectoryIteratorException, is SecurityException -> throw UnreadableSelector(repairs, failure)
             else -> throw failure
         }
     }
 
-    private fun repairRequest(allowDownload: Boolean): Path? {
+    private fun scanRepairs(allowDownload: Boolean): List<RepairMarker>? {
         if (Files.notExists(repairs)) return null
-        val markers = try {
+        val files = try {
             repairMarkers()
         } catch (failure: UnreadableSelector) {
-            if (!allowDownload || !allCopiesSelected()) throw failure
+            // A regular file at this path cannot contain any repair markers.
+            if (!allowDownload || (!Files.isRegularFile(repairs, LinkOption.NOFOLLOW_LINKS) && !allCopiesAccountedFor())) {
+                throw failure
+            }
             archiveRepairs()
             return null
         }
-        val finished = markers.filterValues(::hasCheckpoint)
+        val markers = files.map(::inspectRepair)
+        val finished = markers.mapNotNull { it.finished }.distinct()
         if (finished.size > 1) throw UnreadableSelector(repairs, IOException("Multiple finished repairs"))
-        finished.keys.singleOrNull()?.let { return it }
-
-        // The name identifies the target. A damaged marker for an absent
-        // checkpoint grants no consent and does not override the selectors.
-        val pending = markers.filter { (request, target) ->
-            try {
-                read(request) == target
-            } catch (_: UnreadableSelector) {
-                false
+        if (markers.any { !it.identifiable }) {
+            if (!allowDownload || !allCopiesAccountedFor()) {
+                throw UnreadableSelector(repairs, IOException("Cannot identify all repair markers"))
             }
+            archiveRepairs()
+            return null
         }
-        if (pending.size <= 1) return pending.keys.singleOrNull()
+        if (finished.isNotEmpty() || markers.count { it.pending } <= 1) return markers
         if (!allowDownload) throw UnreadableSelector(repairs, IOException("Multiple repair requests"))
         archiveRepairs()
         return null
     }
 
-    // If we cannot identify the repair targets, keep the directory unless
-    // every copy can already be reached through the current selector.
-    private fun allCopiesSelected(): Boolean = Files.newDirectoryStream(selection.parent, "local.copy-*").use { entries ->
-        val active by lazy { read(selection) }
-        entries.all { it == active }
+    private fun inspectRepair(file: Path): RepairMarker {
+        val named = try {
+            repairId(file)
+        } catch (_: IllegalArgumentException) {
+            null
+        }
+        val namedCopy = named?.takeIf { hasCheckpoint(copyPath(it)) }
+        val readable = readMarkerId(file) { failure ->
+            if (namedCopy == null && !allCopiesAccountedFor()) throw UnreadableSelector(file, failure)
+        }
+        val storedCopy = readable?.id?.takeIf { hasCheckpoint(copyPath(it)) }
+        if (namedCopy != null && storedCopy != null && namedCopy != storedCopy) {
+            throw UnreadableSelector(file, IOException("Repair marker identifies two finished copies"))
+        }
+        if (namedCopy == null && storedCopy != null && !readable.exact) {
+            throw UnreadableSelector(file, IOException("Damaged marker may identify a finished copy"))
+        }
+        val exact = readable?.takeIf { it.exact }?.id
+        val intactRequest = named != null && named == exact && namedCopy == null
+        return RepairMarker(file, namedCopy ?: storedCopy, intactRequest, named != null || exact != null)
+    }
+
+    private data class MarkerId(val id: UUID, val exact: Boolean)
+
+    private fun readMarkerId(file: Path, onUnreadable: (Exception) -> Unit = {}): MarkerId? = try {
+        DataInputStream(Files.newInputStream(file)).use { MarkerId(readId(it), it.read() == -1) }
+    } catch (failure: InterruptedIOException) {
+        throw failure
+    } catch (failure: Exception) {
+        when (failure) {
+            is EOFException, is NoSuchFileException -> null
+            is IOException, is SecurityException -> {
+                onUnreadable(failure)
+                null
+            }
+            else -> throw failure
+        }
+    }
+
+    private fun readId(input: DataInputStream) = UUID(input.readLong(), input.readLong())
+
+    private fun readExactId(file: Path) = readMarkerId(file)?.takeIf { it.exact }?.id
+
+    // Archived selectors identify copies already retired by a newer selection.
+    // An unexplained checkpoint can still belong to a damaged repair marker.
+    private fun allCopiesAccountedFor(): Boolean {
+        val active = readExactId(selection)?.let(::copyPath)
+        val others = Files.newDirectoryStream(selection.parent, "local.copy-*").use { entries ->
+            entries.filter { it != active }.toSet()
+        }
+        if (others.isEmpty()) return true
+        if (active == null) return false
+        val prefixes = listOf(selection, download, recovery).map { "${it.fileName}.unreadable-" }
+        val retired = Files.newDirectoryStream(selection.parent, "local.*.unreadable-*").use { entries ->
+            entries.filter { entry -> prefixes.any { entry.fileName.toString().startsWith(it) } }
+                .mapNotNull { readExactId(it)?.let(::copyPath) }.toSet()
+        }
+        return retired.containsAll(others)
     }
 
     private fun archiveRepairs() {
@@ -112,7 +168,7 @@ class ReplicaLocation(
         if (Files.notExists(file)) return null
         return try {
             DataInputStream(Files.newInputStream(file)).use { input ->
-                val id = UUID(input.readLong(), input.readLong())
+                val id = readId(input)
                 val target = copyPath(id)
                 val first = input.read()
                 if (first == -1) return@use Selector(target)
@@ -130,10 +186,14 @@ class ReplicaLocation(
 
     private fun DataInputStream.isCancellation(first: Int): Boolean {
         var byte = first
+        var zeroFilled = false
         for (expected in cancelled) {
-            if (byte != expected.toInt()) return false
+            if (byte == 0) zeroFilled = true
+            if (byte != (if (zeroFilled) 0 else expected.toInt())) return false
             byte = read()
-            if (byte == -1) return true
+            // A power loss can persist the appended length before the data.
+            // Accept zero fill only when no saved copy could be hidden by it.
+            if (byte == -1) return !zeroFilled || allCopiesAccountedFor()
         }
         return false
     }
@@ -168,49 +228,61 @@ class ReplicaLocation(
     }
 
     private fun archiveSelector(file: Path) {
-        val backup = file.resolveSibling("${file.fileName}.unreadable-" + UUID.randomUUID())
-        Files.move(file, backup, StandardCopyOption.ATOMIC_MOVE)
+        Files.move(file, archivePath(file), StandardCopyOption.ATOMIC_MOVE)
     }
+
+    private fun archivePath(file: Path) = file.resolveSibling("${file.fileName}.unreadable-" + UUID.randomUUID())
 
     // Keep the recovery request in place until no old pointer can
     // reappear after a restart. Only move metadata, never a checkpoint.
-    private fun retireSelectors(request: Path) {
+    private fun retireSelectors(except: Path? = null) {
         for (file in listOf(download, selection, recovery)) {
-            if (file != request && !Files.notExists(file)) archiveSelector(file)
+            if (file != except && !Files.notExists(file)) archiveSelector(file)
         }
         syncDirectory(selection.parent)
     }
 
     private fun promote(request: Path) {
-        if (request != download) retireSelectors(request)
-        if (request == download || request == recovery) {
-            Files.move(request, selection, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
-        } else {
-            // A finished repair remains identifiable even if its marker's
-            // contents became unreadable. Publish its ID before removing it.
-            writeId(selection, repairId(request))
-            for ((marker, target) in repairMarkers()) {
-                if (marker == request) continue
-                if (hasCheckpoint(target)) throw IOException("Multiple finished repairs")
-                Files.deleteIfExists(marker)
+        if (request == download) {
+            // Leave evidence of the superseded selection without moving the
+            // current pointer until the replacement is ready.
+            bestEffort {
+                readExactId(selection)?.let { writeId(archivePath(selection), it) }
             }
-            syncDirectory(repairs)
-            Files.delete(request)
+        } else {
+            retireSelectors(request)
         }
+        Files.move(request, selection, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
         syncDirectory(request.parent)
-        if (request.parent == repairs) removeEmptyRepairs()
+    }
+
+    private fun promoteRepair(id: UUID) {
+        val selected = readExactId(selection)
+        if (selected == id) {
+            syncDirectory(selection.parent)
+        } else {
+            // The marker stays reachable until the new selection is durable.
+            retireSelectors()
+            writeId(selection, id)
+        }
+        // Retire the directory as a unit. A failure syncing its contents
+        // cannot keep the completed marker ahead of future downloads.
+        archiveRepairs()
     }
 
     private fun resolve(allowDownload: Boolean): Choice {
-        val repair = repairRequest(allowDownload)
-        val target = repair?.let(::repairTarget)
-        if (repair != null && hasCheckpoint(target)) {
-            // Publishing local.current may require space we do not have.
-            // The marker still identifies the saved copy until publication.
-            val published = bestEffort { promote(repair) } || Files.notExists(repair)
-            return Choice(target, null, if (published) download else repair)
+        val markers = scanRepairs(allowDownload)
+        val finished = markers.orEmpty().firstNotNullOfOrNull { it.finished }
+        if (finished != null) {
+            if (!bestEffort { promoteRepair(finished) } && !Files.notExists(repairs)) {
+                return Choice(copyPath(finished), null, download, unpublishedRepair = finished)
+            }
+            return resolvePrior(allowDownload, null)
         }
-        return resolvePrior(allowDownload, repair)
+        val request = markers?.singleOrNull { it.pending }?.file
+        return resolvePrior(allowDownload, request).copy(obsoleteRepairs = markers?.mapNotNull {
+            it.file.takeIf { file -> file != request }
+        })
     }
 
     private fun resolvePrior(allowDownload: Boolean, repair: Path?): Choice {
@@ -251,7 +323,8 @@ class ReplicaLocation(
     fun open(allowDownload: Boolean, open: (Path) -> Replica): Replica {
         val choice = resolve(allowDownload)
         val active = choice.active ?: return separateCopy(choice, open)
-        if (choice.unpublishedRepair != null || (!allowDownload && choice.pending == null)) return open(active)
+        if (choice.unpublishedRepair != null) return open(active)
+        if (!allowDownload && choice.pending == null) return preferOriginal(choice, open(active))
         val local = tryOriginal(active, open) ?: return separateCopy(choice, open)
         return preferOriginal(choice, local)
     }
@@ -266,7 +339,7 @@ class ReplicaLocation(
         } catch (_: InvalidCheckpointException) {
             // A temporary publication failure must not strand the restored
             // document behind an old selector when its checkpoint is moved.
-            choice.unpublishedRepair?.let(::promote)
+            choice.unpublishedRepair?.let(::promoteRepair)
             if (!choice.unreadableRecovery) cancelDownloads(choice)
             val backup = active.resolveSibling("local.unreadable-" + UUID.randomUUID())
             Files.move(active, backup, StandardCopyOption.ATOMIC_MOVE)
@@ -284,16 +357,23 @@ class ReplicaLocation(
     }
 
     private fun cancelDownloads(choice: Choice) {
-        if (choice.request.parent == repairs && !Files.notExists(repairs)) {
-            unlinkRequest(choice.request)
-            syncDirectory(repairs)
-            removeEmptyRepairs()
+        val repair = choice.request.takeIf { it.parent == repairs }
+        if (repair != null || choice.obsoleteRepairs != null) {
+            cleanRepairs(choice.obsoleteRepairs.orEmpty() + listOfNotNull(repair))
         }
         // Without local.current an empty download is the only evidence for
         // local while recovery is pending. Retire recovery durably first.
         unlinkRequest(recovery)
         removeDownload(revokeFirst = true)
         syncDirectory(selection.parent)
+    }
+
+    private fun cleanRepairs(markers: List<Path>) {
+        if (Files.notExists(repairs)) return
+        markers.forEach(::unlinkRequest)
+        // Even an apparently empty directory can have an unsynced unlink.
+        syncDirectory(repairs)
+        removeEmptyRepairs()
     }
 
     private fun removeDownload(revokeFirst: Boolean = false) {
@@ -312,7 +392,7 @@ class ReplicaLocation(
     }
 
     private fun preferOriginal(choice: Choice, local: Replica): Replica {
-        if (choice.pending == null) return local
+        if (choice.pending == null && choice.obsoleteRepairs == null) return local
         // Keep the recovered document readable even on read-only storage.
         // All writes, including action replay and sync, share this barrier.
         val cancel = { cancelDownloads(choice) }
@@ -322,6 +402,7 @@ class ReplicaLocation(
         } else {
             // Revocation leaves the UUID available as evidence while an
             // earlier unlink is still uncertain. Keep the save barrier.
+            choice.obsoleteRepairs.orEmpty().forEach { marker -> bestEffort { revoke(marker) } }
             bestEffort {
                 if (choice.request.parent == repairs) revoke(choice.request)
                 if (choice.request != download) revoke(recovery)
@@ -399,6 +480,11 @@ class ReplicaLocation(
                 return preferOriginal(choice, recovered)
             }
             fresh.retryOriginal = {
+                // Retire requests that may become readable again before the
+                // new checkpoint becomes authoritative.
+                if (repair == null || !choice.obsoleteRepairs.isNullOrEmpty()) {
+                    choice.obsoleteRepairs?.let(::cleanRepairs)
+                }
                 // The first checkpoint syncs the document directory. Persist
                 // a marker in the repairs subdirectory separately, before it.
                 if (repair != null) {
