@@ -9,13 +9,22 @@ import me.haroldmartin.todos.sync.ActionJournal
 import me.haroldmartin.todos.sync.Pairing
 import me.haroldmartin.todos.sync.Replica
 import me.haroldmartin.todos.sync.ReplicaLocation
+import me.haroldmartin.todos.sync.endpoint
+import me.haroldmartin.todos.sync.isLocalName
 import me.haroldmartin.todos.sync.pairWithPin
 import java.io.IOException
+import java.net.URI
 import java.nio.file.Path
 import java.util.UUID
 
 private const val PAIRING_ID = "pairing-id"
+private const val LAST_ROUTE = "last"
+private const val LAST_LOCAL_NAME = "last-local-name"
+private const val LAST_LOCAL_FINGERPRINT = "last-local-fingerprint"
+private const val DISCOVERY_FINGERPRINT_LENGTH = 12
 internal const val REVOKED = "revoked"
+
+private fun String?.toRoute() = this?.takeIf { it.isNotBlank() }?.let { runCatching { endpoint(it) }.getOrNull() }
 
 internal sealed interface PairingCheck {
     data class Ready(val key: PairingKey, val document: String?) : PairingCheck
@@ -26,7 +35,7 @@ internal sealed interface PairingCheck {
 @Suppress("AvoidMutableCollections") // java.nio.file.Path
 internal data class Storage(
     val now: () -> Long = System::currentTimeMillis,
-    val enroll: (String, String) -> Pairing = { address, pin -> Pairing(pairWithPin(address, Build.MODEL, pin)) },
+    val enroll: (List<URI>, String) -> Pairing = { routes, pin -> Pairing(pairWithPin(routes, Build.MODEL, pin)) },
     val pairStore: (Context) -> PairStore = { PairStore(it) },
     val replica: (Path) -> Replica = { Replica(it) },
     val journal: (Path, Pairing, String) -> ActionJournal = { file, pair, id ->
@@ -76,12 +85,42 @@ internal class LocalFiles(private val app: Context, private val storage: Storage
         }
     }
 
-    fun enroll(address: String, pin: String, ready: PairingCheck.Ready): Pairing {
-        val pair = storage.enroll(address.trim(), pin)
+    fun enroll(address: String, pin: String, ready: PairingCheck.Ready, nearby: Mac?): Pairing {
+        val selected = nearby?.takeIf { it.endpoint.authority == address }
+        val routes = listOf(endpoint(address.trim())) + selected?.endpoints.orEmpty()
+        val pair = storage.enroll(routes, pin)
         require(ready.document == null || ready.document == pair.document.toString())
         store.write(pair, ready.key)
-        preferences.edit { remove(REVOKED).remove("last") }
+        preferences.edit { remove(REVOKED).remove(LAST_ROUTE).remove(LAST_LOCAL_NAME).remove(LAST_LOCAL_FINGERPRINT) }
         return pair
+    }
+
+    fun candidates(pair: Pairing, macs: List<Mac>, vpn: String): List<URI> {
+        if (!app.networkAllowed()) return emptyList()
+        val nearby = macs.filter { it.fingerprint == pair.fingerprint.take(DISCOVERY_FINGERPRINT_LENGTH) }
+        val savedFingerprint = preferences.getString(LAST_LOCAL_FINGERPRINT, null)
+        val last = preferences.getString(LAST_ROUTE, null).toRoute()?.takeIf {
+            !it.isLocalName || savedFingerprint == null || savedFingerprint == pair.fingerprint
+        }
+        val savedName = preferences.getString(LAST_LOCAL_NAME, null).toRoute()?.takeIf {
+            it.isLocalName && savedFingerprint == pair.fingerprint
+        }
+        return buildList {
+            addAll(nearby.mapNotNull { it.namedEndpoint })
+            savedName?.let { add(it) }
+            last?.let { add(it) }
+            nearby.forEach { addAll(it.endpoints) }
+            vpn.toRoute()?.let { add(it) }
+            pair.remembered?.let { add(it) }
+        }
+    }
+
+    fun rememberRoute(pair: Pairing, uri: URI) = preferences.edit {
+        putString(LAST_ROUTE, uri.toString())
+        if (uri.isLocalName) {
+            putString(LAST_LOCAL_NAME, uri.toString())
+            putString(LAST_LOCAL_FINGERPRINT, pair.fingerprint)
+        }
     }
 
     @SuppressLint("UseKtx") // Check the result of commit.

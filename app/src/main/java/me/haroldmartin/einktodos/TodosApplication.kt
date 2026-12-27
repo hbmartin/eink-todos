@@ -147,8 +147,6 @@ private fun WorkManager.cancelSyncWork() {
     cancelUniqueWork("changes")
 }
 
-private const val FP_LENGTH = 12
-
 // Only the serial dispatcher mutates this process-wide owner of the native document.
 @Suppress("AvoidVarsExceptWithDelegate", "TooManyFunctions")
 internal class TodoRepository(
@@ -359,25 +357,14 @@ internal class TodoRepository(
         val token = generation
         val path = files.path(pair, "repo")
         runCatching {
-            session = NetworkSession(pair, path, { candidates(pair) }) { event, uri ->
+            val candidates = { files.candidates(pair, macs.value, state.value.vpn) }
+            session = NetworkSession(pair, path, candidates) { event, uri ->
                 scope.launch { if (generation == token) onHost(event, uri) }
             }
         }.onFailure { update { copy(message = "Could not start sync. Retry in Settings.") } }
     }
 
-    private fun candidates(pair: Pairing): List<URI> {
-        if (!app.networkAllowed()) return emptyList()
-        val vpn = state.value.vpn
-        val last = preferences.getString("last", null)
-        return buildList {
-            if (last != null) runCatching { endpoint(last) }.getOrNull()?.let { add(it) }
-            macs.value.filter { it.fingerprint == pair.fingerprint.take(FP_LENGTH) }.forEach { addAll(it.endpoints) }
-            if (vpn.isNotBlank()) runCatching { endpoint(vpn) }.getOrNull()?.let { add(it) }
-            pair.remembered?.let { add(it) }
-        }
-    }
-
-    private fun onHost(event: HostEvent, uri: URI?) {
+    private fun onHost(event: HostEvent, uri: URI) {
         when (event) {
             HostEvent.HEALTHY, HostEvent.ATTENTION -> {
                 val isAttention = event == HostEvent.ATTENTION
@@ -385,7 +372,7 @@ internal class TodoRepository(
                 update { copy(hasWarning = isAttention, isFresh = true) }
             }
             HostEvent.CONNECTED -> {
-                preferences.edit { putString("last", uri.toString()) }
+                pairing?.let { files.rememberRoute(it, uri) }
                 update { copy(event = event, isSynced = false, isFresh = false, message = null) }
             }
             HostEvent.REVOKED, HostEvent.REJECTED, HostEvent.UPDATE_MAC, HostEvent.OFFLINE -> {
@@ -454,12 +441,12 @@ internal class TodoRepository(
         }
     }
 
-    fun pair(address: String, pin: String) {
+    fun pair(address: String, pin: String, nearby: Mac? = null) {
         scope.launch {
             val ready = preparePairing() ?: return@launch
             update { copy(isPairing = true, message = null) }
             runCatching {
-                val pair = files.enroll(address, pin, ready)
+                val pair = files.enroll(address = address, pin = pin, ready = ready, nearby = nearby)
                 val live = replica
                 if (live == null) open(pair) else activate(pair, live)
             }.onFailure {

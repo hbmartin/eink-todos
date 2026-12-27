@@ -37,8 +37,10 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -56,6 +58,7 @@ import me.haroldmartin.riso.RisoTextField
 import me.haroldmartin.riso.RisoTheme
 import me.haroldmartin.todos.sync.HostEvent
 import me.haroldmartin.todos.sync.TodoItem
+import java.net.URI
 
 class MainActivity : ComponentActivity() {
     private val browser by viewModels<BrowserModel>()
@@ -193,14 +196,14 @@ private fun NetworkPermission(repository: TodoRepository) {
 }
 
 @Composable
-private fun NearbyMacs(macs: List<Mac>, select: (String) -> Unit) {
+private fun NearbyMacs(macs: List<Mac>, select: (Mac) -> Unit) {
     Column {
         Text(
             if (macs.isEmpty()) "Looking for Macs on this network…" else "Nearby Macs",
             fontWeight = FontWeight.Bold,
         )
         for (mac in macs) {
-            RisoButton(onClick = { select(mac.endpoint.authority) }) {
+            RisoButton(onClick = { select(mac) }) {
                 Text(mac.name)
             }
         }
@@ -209,10 +212,33 @@ private fun NearbyMacs(macs: List<Mac>, select: (String) -> Unit) {
 
 private const val PIN_LENGTH = 6
 
+private val nearbyMacSaver = listSaver<Mac?, String>(
+    save = { mac ->
+        mac?.run {
+            listOf(name, fingerprint, namedEndpoint?.toString().orEmpty()) + endpoints.map(URI::toString)
+        }.orEmpty()
+    },
+    restore = { values ->
+        val (name, fingerprint, host) = values
+        Mac(
+            name = name,
+            fingerprint = fingerprint,
+            endpoints = values.drop(3).map(URI::create),
+            namedEndpoint = host.takeIf { it.isNotEmpty() }?.let(URI::create),
+        )
+    },
+)
+
 @Composable
 internal fun PairScreen(repository: TodoRepository, state: ScreenState) {
     val macs by repository.macs.collectAsStateWithLifecycle()
     val address = rememberTextFieldState()
+    var nearby by rememberSaveable(stateSaver = nearbyMacSaver) { mutableStateOf(null) }
+    LaunchedEffect(address) {
+        snapshotFlow { address.text.toString() }.collect { text ->
+            if (nearby?.run { endpoint.authority } != text) nearby = null
+        }
+    }
     val pin = remember { TextFieldState() }
     val isValid = pin.text.length == PIN_LENGTH && pin.text.all { it in '0'..'9' }
     Form {
@@ -221,7 +247,10 @@ internal fun PairScreen(repository: TodoRepository, state: ScreenState) {
         if (state.isAccessMissing) {
             NetworkPermission(repository)
         } else {
-            NearbyMacs(macs) { address.setTextAndPlaceCursorAtEnd(it) }
+            NearbyMacs(macs) { mac ->
+                address.setTextAndPlaceCursorAtEnd(mac.endpoint.authority)
+                nearby = mac
+            }
             RisoTextField(
                 state = address,
                 label = "Mac address",
@@ -239,7 +268,7 @@ internal fun PairScreen(repository: TodoRepository, state: ScreenState) {
             )
             RisoButton(
                 onClick = {
-                    repository.pair(address.text.toString(), pin.text.toString())
+                    repository.pair(address.text.toString(), pin.text.toString(), nearby)
                     pin.setTextAndPlaceCursorAtEnd("")
                 },
                 enabled = isValid && address.text.isNotBlank() && !state.isPairing,
