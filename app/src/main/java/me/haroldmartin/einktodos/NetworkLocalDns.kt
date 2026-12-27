@@ -24,7 +24,9 @@ private val trackedTransports = listOf(
 // A callback can report a new network after the reconnect that needs it. Read the current set instead.
 @Suppress("DEPRECATION")
 internal fun ConnectivityManager.dnsNetworks() = dnsNetworks(
-    activeNetwork, allNetworks.toSet(), ::getNetworkCapabilities,
+    activeNetwork,
+    allNetworks.toSet(),
+    ::getNetworkCapabilities,
 )
 
 @Suppress("NoCallbacksInFunctions") // A synchronous platform read that can throw on the caller's thread.
