@@ -3,9 +3,11 @@ package me.haroldmartin.todos.sync
 import okhttp3.Dns
 import java.net.InetAddress
 import java.net.UnknownHostException
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit.HOURS
 import java.util.concurrent.TimeUnit.MILLISECONDS
@@ -21,6 +23,17 @@ import kotlin.test.assertTrue
 
 class LocalNameDnsTest {
     private val address = InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))
+    private val oldAddress = InetAddress.getByAddress(byteArrayOf(192.toByte(), 0, 2, 21))
+
+    private fun CountDownLatch.awaitDespiteCancellation() {
+        while (count > 0) {
+            try {
+                await()
+            } catch (_: InterruptedException) {
+                // Native DNS can stay blocked after FutureTask.cancel(true).
+            }
+        }
+    }
 
     @Test fun aFifthLookupWaitsForAWorker() {
         val callers = Executors.newFixedThreadPool(5)
@@ -89,6 +102,167 @@ class LocalNameDnsTest {
             now.set(HOURS.toNanos(8))
             dns.lookup("sleepy-mac.local")
             assertEquals(2, calls.get())
+        }
+    }
+
+    @Test fun aQueryThatFinishesAfterSleepCannotPublishAnExpiredAnswer() {
+        val calls = AtomicInteger()
+        val now = AtomicLong()
+        val started = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val finished = CountDownLatch(1)
+        val worker = object : ThreadPoolExecutor(1, 1, 0, SECONDS, LinkedBlockingQueue()) {
+            override fun afterExecute(task: Runnable, failure: Throwable?) = finished.countDown()
+        }
+        val resolver = { _: String ->
+            if (calls.incrementAndGet() == 1) {
+                started.countDown()
+                release.await()
+                listOf(oldAddress)
+            } else {
+                listOf(address)
+            }
+        }
+        LocalNameDns(resolver, timeoutMs = 300, workers = worker, now = now::get).use { dns ->
+            try {
+                assertFailsWith<UnknownHostException> { dns.lookup("sleepy-mac.local") }
+                assertTrue(started.await(2, SECONDS))
+                now.set(HOURS.toNanos(8))
+                release.countDown()
+                assertTrue(finished.await(2, SECONDS))
+                assertEquals(listOf(address), dns.lookup("sleepy-mac.local"))
+                assertEquals(2, calls.get())
+            } finally {
+                release.countDown()
+            }
+        }
+    }
+
+    @Test fun stalledQueriesForOneNameLeaveCapacityForOtherNamesEvenAfterInvalidation() {
+        val now = AtomicLong()
+        val calls = AtomicInteger()
+        val started = CountDownLatch(2)
+        val release = CountDownLatch(1)
+        val resolver = { name: String ->
+            if (name.removeSuffix(".").equals("stuck-mac.local", ignoreCase = true)) {
+                calls.incrementAndGet()
+                started.countDown()
+                release.awaitDespiteCancellation()
+            }
+            listOf(address)
+        }
+        LocalNameDns(resolver, timeoutMs = 250, now = now::get).use { dns ->
+            try {
+                repeat(4) { attempt ->
+                    now.set(SECONDS.toNanos(4L * attempt))
+                    val name = if (attempt % 2 == 0) "stuck-mac.local" else "STUCK-MAC.local"
+                    val failure = assertFailsWith<UnknownHostException> { dns.session().lookup(name) }
+                    assertIs<TimeoutException>(failure.cause)
+                }
+                assertTrue(started.await(2, SECONDS))
+                assertEquals(2, calls.get())
+                assertEquals(listOf(address), dns.lookup("healthy-mac.local"))
+                val absolute = assertFailsWith<UnknownHostException> { dns.lookup("stuck-mac.local.") }
+                assertIs<RejectedExecutionException>(absolute.cause)
+
+                dns.invalidate()
+                val failure = assertFailsWith<UnknownHostException> { dns.lookup("stuck-mac.local") }
+                assertIs<RejectedExecutionException>(failure.cause)
+                assertEquals(listOf(address), dns.lookup("another-mac.local"))
+                assertEquals(2, calls.get())
+            } finally {
+                release.countDown()
+            }
+        }
+    }
+
+    @Test fun aLaterQueryDoesNotExtendTheEarlierQueriesDeadline() {
+        val now = AtomicLong()
+        val calls = AtomicInteger()
+        val earlierStarted = CountDownLatch(1)
+        val earlierCancelled = CountDownLatch(1)
+        val earlier = CountDownLatch(1)
+        val laterStarted = CountDownLatch(1)
+        val later = CountDownLatch(1)
+        val caller = Executors.newSingleThreadExecutor()
+        val resolver = { _: String ->
+            if (calls.incrementAndGet() == 1) {
+                earlierStarted.countDown()
+                try {
+                    earlier.await()
+                } catch (_: InterruptedException) {
+                    earlierCancelled.countDown()
+                    earlier.awaitDespiteCancellation()
+                }
+                listOf(oldAddress)
+            } else {
+                laterStarted.countDown()
+                later.await()
+                listOf(address)
+            }
+        }
+        LocalNameDns(resolver, timeoutMs = 500, now = now::get).use { dns ->
+            try {
+                assertFailsWith<UnknownHostException> { dns.lookup("slow-mac.local") }
+                assertTrue(earlierStarted.await(2, SECONDS))
+                now.set(SECONDS.toNanos(30))
+                val second = dns.session()
+                assertFailsWith<UnknownHostException> { second.lookup("slow-mac.local") }
+                assertTrue(laterStarted.await(2, SECONDS))
+
+                now.set(SECONDS.toNanos(46))
+                val answer = caller.submit<List<InetAddress>> { second.lookup("slow-mac.local") }
+                assertTrue(earlierCancelled.await(2, SECONDS))
+                earlier.countDown()
+                later.countDown()
+                assertEquals(listOf(address), answer.get(2, SECONDS))
+                assertEquals(2, calls.get())
+            } finally {
+                earlier.countDown()
+                later.countDown()
+                caller.shutdownNow()
+            }
+        }
+    }
+
+    @Test fun aRejectedDuplicateDoesNotFailTheExistingLookupOrDelayAnotherAttempt() {
+        val now = AtomicLong()
+        val calls = AtomicInteger()
+        val firstStarted = CountDownLatch(1)
+        val first = CountDownLatch(1)
+        val blockerStarted = CountDownLatch(1)
+        val blocker = CountDownLatch(1)
+        val queueDrained = CountDownLatch(1)
+        val workers = ThreadPoolExecutor(2, 2, 0, SECONDS, ArrayBlockingQueue(1))
+        val resolver = { _: String ->
+            if (calls.incrementAndGet() == 1) {
+                firstStarted.countDown()
+                first.await()
+            }
+            listOf(address)
+        }
+        LocalNameDns(resolver, timeoutMs = 300, workers = workers, now = now::get).use { dns ->
+            try {
+                assertFailsWith<UnknownHostException> { dns.lookup("slow-mac.local") }
+                assertTrue(firstStarted.await(2, SECONDS))
+                workers.execute {
+                    blockerStarted.countDown()
+                    blocker.await()
+                }
+                assertTrue(blockerStarted.await(2, SECONDS))
+                workers.execute { queueDrained.countDown() }
+                now.set(SECONDS.toNanos(4))
+                val failure = assertFailsWith<UnknownHostException> { dns.lookup("slow-mac.local") }
+                assertIs<TimeoutException>(failure.cause)
+
+                blocker.countDown()
+                assertTrue(queueDrained.await(2, SECONDS))
+                assertEquals(listOf(address), dns.lookup("slow-mac.local"))
+                assertEquals(2, calls.get())
+            } finally {
+                first.countDown()
+                blocker.countDown()
+            }
         }
     }
 

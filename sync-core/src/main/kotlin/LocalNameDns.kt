@@ -7,11 +7,14 @@ import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.FutureTask
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit.MILLISECONDS
 import java.util.concurrent.TimeUnit.SECONDS
+import java.util.concurrent.TimeoutException
 
 private const val MAX_TRACKED_LOOKUPS = 32
+private const val MAX_QUERIES_PER_NAME = 2
 private val runningLookupLifetime = SECONDS.toNanos(45)
 // Keep an unused result through the repository's maximum 30 second retry delay.
 private val completedLookupLifetime = SECONDS.toNanos(35)
@@ -48,34 +51,60 @@ class LocalNameDns internal constructor(
         resolve: (String) -> List<InetAddress> = Dns.SYSTEM::lookup,
     ) : this(resolve, 3_000, now = now)
 
-    // A name can have several native queries. The first success answers every caller.
-    // The lock on lookups guards all of its state.
-    private inner class Lookup(private val key: String, private val hostname: String) {
+    // The lock on lookups guards the resolver, including queries retired while native DNS still runs.
+    private inner class Query(val lookup: Lookup, val session: Long, val submittedAt: Long) : Runnable {
+        private val task = FutureTask {
+            runCatching {
+                resolve(lookup.hostname).ifEmpty { throw UnknownHostException("No addresses for ${lookup.hostname}") }
+            }
+        }
+
+        override fun run() {
+            task.run()
+            synchronized(lookups) {
+                outstanding.remove(this)
+                if (!task.isCancelled) lookup.finish(this, task.get(), now())
+            }
+        }
+
+        fun expired(at: Long) = at - submittedAt >= runningLookupLifetime
+
+        fun cancel() {
+            task.cancel(true)
+            // A running FutureTask can report cancellation before native DNS returns.
+            if (workers.remove(this)) outstanding.remove(this)
+        }
+    }
+
+    // The first successful query that is still fresh answers every caller.
+    private inner class Lookup(private val key: String, val hostname: String) {
+        // Count absolute and relative spellings together while keeping their answers separate.
+        val workerKey = key.removeSuffix(".")
         val answer = CompletableFuture<List<InetAddress>>()
-        private val queries = mutableListOf<FutureTask<Unit>>()
-        private var queriedAt = 0L
+        private val queries = mutableListOf<Query>()
+        private var latest: Query? = null
         private var completedAt: Long? = null
         private var usedAt: Long? = null
 
-        fun query() {
-            // If the queue is full, this caller fails and the next one waits for the earlier query.
-            queriedAt = now()
-            lateinit var query: FutureTask<Unit>
-            query = FutureTask {
-                val result = runCatching {
-                    resolve(hostname).ifEmpty { throw UnknownHostException("No addresses for $hostname") }
-                }
-                synchronized(lookups) { finish(query, result) }
+        fun query(session: Long, at: Long): Boolean {
+            if (outstanding.count { it.lookup.workerKey == workerKey } >= MAX_QUERIES_PER_NAME) return false
+            val query = Query(this, session, at)
+            try {
+                workers.execute(query)
+            } catch (_: RejectedExecutionException) {
+                return false
             }
-            workers.execute(query)
+            outstanding.add(query)
             queries.add(query)
+            latest = query
+            return true
         }
 
-        private fun finish(query: FutureTask<Unit>, result: Result<List<InetAddress>>) {
-            queries.remove(query)
-            if (answer.isDone) return
-            result.onSuccess {
-                completedAt = now()
+        fun finish(query: Query, result: Result<List<InetAddress>>, at: Long) {
+            if (!queries.remove(query)) return
+            val fresh = if (query.expired(at)) Result.failure(expirationFailure()) else result
+            fresh.onSuccess {
+                completedAt = at
                 answer.complete(it)
                 cancelQueries()
             }.onFailure {
@@ -97,33 +126,45 @@ class LocalNameDns internal constructor(
         }
 
         private fun cancelQueries() {
-            queries.forEach {
-                it.cancel(true)
-                workers.remove(it)
-            }
+            queries.forEach { it.cancel() }
             queries.clear()
         }
 
-        // The query has kept a caller of an earlier session waiting for the whole timeout.
-        fun isStuck(now: Long, sessionStartedAt: Long) =
-            !answer.isDone && queriedAt < sessionStartedAt && now - queriedAt >= MILLISECONDS.toNanos(timeoutMs)
+        fun shouldRetry(session: Long, at: Long) = !answer.isDone && latest?.let {
+            it.session < session && at - it.submittedAt >= MILLISECONDS.toNanos(timeoutMs)
+        } == true
 
-        fun expired(now: Long) = usedAt?.let { now - it >= usedLookupLifetime }
-            ?: completedAt?.let { now - it >= completedLookupLifetime }
-            ?: (now - queriedAt >= runningLookupLifetime)
+        fun expire(at: Long): Boolean {
+            usedAt?.let { return at - it >= usedLookupLifetime }
+            completedAt?.let { return at - it >= completedLookupLifetime }
+            queries.removeIf {
+                val expired = it.expired(at)
+                if (expired) it.cancel()
+                expired
+            }
+            if (queries.isNotEmpty()) return false
+            answer.completeExceptionally(expirationFailure())
+            return true
+        }
+
+        private fun expirationFailure() = TimeoutException("DNS query for $hostname expired")
     }
 
     private val lookups = linkedMapOf<String, Lookup>()
+    private val outstanding = mutableSetOf<Query>()
+    private var nextSession = 0L
     private var closed = false
 
     /** Attempts in one session share a query. A new session sends its own if it finds an earlier one stuck. */
     internal fun session(): Dns {
-        val startedAt = now()
-        return Dns { hostname -> lookup(hostname, startedAt) }
+        val session = synchronized(lookups) { nextSession++ }
+        return Dns { hostname -> lookup(hostname, session) }
     }
 
-    internal fun lookup(hostname: String, sessionStartedAt: Long = now()): List<InetAddress> = try {
-        val lookup = pendingLookup(hostname.lowercase(), hostname, sessionStartedAt)
+    internal fun lookup(hostname: String) = session().lookup(hostname)
+
+    private fun lookup(hostname: String, session: Long): List<InetAddress> = try {
+        val lookup = pendingLookup(hostname.lowercase(), hostname, session)
         // A timeout belongs to this caller. The next dial can use the same lookup or its result.
         val addresses = lookup.answer.get(timeoutMs, MILLISECONDS)
         synchronized(lookups) { lookup.used() }
@@ -135,24 +176,28 @@ class LocalNameDns internal constructor(
         throw lookupFailure(hostname, failure)
     }
 
-    private fun pendingLookup(key: String, hostname: String, sessionStartedAt: Long): Lookup = synchronized(lookups) {
+    private fun pendingLookup(key: String, hostname: String, session: Long): Lookup = synchronized(lookups) {
         check(!closed)
-        val now = now()
-        lookups.values.removeIf {
-            val expired = it.expired(now)
-            if (expired) it.cancel()
-            expired
-        }
+        val at = now()
+        lookups.values.removeIf { it.expire(at) }
         lookups[key]?.let {
-            if (it.isStuck(now, sessionStartedAt)) it.query()
+            if (it.shouldRetry(session, at)) it.query(session, at)
             return it
         }
         if (lookups.size >= MAX_TRACKED_LOOKUPS) {
             lookups.entries.firstOrNull { it.value.answer.isDone }?.let { lookups.remove(it.key) }
         }
         Lookup(key, hostname).also {
-            it.query()
+            if (!it.query(session, at)) throw RejectedExecutionException("DNS workers are busy for $hostname")
             lookups[key] = it
+        }
+    }
+
+    /** Discard answers and pending queries while keeping the same bounded worker pool. */
+    fun invalidate() {
+        synchronized(lookups) {
+            lookups.values.forEach { it.cancel() }
+            lookups.clear()
         }
     }
 
@@ -160,8 +205,7 @@ class LocalNameDns internal constructor(
         synchronized(lookups) {
             if (closed) return
             closed = true
-            lookups.values.forEach { it.cancel() }
-            lookups.clear()
+            invalidate()
             workers.shutdownNow()
         }
     }

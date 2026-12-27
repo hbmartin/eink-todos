@@ -15,6 +15,8 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import me.haroldmartin.todos.sync.LocalNameDns
+import me.haroldmartin.todos.sync.NetworkSession
 import me.haroldmartin.todos.sync.Pairing
 import me.haroldmartin.todos.sync.Replica
 import me.haroldmartin.todos.sync.SyncStatus
@@ -27,11 +29,16 @@ import org.automerge.repo.Repo
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
+import java.nio.file.Files
 import java.util.Date
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit.SECONDS
+import java.util.concurrent.atomic.AtomicInteger
 
 @RunWith(AndroidJUnit4::class)
 class LaunchTest {
@@ -211,17 +218,57 @@ class LaunchTest {
 
     @Test fun localDnsIsReplacedWhenTheWifiUnderAVpnChanges() {
         val vpn = 60
-        var active = dnsNetworks(vpn, 51)
+        var active = dnsNetworks(vpn, 51).copy(isVpnOrUnknown = true)
         val dns = NetworkLocalDns { active }
         val office = dns.current()
-        active = dnsNetworks(vpn, 51)
+        active = dnsNetworks(vpn, 51).copy(isVpnOrUnknown = true)
         assertSame(office, dns.current())
-        active = dnsNetworks(vpn, 52)
+        active = dnsNetworks(vpn, 52).copy(isVpnOrUnknown = true)
         val home = dns.current()
         try {
             assertNotSame(office, home)
         } finally {
             home.close()
+        }
+    }
+
+    @Test fun aVpnDialDiscardsPendingAnswersEvenWhenBothUnderlyingNetworksStayConnected() {
+        val directory = Files.createTempDirectory(target.cacheDir.toPath(), "vpn-dns")
+        val started = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val cancelled = CountDownLatch(1)
+        val created = AtomicInteger()
+        try {
+            LocalNameDns {
+                started.countDown()
+                try {
+                    release.await()
+                } catch (_: InterruptedException) {
+                    cancelled.countDown()
+                }
+                emptyList()
+            }.use { resolver ->
+                val snapshot = dnsNetworks(60, 51, 52).copy(isVpnOrUnknown = true)
+                val dns = NetworkLocalDns(createResolver = {
+                    created.incrementAndGet()
+                    resolver
+                }) { snapshot }
+                Repo.load().use { repo ->
+                    val document = repo.create().get().url
+                    val credential = "0".repeat(64)
+                    val pair = Pairing("todos-sync://pair?fingerprint=$credential&secret=$credential&document=$document")
+                    val candidates = { listOf(endpoint("moving-mac.local")) }
+                    NetworkSession(pair, directory, candidates, localDnsProvider = dns::current) { _, _ -> }.use {
+                        assertTrue(started.await(5, SECONDS))
+                        assertSame(resolver, dns.current())
+                        assertTrue(cancelled.await(2, SECONDS))
+                        assertEquals(1, created.get())
+                    }
+                }
+            }
+        } finally {
+            release.countDown()
+            directory.toFile().deleteRecursively()
         }
     }
 

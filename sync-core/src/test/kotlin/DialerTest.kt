@@ -16,6 +16,7 @@ import okio.ByteString.Companion.toByteString
 import org.automerge.repo.Repo
 import java.net.InetAddress
 import java.net.UnknownHostException
+import java.nio.file.Files
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.LinkedBlockingQueue
@@ -23,6 +24,7 @@ import java.util.concurrent.TimeUnit.MILLISECONDS
 import java.util.concurrent.TimeUnit.SECONDS
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.*
 
 class DialerTest {
@@ -108,7 +110,7 @@ class DialerTest {
             }
             val localDns = LocalNameDns(resolver::lookup, timeoutMs = 1_500)
             try {
-                HostDialer(pairing(), { listOf(name, ip) }, prefer = { it == name }, localDns = localDns) { event, _ ->
+                HostDialer(pairing(), { listOf(name, ip) }, prefer = { it == name }, localDnsProvider = { localDns }) { event, _ ->
                     events.offer(event)
                 }.use { dialer ->
                     val first = dialer.connect()
@@ -157,12 +159,12 @@ class DialerTest {
             val pair = pairing()
             try {
                 repeat(6) {
-                    HostDialer(pair, { listOf(name) }, localDns = dns).use { previous ->
+                    HostDialer(pair, { listOf(name) }, localDnsProvider = { dns }).use { previous ->
                         previous.connect()
                         assertTrue(started.await(2, SECONDS))
                     }
                 }
-                HostDialer(pair, { listOf(name) }, localDns = dns).use { current ->
+                HostDialer(pair, { listOf(name) }, localDnsProvider = { dns }).use { current ->
                     val connection = current.connect()
                     release.countDown()
                     connection.get(5, SECONDS)
@@ -198,12 +200,12 @@ class DialerTest {
             }
             val pair = pairing()
             try {
-                HostDialer(pair, { listOf(name) }, localDns = dns).use { previous ->
+                HostDialer(pair, { listOf(name) }, localDnsProvider = { dns }).use { previous ->
                     previous.connect()
                     assertTrue(started.await(2, SECONDS))
                 }
                 now.set(SECONDS.toNanos(3))
-                HostDialer(pair, { listOf(name) }, localDns = dns).use { current ->
+                HostDialer(pair, { listOf(name) }, localDnsProvider = { dns }).use { current ->
                     current.connect().get(5, SECONDS)
                     assertEquals(2, calls.get())
                 }
@@ -232,14 +234,14 @@ class DialerTest {
             }
             val pair = pairing()
             try {
-                HostDialer(pair, { names }, localDns = oldDns).use { previous ->
+                HostDialer(pair, { names }, localDnsProvider = { oldDns }).use { previous ->
                     previous.connect()
                     assertTrue(started.await(2, SECONDS))
                 }
                 oldDns.close()
 
                 LocalNameDns { listOf(InetAddress.getByName("127.0.0.1")) }.use { freshDns ->
-                    HostDialer(pair, { listOf(names.first()) }, localDns = freshDns).use { current ->
+                    HostDialer(pair, { listOf(names.first()) }, localDnsProvider = { freshDns }).use { current ->
                         current.connect().get(5, SECONDS)
                         assertNotNull(mac.takeRequest(1, SECONDS))
                     }
@@ -248,6 +250,45 @@ class DialerTest {
                 release.countDown()
                 oldDns.close()
             }
+        }
+    }
+
+    @Test fun automaticNetworkSessionRetryUsesTheCurrentResolver() {
+        val directory = Files.createTempDirectory("session-dns")
+        try {
+            server().use { mac ->
+                val sockets = LinkedBlockingQueue<WebSocket>()
+                mac.enqueue(MockResponse.Builder().webSocketUpgrade(object : WebSocketListener() {
+                    override fun onOpen(webSocket: WebSocket, response: Response) {
+                        sockets.offer(webSocket)
+                    }
+                }).addHeader("X-Todos-Features", FEATURES).build())
+                mac.enqueue(syncUpgrade())
+                val name = endpoint("moving-mac.local:${mac.port}")
+                val loopback = InetAddress.getByName("127.0.0.1")
+                val calls = AtomicInteger()
+                LocalNameDns({ 0L }) { listOf(loopback) }.use { before ->
+                    LocalNameDns({ 0L }) {
+                        calls.incrementAndGet()
+                        listOf(loopback)
+                    }.use { after ->
+                        val current = AtomicReference(before)
+                        NetworkSession(pairing(), directory, { listOf(name) }, localDnsProvider = current::get) { event, _ ->
+                            events.offer(event)
+                        }.use {
+                            expect(HostEvent.CONNECTED)
+                            val first = assertNotNull(sockets.poll(2, SECONDS))
+                            current.set(after)
+                            assertTrue(first.close(1001, "network changed"))
+                            expect(HostEvent.OFFLINE)
+                            expect(HostEvent.CONNECTED)
+                            assertEquals(1, calls.get())
+                        }
+                    }
+                }
+            }
+        } finally {
+            directory.toFile().deleteRecursively()
         }
     }
 

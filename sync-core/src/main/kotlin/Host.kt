@@ -274,7 +274,7 @@ class HostDialer internal constructor(
     private val addresses: () -> List<URI>,
     private val requireFeatures: Boolean = true,
     private val prefer: (URI) -> Boolean = { false },
-    localDns: LocalNameDns?,
+    private val localDnsProvider: () -> LocalNameDns?,
     private val report: (HostEvent, URI) -> Unit = { _, _ -> },
 ) : Dialer, AutoCloseable {
     constructor(
@@ -283,16 +283,22 @@ class HostDialer internal constructor(
         requireFeatures: Boolean = true,
         prefer: (URI) -> Boolean = { false },
         report: (HostEvent, URI) -> Unit = { _, _ -> },
-    ) : this(pairing, addresses, requireFeatures, prefer, null, report)
+    ) : this(pairing, addresses, requireFeatures, prefer, { null }, report)
 
-    private val ownedDns = if (localDns == null) LocalNameDns() else null
-    private val localLookup = (localDns ?: checkNotNull(ownedDns)).session()
+    private val ownedDns = lazy { LocalNameDns() }
+    private var localLookup: Pair<LocalNameDns, Dns>? = null
     private val sockets = mutableSetOf<WebSocket>()
     private var pending: Attempt? = null
     private var active: Transport? = null
     private var closed = false
     private var terminal: HostEvent? = null
     override fun getUrl() = "wss://todos-sync.local/"
+
+    private fun localDnsForAttempt(): Dns {
+        val resolver = localDnsProvider() ?: ownedDns.value
+        localLookup?.let { if (it.first === resolver) return it.second }
+        return resolver.session().also { localLookup = resolver to it }
+    }
 
     override fun connect(): CompletableFuture<Transport> {
         val candidates = try {
@@ -315,6 +321,7 @@ class HostDialer internal constructor(
     // All callbacks and the candidate set are serialized on this dialer.
     private inner class Attempt(candidates: List<URI>) {
         val future = CompletableFuture<Transport>()
+        private val localDns by lazy(LazyThreadSafetyMode.NONE) { localDnsForAttempt() }
         private val preferred = candidates.firstOrNull(prefer)
         private val otherAddresses = candidates.filterNot { it == preferred }
         private val fallback = Fallback(this@HostDialer) { otherAddresses.forEach(::dial) }
@@ -337,7 +344,7 @@ class HostDialer internal constructor(
                 val request = Request.Builder().url(socketUrl(uri))
                     .header("Authorization", "Bearer " + pairing.secret)
                     .header("X-Todos-Features", FEATURES).build()
-                val dns = if (uri.isLocalName) localLookup else Dns.SYSTEM
+                val dns = if (uri.isLocalName) localDns else Dns.SYSTEM
                 sockets.add(client(PinnedTrust(pairing.fingerprint), uri, dns)
                     .newWebSocket(request, Candidate(this, address, uri)))
             } catch (_: Exception) {
@@ -440,7 +447,7 @@ class HostDialer internal constructor(
             sockets.cancelOthers()
             detached
         }
-        ownedDns?.close()
+        if (ownedDns.isInitialized()) ownedDns.value.close()
         attempt?.completeExceptionally(IOException("Dialer closed"))
         transport?.onClose()
     }
