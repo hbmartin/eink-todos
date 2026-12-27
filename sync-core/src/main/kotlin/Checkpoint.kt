@@ -9,6 +9,7 @@ import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 import java.nio.file.DirectoryIteratorException
 import java.nio.file.Files
+import java.nio.file.NoSuchFileException
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
@@ -46,29 +47,54 @@ class ReplicaLocation(
     private val repairPrefix = "local.repair-"
     private val Choice.unpublishedRepair get() = request.takeIf { pending == null && it.parent == repairs }
 
-    private fun repairRequest(): Path? {
-        try {
-            if (Files.notExists(repairs)) return null
-            val request = Files.newDirectoryStream(repairs, "$repairPrefix*").use { entries ->
-                val paths = entries.iterator()
-                if (!paths.hasNext()) return null
-                val first = paths.next()
-                if (paths.hasNext()) throw IOException("Multiple repair requests")
-                first
-            }
-            val target = repairTarget(request)
-            if (hasCheckpoint(target)) return request
-            // Only a complete request authorizes a new download on restart.
-            val saved = read(request) ?: return null
-            if (saved != target) throw IOException("Repair ID mismatch")
-            return request
-        } catch (failure: Exception) {
-            when (failure) {
-                is IOException, is DirectoryIteratorException, is SecurityException,
-                is IllegalArgumentException -> throw UnreadableSelector(repairs, failure)
-                else -> throw failure
+    private fun repairMarkers() = try {
+        Files.newDirectoryStream(repairs, "$repairPrefix*").use { it.associateWith(::repairTarget) }
+    } catch (failure: Exception) {
+        when (failure) {
+            is IOException, is DirectoryIteratorException, is SecurityException,
+            is IllegalArgumentException -> throw UnreadableSelector(repairs, failure)
+            else -> throw failure
+        }
+    }
+
+    private fun repairRequest(allowDownload: Boolean): Path? {
+        if (Files.notExists(repairs)) return null
+        val markers = try {
+            repairMarkers()
+        } catch (failure: UnreadableSelector) {
+            if (!allowDownload || !allCopiesSelected()) throw failure
+            archiveRepairs()
+            return null
+        }
+        val finished = markers.filterValues(::hasCheckpoint)
+        if (finished.size > 1) throw UnreadableSelector(repairs, IOException("Multiple finished repairs"))
+        finished.keys.singleOrNull()?.let { return it }
+
+        // The name identifies the target. A damaged marker for an absent
+        // checkpoint grants no consent and does not override the selectors.
+        val pending = markers.filter { (request, target) ->
+            try {
+                read(request) == target
+            } catch (_: UnreadableSelector) {
+                false
             }
         }
+        if (pending.size <= 1) return pending.keys.singleOrNull()
+        if (!allowDownload) throw UnreadableSelector(repairs, IOException("Multiple repair requests"))
+        archiveRepairs()
+        return null
+    }
+
+    // If we cannot identify the repair targets, keep the directory unless
+    // every copy can already be reached through the current selector.
+    private fun allCopiesSelected(): Boolean = Files.newDirectoryStream(selection.parent, "local.copy-*").use { entries ->
+        val active by lazy { read(selection) }
+        entries.all { it == active }
+    }
+
+    private fun archiveRepairs() {
+        archiveSelector(repairs)
+        syncDirectory(selection.parent)
     }
 
     private fun removeEmptyRepairs() {
@@ -80,27 +106,45 @@ class ReplicaLocation(
     private fun repairId(request: Path) = UUID.fromString(request.fileName.toString().removePrefix(repairPrefix))
     private fun repairTarget(request: Path): Path = copyPath(repairId(request))
 
-    private fun read(file: Path, keepEvidence: Boolean = false): Path? {
+    private data class Selector(val target: Path, val revoked: Boolean = false)
+
+    private fun readSelector(file: Path): Selector? {
         if (Files.notExists(file)) return null
-        val result = try {
+        return try {
             DataInputStream(Files.newInputStream(file)).use { input ->
                 val id = UUID(input.readLong(), input.readLong())
                 val target = copyPath(id)
-                if (input.read() == -1) return@use target
-                // Even a torn append revokes an empty request. A selection
-                // or a pointer to a saved copy must still decode strictly.
-                if (file == selection || !Files.notExists(target)) {
+                val first = input.read()
+                if (first == -1) return@use Selector(target)
+                if (file == selection || !Files.notExists(target) || !input.isCancellation(first)) {
                     throw IOException("Unexpected selector length")
                 }
-                // Older builds could revoke the download before recovery.
-                // Its ID still proves the original was never superseded.
-                if (keepEvidence) target else null
+                Selector(target, revoked = true)
             }
         } catch (failure: IOException) {
             throw UnreadableSelector(file, failure)
+        } catch (failure: SecurityException) {
+            throw UnreadableSelector(file, failure)
         }
-        if (result == null) bestEffort { Files.deleteIfExists(file) }
-        return result
+    }
+
+    private fun DataInputStream.isCancellation(first: Int): Boolean {
+        var byte = first
+        for (expected in cancelled) {
+            if (byte != expected.toInt()) return false
+            byte = read()
+            if (byte == -1) return true
+        }
+        return false
+    }
+
+    private fun read(file: Path, keepEvidence: Boolean = false): Path? {
+        val selector = readSelector(file) ?: return null
+        if (!selector.revoked || keepEvidence) return selector.target
+        bestEffort {
+            if (file == download) removeDownload() else Files.deleteIfExists(file)
+        }
+        return null
     }
 
     private fun hasCheckpoint(path: Path?): Boolean {
@@ -145,6 +189,12 @@ class ReplicaLocation(
             // A finished repair remains identifiable even if its marker's
             // contents became unreadable. Publish its ID before removing it.
             writeId(selection, repairId(request))
+            for ((marker, target) in repairMarkers()) {
+                if (marker == request) continue
+                if (hasCheckpoint(target)) throw IOException("Multiple finished repairs")
+                Files.deleteIfExists(marker)
+            }
+            syncDirectory(repairs)
             Files.delete(request)
         }
         syncDirectory(request.parent)
@@ -152,16 +202,7 @@ class ReplicaLocation(
     }
 
     private fun resolve(allowDownload: Boolean): Choice {
-        val repair = try {
-            repairRequest()
-        } catch (failure: UnreadableSelector) {
-            if (!allowDownload) throw failure
-            // Preserve the entire directory if we cannot safely identify a
-            // single request. A confirmed retry can then use the other files.
-            archiveSelector(repairs)
-            syncDirectory(selection.parent)
-            null
-        }
+        val repair = repairRequest(allowDownload)
         val target = repair?.let(::repairTarget)
         if (repair != null && hasCheckpoint(target)) {
             // Publishing local.current may require space we do not have.
@@ -244,16 +285,30 @@ class ReplicaLocation(
 
     private fun cancelDownloads(choice: Choice) {
         if (choice.request.parent == repairs && !Files.notExists(repairs)) {
-            Files.deleteIfExists(choice.request)
+            unlinkRequest(choice.request)
             syncDirectory(repairs)
             removeEmptyRepairs()
         }
         // Without local.current an empty download is the only evidence for
         // local while recovery is pending. Retire recovery durably first.
-        Files.deleteIfExists(recovery)
-        if (choice.request != download && !Files.notExists(download)) syncDirectory(selection.parent)
-        Files.deleteIfExists(download)
+        unlinkRequest(recovery)
+        removeDownload(revokeFirst = true)
         syncDirectory(selection.parent)
+    }
+
+    private fun removeDownload(revokeFirst: Boolean = false) {
+        if (Files.notExists(download)) return
+        // A previous process may have unlinked recovery without syncing.
+        // This also protects deletion of an already revoked download.
+        syncDirectory(selection.parent)
+        if (revokeFirst) unlinkRequest(download) else Files.deleteIfExists(download)
+    }
+
+    private fun unlinkRequest(request: Path) {
+        // The name can reappear after an unsynced unlink. Persist revocation
+        // when the file is writable, even if the directory sync later fails.
+        bestEffort { revoke(request) }
+        Files.deleteIfExists(request)
     }
 
     private fun preferOriginal(choice: Choice, local: Replica): Replica {
@@ -265,9 +320,8 @@ class ReplicaLocation(
         if (bestEffort(cancel)) {
             local.beforeNextSave = null
         } else {
-            // A read-only directory can still contain writable request files.
-            // Stop at the first failure, including an unlink whose directory
-            // sync failed. A missing file cannot prove durable cancellation.
+            // Revocation leaves the UUID available as evidence while an
+            // earlier unlink is still uncertain. Keep the save barrier.
             bestEffort {
                 if (choice.request.parent == repairs) revoke(choice.request)
                 if (choice.request != download) revoke(recovery)
@@ -278,12 +332,23 @@ class ReplicaLocation(
     }
 
     private fun revoke(request: Path) {
-        FileChannel.open(request, StandardOpenOption.WRITE).use { channel ->
-            if (channel.size() != SELECTOR_SIZE) throw IOException("Unexpected request length")
-            channel.position(SELECTOR_SIZE)
-            val bytes = ByteBuffer.wrap(cancelled)
-            while (bytes.hasRemaining()) channel.write(bytes)
-            channel.force(true)
+        val selector = readSelector(request) ?: return
+        if (hasCheckpoint(selector.target)) throw IOException("Cannot revoke a saved copy")
+        val channel = try {
+            FileChannel.open(request, StandardOpenOption.WRITE)
+        } catch (_: NoSuchFileException) {
+            // The unlink may still need a directory sync, but this file no
+            // longer prevents revocation of the remaining requests.
+            return
+        }
+        channel.use {
+            if (!selector.revoked) {
+                if (it.size() != SELECTOR_SIZE) throw IOException("Unexpected request length")
+                it.position(SELECTOR_SIZE)
+                val bytes = ByteBuffer.wrap(cancelled)
+                while (bytes.hasRemaining()) it.write(bytes)
+            }
+            it.force(true)
         }
     }
 
