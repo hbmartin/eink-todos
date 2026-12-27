@@ -619,6 +619,127 @@ class SavedActionsTest {
         assertFalse(request.exists())
     }
 
+    @Test fun failedUnlinkCannotReuseConsentAfterRestartEvenBeforeTheNextEdit() {
+        val tea = phone.add("Tea")
+        phone.install()
+        phone.start()
+        assertTrue(runBlocking { phone.repository.complete(tea.id, true) })
+        phone.isOriginalUnreadable = true
+        phone.start()
+        phone.repository.restoreFromMac(StartupBlock.STORAGE)
+        phone.await { it.isPaired }
+        phone.isOriginalUnreadable = false
+        try {
+            assertTrue(phone.directory.setWritable(false, false))
+            phone.start()
+            assertTrue(isCompleted(tea))
+            assertTrue(phone.directory.resolve("local.download").exists())
+            phone.isOriginalUnreadable = true
+            phone.start()
+            assertEquals(StartupBlock.STORAGE, phone.state.startupBlock)
+        } finally {
+            assertTrue(phone.directory.setWritable(true, true))
+        }
+        phone.isOriginalUnreadable = false
+        phone.start()
+        assertTrue(isCompleted(tea))
+        assertFalse(phone.directory.resolve("local.download").exists())
+    }
+
+    @Test fun staleDownloadCannotReplaceAnEditSavedAfterCleanupFailed() {
+        val tea = phone.add("Tea")
+        phone.install()
+        phone.isOriginalUnreadable = true
+        phone.start()
+        phone.repository.restoreFromMac(StartupBlock.STORAGE)
+        phone.await { it.isPaired }
+        phone.kill()
+        phone.isOriginalUnreadable = false
+        val request = phone.directory.resolve("local.download")
+        try {
+            assertTrue(request.setWritable(false, false))
+            assertTrue(phone.directory.setWritable(false, false))
+            phone.start()
+            assertTrue(phone.state.local.initialized)
+            assertTrue(request.exists())
+        } finally {
+            assertTrue(phone.directory.setWritable(true, true))
+            request.setWritable(true, true)
+        }
+        assertTrue(runBlocking { phone.repository.complete(tea.id, true) })
+        phone.isOriginalUnreadable = true
+        phone.start()
+        assertEquals(StartupBlock.STORAGE, phone.state.startupBlock)
+        phone.isOriginalUnreadable = false
+        phone.repository.retryStartup()
+        phone.awaitStorage()
+        assertTrue(isCompleted(tea))
+        assertEquals(1, phone.state.local.pending)
+    }
+
+    @Test fun unreadableFinishedRecoveryCanRejoinTheFirstMergeAfterRestart() {
+        val tea = phone.add("Tea")
+        phone.install()
+        val file = phone.directory.resolve("local")
+        val earlier = file.readBytes()
+        phone.start()
+        assertTrue(runBlocking { phone.repository.complete(tea.id, true) })
+        phone.kill()
+        val id = java.util.UUID.randomUUID()
+        val finished = phone.directory.resolve("local.copy-$id")
+        file.copyTo(finished)
+        file.writeBytes(earlier)
+        val recovery = phone.directory.resolve("local.recovery")
+        val pointer = java.nio.ByteBuffer.allocate(16).putLong(id.mostSignificantBits)
+            .putLong(id.leastSignificantBits).array()
+        recovery.writeBytes(pointer)
+        try {
+            assertTrue(recovery.setReadable(false, false))
+            phone.start()
+            assertEquals(StartupBlock.STORAGE, phone.state.startupBlock)
+            phone.repository.restoreFromMac(StartupBlock.STORAGE)
+            phone.awaitStorage()
+            assertTrue(phone.state.isPaired)
+            phone.start()
+            assertTrue(recovery.setReadable(true, true))
+            assertTrue(pointer.contentEquals(recovery.readBytes()))
+            phone.sync()
+            phone.start()
+            assertTrue(isCompleted(tea))
+            assertEquals(1, phone.state.local.pending)
+        } finally {
+            recovery.setReadable(true, true)
+        }
+    }
+
+    @Test fun lateCorruptionFollowedByKeyLossAllowsDiscoveryWithoutSyncing() {
+        phone.add("Tea")
+        phone.install()
+        phone.isOriginalUnreadable = true
+        phone.start()
+        phone.repository.restoreFromMac(StartupBlock.STORAGE)
+        phone.await { it.isPaired }
+        phone.isOriginalUnreadable = false
+        phone.directory.resolve("local").writeBytes(byteArrayOf(1))
+        phone.sync()
+        assertEquals(StartupBlock.DOCUMENT, phone.state.startupBlock)
+        assertEquals(NetworkMode.OFF, phone.state.networkMode(true))
+        val owner = androidx.lifecycle.ProcessLifecycleOwner.get()
+        phone.repository.onStart(owner)
+        phone.loseKey()
+        phone.repository.retryStartup()
+        phone.awaitStorage()
+        assertTrue(phone.state.hasRenewalTarget && phone.state.isPaired)
+        assertEquals(NetworkMode.DISCOVER, phone.state.networkMode(true))
+        phone.repository.onNetworkAvailable()
+        phone.awaitStorage()
+        assertEquals(NetworkMode.DISCOVER, phone.state.networkMode(true))
+        assertEquals(NetworkMode.OFF, phone.state.networkMode(false))
+        assertEquals(NetworkMode.OFF, phone.state.copy(isAccessMissing = true).networkMode(true))
+        phone.repository.onStop(owner)
+        phone.awaitStorage()
+    }
+
     @Test fun persistentMemoryFailureAllowsConfirmedDownloadWithoutMovingTheOriginal() {
         val tea = phone.add("Tea")
         phone.install()
@@ -1353,10 +1474,14 @@ class SavedActionsTest {
     }
 
     @Test fun failedUnpairKeepsScheduledSyncUntilCredentialRemovalSucceeds() {
+        // Earlier sandbox processes can leave a failed worker under the
+        // same unique name. Start with only this pairing's scheduled work.
+        val work = WorkManager.getInstance(phone.target)
+        work.cancelUniqueWork("periodic").result.get(10, TimeUnit.SECONDS)
+        work.pruneWork().result.get(10, TimeUnit.SECONDS)
         phone.add("Milk")
         phone.install(revoked = false)
         phone.start()
-        val work = WorkManager.getInstance(phone.target)
         val changes = OneTimeWorkRequestBuilder<SyncWorker>().setInitialDelay(1, TimeUnit.DAYS).build()
         work.enqueueUniqueWork("changes", ExistingWorkPolicy.REPLACE, changes).result.get(10, TimeUnit.SECONDS)
         fun scheduled(name: String) = work.getWorkInfosForUniqueWork(name).get(10, TimeUnit.SECONDS)
