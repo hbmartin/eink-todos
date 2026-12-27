@@ -573,6 +573,104 @@ class SavedActionsTest {
         }
     }
 
+    @Test fun separateDownloadKeepsOriginalWhenOpeningRecoversOrBothPathsFail() {
+        phone.add("Tea")
+        phone.install()
+        val file = phone.directory.resolve("local")
+        val original = file.readBytes()
+        phone.openFailure = java.io.IOException("Test storage unavailable")
+        phone.start()
+        assertEquals(StartupBlock.STORAGE, phone.state.startupBlock)
+        phone.repository.restoreFromMac(StartupBlock.STORAGE)
+        phone.awaitStorage()
+        assertEquals(StartupBlock.STORAGE, phone.state.startupBlock)
+        assertTrue(original.contentEquals(file.readBytes()))
+        phone.openFailure = null
+        phone.repository.restoreFromMac(StartupBlock.STORAGE)
+        phone.await { it.isPaired }
+        assertEquals(listOf("Tea"), titles())
+        assertTrue(original.contentEquals(file.readBytes()))
+    }
+
+    @Test fun missingKeyAndUnverifiedOwnerNeverReplaceTheCredentialOrJournal() {
+        phone.install()
+        phone.start()
+        phone.kill()
+        phone.loseKey()
+        phone.actions.appendBytes(byteArrayOf(0))
+        val journal = phone.actions.readBytes()
+        val credential = phone.target.noBackupFilesDir.resolve("pairing")
+        val original = credential.readBytes()
+        phone.start()
+        assertEquals(StartupBlock.READ, phone.state.startupBlock)
+        phone.pair()
+        assertEquals(0, phone.pinAttempts)
+        val keys = java.security.KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        assertFalse(keys.containsAlias("todos-sync"))
+        assertTrue(original.contentEquals(credential.readBytes()))
+        assertTrue(journal.contentEquals(phone.actions.readBytes()))
+    }
+
+    @Test fun missingKeyCanBeReplacedDuringPairAgainWithoutLosingPendingActions() {
+        val tea = phone.add("Tea")
+        val milk = phone.add("Milk")
+        phone.install()
+        phone.start()
+        assertTrue(runBlocking { phone.repository.complete(tea.id, true) })
+        swipe(milk)
+        val id = phone.state.removing.single().actionId
+        val prefs = phone.target.getSharedPreferences("sync", android.content.Context.MODE_PRIVATE)
+        val owner = checkNotNull(prefs.getString("pairing-id", null))
+        phone.loseKey()
+        phone.pair()
+        assertEquals(1, phone.pinAttempts)
+        assertTrue(PairStore(phone.target).read() != null)
+        assertEquals(owner, prefs.getString("pairing-id", null))
+        assertEquals(id, phone.state.removing.single().actionId)
+        phone.start()
+        assertTrue(isCompleted(tea))
+        assertEquals(1, phone.state.local.pending)
+        assertEquals(id, phone.state.removing.single().actionId)
+    }
+
+    @Test fun missingKeyAfterRestartCannotSendPendingActionsToAnotherDocument() {
+        val tea = phone.add("Tea")
+        phone.install()
+        phone.start()
+        phone.interruptSave("Bread")
+        assertTrue(runBlocking { phone.repository.complete(tea.id, true) })
+        phone.kill()
+        phone.isCheckpointBroken = false
+        phone.loseKey()
+        val original = phone.actions.readBytes()
+        val credential = phone.target.noBackupFilesDir.resolve("pairing")
+        val before = credential.readBytes()
+        phone.start()
+        assertEquals(StartupBlock.READ, phone.state.startupBlock)
+        phone.actions.appendBytes(byteArrayOf(0))
+        phone.pair()
+        assertEquals(0, phone.pinAttempts)
+        assertTrue(phone.state.problem.orEmpty().contains("PIN was not sent"))
+        phone.actions.writeBytes(original)
+        phone.isOtherMac = true
+        phone.pair()
+        assertEquals(1, phone.pinAttempts)
+        assertFalse(phone.state.isPaired)
+        assertTrue(credential.readBytes().contentEquals(before))
+        assertTrue(phone.actions.readBytes().contentEquals(original))
+        phone.start()
+        phone.isOtherMac = false
+        phone.pair()
+        assertEquals(2, phone.pinAttempts)
+        repeat(2) {
+            assertTrue(phone.state.isPaired && !phone.state.isSaveBlocked)
+            assertTrue(isCompleted(tea))
+            assertTrue("Bread" in titles())
+            assertEquals(2, phone.state.local.pending)
+            phone.start()
+        }
+    }
+
     @Test fun unusableKeyStopsPairingBeforeThePinIsSent() {
         phone.isKeyDeletionBlocked = true
         phone.start()

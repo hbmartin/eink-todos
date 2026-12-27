@@ -77,6 +77,8 @@ internal class Sandbox : AutoCloseable {
     @Volatile var isJournalUnavailable = false
     @Volatile var isKeyDeletionBlocked = false
     @Volatile var openFailure: Throwable? = null
+    @Volatile var isOriginalUnreadable = false
+    @Volatile var isOtherMac = false
     @Volatile var pinAttempts = 0
     @Volatile var keyDeletionAttempts = 0
     val repository get() = target.todos
@@ -130,7 +132,7 @@ internal class Sandbox : AutoCloseable {
             now = { now },
             enroll = { _, _ ->
                 pinAttempts++
-                pairing
+                if (isOtherMac) pairing(repo.create().get().url.toString()) else pairing
             },
             pairStore = { context ->
                 PairStore(context) { keys, alias ->
@@ -141,6 +143,9 @@ internal class Sandbox : AutoCloseable {
             },
             replica = { file ->
                 openFailure?.let { throw it }
+                if (isOriginalUnreadable && file == directory.resolve("local").toPath()) {
+                    throw IOException("Test persistent checkpoint read failure")
+                }
                 Replica(file) { directory ->
                     if (isCheckpointBroken || checkpointChecksLeft-- <= 0) throw IOException("Test directory sync failure")
                     FileChannel.open(directory).use { it.force(true) }
@@ -186,6 +191,16 @@ internal class Sandbox : AutoCloseable {
         assertTrue(target.networkAllowed())
         repository.pair("test.invalid", "012345")
         awaitStorage()
+    }
+
+    fun loseKey() {
+        check(target.packageName.endsWith(".sandbox"))
+        java.security.KeyStore.getInstance("AndroidKeyStore").apply {
+            load(null)
+            check(containsAlias("todos-sync"))
+            deleteEntry("todos-sync")
+            check(!containsAlias("todos-sync"))
+        }
     }
 
     fun await(predicate: (ScreenState) -> Boolean): ScreenState = runBlocking {

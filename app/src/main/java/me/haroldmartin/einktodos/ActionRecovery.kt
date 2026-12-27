@@ -50,7 +50,17 @@ internal val ScreenState.recoveryNotice: String
     }
 
 @Composable
-internal fun RetryStartup(block: StartupBlock, repository: TodoRepository) {
+internal fun RetryStartup(state: ScreenState, repository: TodoRepository) {
+    val block = checkNotNull(state.startupBlock)
+    var isRenewing by remember(block, state.recoveryDocument) { mutableStateOf(false) }
+    if (isRenewing) {
+        BackHandler { isRenewing = false }
+        Column {
+            RisoButton(onClick = { isRenewing = false }) { Text("Back") }
+            PairScreen(repository, state)
+        }
+        return
+    }
     Form {
         when (block) {
             StartupBlock.CLEANUP -> {
@@ -71,25 +81,36 @@ internal fun RetryStartup(block: StartupBlock, repository: TodoRepository) {
             }
         }
         RisoButton(onClick = repository::retryStartup) { Text("Retry") }
+        if (state.hasRenewalTarget) {
+            Text("Pair again with the same Mac document to keep your pending actions.")
+            RisoButton(onClick = { isRenewing = true }) { Text("Pair again") }
+        }
         when (block) {
-            StartupBlock.DOCUMENT -> RestoreControls(repository)
-            StartupBlock.READ, StartupBlock.STORAGE -> UnpairControls(repository)
+            StartupBlock.DOCUMENT, StartupBlock.STORAGE -> RestoreControls(repository, block)
+            StartupBlock.READ -> UnpairControls(repository)
             StartupBlock.CLEANUP -> Unit
         }
     }
 }
 
 @Composable
-private fun RestoreControls(repository: TodoRepository) {
-    var isConfirming by remember { mutableStateOf(false) }
+private fun RestoreControls(repository: TodoRepository, block: StartupBlock) {
+    var isConfirming by remember(block) { mutableStateOf(false) }
+    val isSeparate = block == StartupBlock.STORAGE
+    val start = if (isSeparate) "Download another copy" else "Restore from Mac"
+    val confirm = if (isSeparate) "Confirm download" else "Confirm restore"
     Column {
         if (isConfirming) {
-            Text("Keep a private copy of the unreadable file and fetch your lists from the Mac?")
-            Text("Edits saved only in that file may be lost. Pending actions will wait for the lists to arrive.")
-            RisoButton(onClick = repository::restoreFromMac) { Text("Confirm restore") }
+            if (isSeparate) {
+                Text("If the file still won’t open, keep it on this device and use a new copy from your Mac?")
+            } else {
+                Text("Keep a private copy of the unreadable file and fetch your lists from the Mac?")
+            }
+            Text("Edits saved only in the original may be lost. Pending actions will wait for the lists to arrive.")
+            RisoButton(onClick = { repository.restoreFromMac(block) }) { Text(confirm) }
             RisoButton(onClick = { isConfirming = false }) { Text("Cancel") }
         } else {
-            RisoButton(onClick = { isConfirming = true }) { Text("Restore from Mac") }
+            RisoButton(onClick = { isConfirming = true }) { Text(start) }
             UnpairControls(repository)
         }
     }

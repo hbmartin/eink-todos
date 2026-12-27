@@ -61,8 +61,10 @@ internal fun confirmation(document: String, pairing: String) = frame {
 }
 
 /** Read the whole history before allowing any destructive action, including truncation. */
-internal class ActionRecords(private val document: String, private val pairing: String) {
+internal class ActionRecords(private val document: String?, private val pairing: String) {
     val waiting = linkedMapOf<String, PendingAction>()
+    private val ownerDocuments = mutableSetOf<String>()
+    val recoveryDocument get() = if (damaged) null else ownerDocuments.singleOrNull()?.takeIf { it.isNotEmpty() }
     var end = 0L
     var damaged = false
         private set
@@ -143,6 +145,7 @@ internal class ActionRecords(private val document: String, private val pairing: 
             CONFIRMED -> {
                 val owner = readUTF()
                 require(modern && available() == 0 && owner.isNotEmpty())
+                if (owner == pairing) ownerDocuments.add(id)
                 if (id == document && owner == pairing) {
                     hasProof = true
                     if (start == 0L) proofPrefix = end
@@ -159,6 +162,7 @@ internal class ActionRecords(private val document: String, private val pairing: 
                 )
                 require(available() == 0 && action.todo.isNotEmpty())
                 require((action.change == Change.DELETE) == (action.deadline != null))
+                if (action.pairing == pairing) ownerDocuments.add(action.document)
                 if (action.document == document && action.pairing == pairing) waiting.accept(action)
             }
             else -> throw IOException("Unknown journal record")

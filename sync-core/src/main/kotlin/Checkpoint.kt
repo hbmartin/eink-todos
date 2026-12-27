@@ -1,11 +1,49 @@
 package me.haroldmartin.todos.sync
 
+import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.FileOutputStream
 import java.nio.channels.FileChannel
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
+import java.util.UUID
+
+/**
+ * An explicit fresh download can use a different file without moving the old one.
+ * The choice belongs to the document and survives an unpair and a process restart.
+ */
+class ReplicaLocation(private val original: Path) {
+    private val selection = original.resolveSibling("local.current")
+
+    fun current(): Path {
+        if (Files.notExists(selection)) return original
+        val id = DataInputStream(Files.newInputStream(selection)).use { input ->
+            UUID(input.readLong(), input.readLong()).also { check(input.read() == -1) }
+        }
+        return copyPath(id)
+    }
+
+    fun separateCopy(open: (Path) -> Replica): Replica {
+        val id = UUID.randomUUID()
+        val path = copyPath(id)
+        check(Files.notExists(path))
+        val fresh = open(path)
+        try {
+            check(!fresh.state.initialized)
+            Checkpoint(selection).write { out ->
+                out.writeLong(id.mostSignificantBits)
+                out.writeLong(id.leastSignificantBits)
+            }
+            return fresh
+        } catch (failure: Throwable) {
+            fresh.close()
+            throw failure
+        }
+    }
+
+    private fun copyPath(id: UUID) = original.resolveSibling("local.copy-$id")
+}
 
 // File fsync protects the bytes. The directory fsync protects the new name.
 // The first write also has to persist the document directory, even when Repo

@@ -9,6 +9,7 @@ import me.haroldmartin.todos.sync.ActionJournal
 import me.haroldmartin.todos.sync.InvalidCheckpointException
 import me.haroldmartin.todos.sync.Pairing
 import me.haroldmartin.todos.sync.Replica
+import me.haroldmartin.todos.sync.ReplicaLocation
 import me.haroldmartin.todos.sync.pairWithPin
 import java.nio.channels.FileChannel
 import java.nio.file.Files
@@ -41,13 +42,20 @@ internal class LocalFiles(private val app: Context, private val storage: Storage
     fun path(pair: Pairing, name: String): Path =
         app.noBackupFilesDir.resolve(pair.document.toString().removePrefix("automerge:")).resolve(name).toPath()
 
-    fun open(pair: Pairing, restore: Boolean): Replica {
-        val file = path(pair, "local")
+    fun open(pair: Pairing, recovery: StartupBlock?): Replica {
+        val location = ReplicaLocation(path(pair, "local"))
+        if (recovery == StartupBlock.STORAGE) {
+            // Separate consent to start a download without touching the old checkpoint.
+            return runCatching { storage.replica(location.current()) }.getOrElse {
+                location.separateCopy(storage.replica)
+            }
+        }
+        val file = location.current()
         // Even after confirmation, keep the original if a transient read failure cleared.
         return try {
             storage.replica(file)
         } catch (invalid: InvalidCheckpointException) {
-            if (!restore) throw invalid
+            if (recovery != StartupBlock.DOCUMENT) throw invalid
             val backup = file.resolveSibling("local.unreadable-" + UUID.randomUUID())
             Files.move(file, backup, StandardCopyOption.ATOMIC_MOVE)
             FileChannel.open(file.parent).use { it.force(true) }
@@ -55,18 +63,31 @@ internal class LocalFiles(private val app: Context, private val storage: Storage
         }
     }
 
-    fun pairingProblem(local: Replica?): String? {
-        runCatching { store.verifyKey() }.onFailure {
-            return "Android could not use the pairing key. The PIN was not sent. Check device security and retry."
+    fun recoveryDocument(): String? = runCatching {
+        preferences.getString(PAIRING_ID, null)?.let { ActionJournal.recoveryDocument(journalPath, it) }
+    }.getOrNull()
+
+    fun pairingProblem(local: Replica?, recovery: String?): String? {
+        if (recovery != null && recovery != recoveryDocument()) {
+            return "Could not verify the saved pairing. The PIN was not sent. Go back and retry."
         }
-        return runCatching { local?.saveForPairing() }.exceptionOrNull()?.let {
-            "Could not save your local edits. The PIN was not sent. Check device storage and retry."
+        val verified = runCatching { store.verifyKey(renewing = local != null || recovery != null) }
+        return when {
+            verified.isFailure -> {
+                "Android could not use the pairing key. The PIN was not sent. Check device security and retry."
+            }
+            runCatching { local?.saveForPairing() }.isFailure -> {
+                "Could not save your local edits. The PIN was not sent. Check device storage and retry."
+            }
+            else -> {
+                null
+            }
         }
     }
 
-    fun enroll(address: String, pin: String, previous: Pairing?): Pairing {
+    fun enroll(address: String, pin: String, expectedDocument: String?): Pairing {
         val pair = storage.enroll(address.trim(), pin)
-        require(previous == null || previous.document == pair.document)
+        require(expectedDocument == null || expectedDocument == pair.document.toString())
         store.write(pair)
         preferences.edit { remove(REVOKED).remove("last") }
         return pair

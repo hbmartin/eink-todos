@@ -302,6 +302,21 @@ class ActionJournalTest {
         replica().use { assertTrue(it.state.drafts.orphaned.isEmpty()) }
     }
 
+    @Test fun renewalReadsOnlyAnUnambiguousOwnerWithoutModifyingTheJournal() {
+        journal().confirm()
+        val proof = Files.readAllBytes(file)
+        assertEquals("doc", ActionJournal.recoveryDocument(file, "first"))
+        assertEquals(null, ActionJournal.recoveryDocument(file, "other"))
+        assertTrue(proof.contentEquals(Files.readAllBytes(file)))
+        Files.write(file, confirmation("second", "first"), StandardOpenOption.APPEND)
+        assertEquals(null, ActionJournal.recoveryDocument(file, "first"))
+        Files.write(file, proof + byteArrayOf(0))
+        assertEquals(null, ActionJournal.recoveryDocument(file, "first"))
+        Files.delete(file)
+        journal().record("tea", Change.COMPLETE)
+        assertEquals("doc", ActionJournal.recoveryDocument(file, "first"))
+    }
+
     @Test fun actionsBelongToOneDocumentAndPairing() {
         val milk = add("Milk")
         journal().record(milk, Change.DELETE, now)

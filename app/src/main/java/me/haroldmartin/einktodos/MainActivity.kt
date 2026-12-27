@@ -106,7 +106,7 @@ private fun TodosApp(repository: TodoRepository, browser: BrowserModel) {
         state.problem?.let { Text(it, Modifier.padding(vertical = 8.dp), fontWeight = FontWeight.Bold) }
         when {
             !state.isReady -> Text("Opening lists…")
-            state.startupBlock != null -> RetryStartup(checkNotNull(state.startupBlock), repository)
+            state.startupBlock != null -> RetryStartup(state, repository)
             state.review != null -> ReviewActions(checkNotNull(state.review), repository)
             state.isSaveBlocked -> PausedSave(state, repository)
             !state.isPaired || isPairAgain -> PairScreen(repository, state)
@@ -210,7 +210,7 @@ private fun NearbyMacs(macs: List<Mac>, select: (String) -> Unit) {
 private const val PIN_LENGTH = 6
 
 @Composable
-private fun PairScreen(repository: TodoRepository, state: ScreenState) {
+internal fun PairScreen(repository: TodoRepository, state: ScreenState) {
     val macs by repository.macs.collectAsStateWithLifecycle()
     val address = rememberTextFieldState()
     val pin = remember { TextFieldState() }
