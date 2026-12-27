@@ -5,6 +5,8 @@ import java.net.InetAddress
 import java.net.UnknownHostException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit.MILLISECONDS
 import java.util.concurrent.TimeUnit.SECONDS
 import java.util.concurrent.TimeoutException
@@ -39,6 +41,7 @@ class LocalNameDnsTest {
             active.forEach { assertEquals(listOf(address), it.get(2, SECONDS)) }
         } finally {
             release.countDown()
+            dns.close()
             callers.shutdownNow()
         }
     }
@@ -63,6 +66,39 @@ class LocalNameDnsTest {
             assertEquals(2, calls.get())
         } finally {
             release.countDown()
+            dns.close()
+        }
+    }
+
+    @Test fun failedLookupThatFinishesLateIsNotReused() {
+        val calls = AtomicInteger()
+        val release = CountDownLatch(1)
+        val finished = CountDownLatch(1)
+        val worker = object : ThreadPoolExecutor(1, 1, 0, SECONDS, LinkedBlockingQueue()) {
+            override fun afterExecute(task: Runnable, failure: Throwable?) {
+                finished.countDown()
+            }
+        }
+        val resolver = object : Dns {
+            override fun lookup(hostname: String): List<InetAddress> {
+                if (calls.incrementAndGet() == 1) {
+                    release.await()
+                    throw UnknownHostException(hostname)
+                }
+                return listOf(address)
+            }
+        }
+        try {
+            LocalNameDns(resolver, timeoutMs = 500, workers = worker).use { dns ->
+                assertFailsWith<UnknownHostException> { dns.lookup("recovering-mac.local") }
+                release.countDown()
+                assertTrue(finished.await(2, SECONDS))
+                assertEquals(listOf(address), dns.lookup("recovering-mac.local"))
+                assertEquals(2, calls.get())
+            }
+        } finally {
+            release.countDown()
+            worker.shutdownNow()
         }
     }
 }

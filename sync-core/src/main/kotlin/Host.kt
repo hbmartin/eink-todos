@@ -129,13 +129,10 @@ private val baseClient = OkHttpClient.Builder()
 internal fun socketUrl(uri: URI): String =
     if ('%' in uri.host) "wss://scoped.todos.invalid:${uri.port}/" else uri.toString()
 
-private val localNameDns = LocalNameDns()
-
-internal fun client(trust: PinnedTrust, uri: URI, localDns: Dns? = null): OkHttpClient {
+private fun client(trust: PinnedTrust, uri: URI, dns: Dns): OkHttpClient {
     val context = SSLContext.getInstance("TLS")
     context.init(null, arrayOf(trust), null)
-    val builder = baseClient.newBuilder()
-    if (localDns != null && uri.isLocalName) builder.dns(localDns)
+    val builder = baseClient.newBuilder().dns(PermissionSafeDns(dns))
     if ('%' in uri.host) {
         val literal = uri.host.removeSurrounding("[", "]")
         require(':' in literal)
@@ -160,11 +157,12 @@ fun pairWithPin(addresses: List<URI>, device: String, pin: String, remember: Boo
     return Enrollment(addresses.distinct(), device, pin, remember).pair()
 }
 
-private class Enrollment(
+internal class Enrollment(
     private val addresses: List<URI>,
     private val device: String,
     private val pin: String,
     private val remember: Boolean,
+    private val dns: Dns = Dns.SYSTEM,
 ) {
     private val result = CompletableFuture<String>()
     private val sockets = mutableSetOf<WebSocket>()
@@ -192,7 +190,7 @@ private class Enrollment(
             val uri = endpoint(address.toString())
             val trust = PinnedTrust(null, true)
             val request = Request.Builder().url(socketUrl(uri)).header("X-Todos-Pair", "1").build()
-            sockets.add(client(trust, uri).newWebSocket(request, Candidate(address, uri, trust)))
+            sockets.add(client(trust, uri, dns).newWebSocket(request, Candidate(address, uri, trust)))
         } catch (failure: Exception) {
             failed(address, failure)
         }
@@ -276,7 +274,7 @@ class HostDialer internal constructor(
     private val addresses: () -> List<URI>,
     private val requireFeatures: Boolean = true,
     private val prefer: (URI) -> Boolean = { false },
-    private val localDns: Dns,
+    private val localDns: LocalNameDns,
     private val report: (HostEvent, URI) -> Unit = { _, _ -> },
 ) : Dialer, AutoCloseable {
     constructor(
@@ -285,7 +283,7 @@ class HostDialer internal constructor(
         requireFeatures: Boolean = true,
         prefer: (URI) -> Boolean = { false },
         report: (HostEvent, URI) -> Unit = { _, _ -> },
-    ) : this(pairing, addresses, requireFeatures, prefer, localNameDns, report)
+    ) : this(pairing, addresses, requireFeatures, prefer, LocalNameDns(), report)
 
     private val sockets = mutableSetOf<WebSocket>()
     private var pending: Attempt? = null
@@ -337,7 +335,8 @@ class HostDialer internal constructor(
                 val request = Request.Builder().url(socketUrl(uri))
                     .header("Authorization", "Bearer " + pairing.secret)
                     .header("X-Todos-Features", FEATURES).build()
-                sockets.add(client(PinnedTrust(pairing.fingerprint), uri, localDns)
+                val dns = if (uri.isLocalName) localDns else Dns.SYSTEM
+                sockets.add(client(PinnedTrust(pairing.fingerprint), uri, dns)
                     .newWebSocket(request, Candidate(this, address, uri)))
             } catch (_: Exception) {
                 failed(HostEvent.OFFLINE, address)
@@ -439,6 +438,7 @@ class HostDialer internal constructor(
             sockets.cancelOthers()
             detached
         }
+        localDns.close()
         attempt?.completeExceptionally(IOException("Dialer closed"))
         transport?.onClose()
     }

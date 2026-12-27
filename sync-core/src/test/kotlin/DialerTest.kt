@@ -15,11 +15,13 @@ import okio.ByteString
 import okio.ByteString.Companion.toByteString
 import org.automerge.repo.Repo
 import java.net.InetAddress
+import java.net.UnknownHostException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit.MILLISECONDS
 import java.util.concurrent.TimeUnit.SECONDS
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.*
 
 class DialerTest {
@@ -137,9 +139,58 @@ class DialerTest {
         }
     }
 
-    @Test fun pinEnrollmentUsesSystemDnsForLocalHostnames() {
-        val uri = endpoint("study-mac.local")
-        assertSame(Dns.SYSTEM, client(PinnedTrust(null, true), uri).dns)
+    @Test fun newDialerResolvesAgainWhilePreviousLookupIsBlocked() {
+        server().use { mac ->
+            mac.enqueue(syncUpgrade())
+            val name = endpoint("moving-mac.local:${mac.port}")
+            val calls = AtomicInteger()
+            val started = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            val resolver = object : Dns {
+                override fun lookup(hostname: String): List<InetAddress> {
+                    if (calls.incrementAndGet() == 1) {
+                        started.countDown()
+                        while (release.count > 0) {
+                            try {
+                                release.await()
+                            } catch (_: InterruptedException) {
+                            }
+                        }
+                        return listOf(InetAddress.getByAddress(byteArrayOf(192.toByte(), 0, 2, 21)))
+                    }
+                    return listOf(InetAddress.getByName("127.0.0.1"))
+                }
+            }
+            val oldDns = LocalNameDns(resolver)
+            val pair = pairing()
+            try {
+                HostDialer(pair, { listOf(name) }, localDns = oldDns).use { previous ->
+                    previous.connect()
+                    assertTrue(started.await(2, SECONDS))
+                }
+                val closed = assertFailsWith<UnknownHostException> { oldDns.lookup(name.host) }
+                assertIs<IllegalStateException>(closed.cause)
+
+                HostDialer(pair, { listOf(name) }, localDns = LocalNameDns(resolver)).use { current ->
+                    current.connect().get(5, SECONDS)
+                    assertNotNull(mac.takeRequest(1, SECONDS))
+                    assertEquals(2, calls.get())
+                }
+            } finally {
+                release.countDown()
+            }
+        }
+    }
+
+    @Test fun aDnsPermissionDenialFailsPinEnrollmentNormally() {
+        val denied = SecurityException("Local network permission denied")
+        val resolver = object : Dns {
+            override fun lookup(hostname: String): List<InetAddress> = throw denied
+        }
+        val failure = assertFailsWith<ExecutionException> {
+            Enrollment(listOf(endpoint("study-mac.local")), "Phone", "012345", remember = true, dns = resolver).pair()
+        }
+        assertSame(denied, assertIs<UnknownHostException>(failure.cause).cause)
     }
 
     @Test fun pairingCommitsOnlyOneProofWhenBothRoutesAreOpen() {
