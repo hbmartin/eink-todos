@@ -1,0 +1,68 @@
+package me.haroldmartin.todos.sync
+
+import okhttp3.Dns
+import java.net.InetAddress
+import java.net.UnknownHostException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit.MILLISECONDS
+import java.util.concurrent.TimeUnit.SECONDS
+import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertTrue
+
+class LocalNameDnsTest {
+    private val address = InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))
+
+    @Test fun aFifthLookupWaitsForAWorker() {
+        val callers = Executors.newFixedThreadPool(5)
+        val started = CountDownLatch(4)
+        val release = CountDownLatch(1)
+        val resolver = object : Dns {
+            override fun lookup(hostname: String): List<InetAddress> {
+                started.countDown()
+                release.await()
+                return listOf(address)
+            }
+        }
+        val dns = LocalNameDns(resolver, timeoutMs = 5_000)
+        try {
+            val active = (1..4).map { callers.submit<List<InetAddress>> { dns.lookup("mac-$it.local") } }
+            assertTrue(started.await(2, SECONDS))
+            val queued = callers.submit<List<InetAddress>> { dns.lookup("another-mac.local") }
+            assertFailsWith<TimeoutException> { queued.get(250, MILLISECONDS) }
+            release.countDown()
+            assertEquals(listOf(address), queued.get(2, SECONDS))
+            active.forEach { assertEquals(listOf(address), it.get(2, SECONDS)) }
+        } finally {
+            release.countDown()
+            callers.shutdownNow()
+        }
+    }
+
+    @Test fun retryConsumesASlowResultWithoutStartingAnotherLookup() {
+        val calls = AtomicInteger()
+        val release = CountDownLatch(1)
+        val resolver = object : Dns {
+            override fun lookup(hostname: String): List<InetAddress> {
+                calls.incrementAndGet()
+                release.await()
+                return listOf(address)
+            }
+        }
+        val dns = LocalNameDns(resolver, timeoutMs = 500)
+        try {
+            assertFailsWith<UnknownHostException> { dns.lookup("slow-mac.local") }
+            release.countDown()
+            assertEquals(listOf(address), dns.lookup("SLOW-MAC.local"))
+            assertEquals(1, calls.get())
+            assertEquals(listOf(address), dns.lookup("slow-mac.local"))
+            assertEquals(2, calls.get())
+        } finally {
+            release.countDown()
+        }
+    }
+}

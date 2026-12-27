@@ -120,6 +120,21 @@ class LaunchTest {
                 val mac = Mac(name = "Studio", fingerprint = "a".repeat(12), endpoints = listOf(ip), namedEndpoint = moved)
                 assertEquals(listOf(moved, name, vpn, ip), files.candidates(pair, listOf(mac), ""))
                 assertEquals(listOf(vpn), files.candidates(pair("b".repeat(64)), listOf(mac), ""))
+
+                files.preferences.saveVpnAddress(vpn.host)
+                val replacement = endpoint("new-vpn.example.com:47322")
+                files.preferences.saveVpnAddress(replacement.authority)
+                val reloaded = LocalFiles(isolated, Storage())
+                assertEquals(listOf(name, replacement), reloaded.candidates(pair, emptyList(), reloaded.preferences.vpnAddress))
+
+                files.rememberRoute(pair, ip)
+                files.rememberRoute(pair, replacement)
+                files.preferences.saveVpnAddress("")
+                assertEquals(listOf(name, ip), reloaded.candidates(pair, emptyList(), reloaded.preferences.vpnAddress))
+
+                files.preferences.saveVpnAddress(name.authority)
+                files.preferences.saveVpnAddress("")
+                assertEquals(listOf(ip), reloaded.candidates(pair, emptyList(), reloaded.preferences.vpnAddress))
             }
         } finally {
             target.deleteSharedPreferences(testPreferences)

@@ -137,6 +137,11 @@ class DialerTest {
         }
     }
 
+    @Test fun pinEnrollmentUsesSystemDnsForLocalHostnames() {
+        val uri = endpoint("study-mac.local")
+        assertSame(Dns.SYSTEM, client(PinnedTrust(null, true), uri).dns)
+    }
+
     @Test fun pairingCommitsOnlyOneProofWhenBothRoutesAreOpen() {
         server().use { preferred ->
             server().use { fallback ->
