@@ -16,8 +16,39 @@ import javax.crypto.spec.GCMParameterSpec
 
 private const val KEYSTORE = "AndroidKeyStore"
 private const val ALIAS = "todos-sync"
+private const val ALTERNATE = "todos-sync-renewal"
 private const val IV_SIZE = 12
 private const val TAG_BITS = 128
+
+// Legacy credentials start with a random IV and use the original alias.
+// Keep the key choice in the same atomic file as the credential it protects.
+private val alternateHeader = "todos-sync-renewal-v1".encodeToByteArray()
+
+private fun aliasFor(bytes: ByteArray?) =
+    if (bytes != null && bytes.copyOf(alternateHeader.size).contentEquals(alternateHeader)) ALTERNATE else ALIAS
+
+internal class PairingKey(private val alias: String, private val key: SecretKey) {
+    private val header get() = if (alias == ALTERNATE) alternateHeader else byteArrayOf()
+
+    fun verify(): PairingKey {
+        val probe = ALIAS.encodeToByteArray()
+        check(decrypt(encrypt(probe)).contentEquals(probe))
+        return this
+    }
+
+    fun decrypt(bytes: ByteArray): ByteArray {
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(TAG_BITS, bytes, header.size, IV_SIZE))
+        val start = header.size + IV_SIZE
+        return cipher.doFinal(bytes, start, bytes.size - start)
+    }
+
+    fun encrypt(bytes: ByteArray): ByteArray {
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, key)
+        return header + cipher.iv + cipher.doFinal(bytes)
+    }
+}
 
 internal class PairStore(
     context: Context,
@@ -26,55 +57,51 @@ internal class PairStore(
     private val file = AtomicFile(File(context.noBackupFilesDir, "pairing"))
     private val keyStore by lazy { KeyStore.getInstance(KEYSTORE).apply { load(null) } }
 
-    private fun key(allowCreation: Boolean = false): SecretKey {
-        val existing = keyStore.getKey(ALIAS, null)
-        if (existing is SecretKey) return existing
-        // Reads never create keys. Only enrollment can replace a missing key
-        // while the old encrypted credential is still present.
-        check(allowCreation && existing == null && !keyStore.containsAlias(ALIAS))
+    private fun key(alias: String, allowCreation: Boolean = false): PairingKey {
+        val existing = keyStore.getKey(alias, null)
+        if (existing is SecretKey) return PairingKey(alias, existing)
+        check(allowCreation && existing == null && !keyStore.containsAlias(alias))
+        return generate(alias)
+    }
+
+    private fun generate(alias: String): PairingKey {
         val purposes = KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
-        val spec = KeyGenParameterSpec.Builder(ALIAS, purposes)
+        val spec = KeyGenParameterSpec.Builder(alias, purposes)
             .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
             .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
             .build()
         return KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE).run {
             init(spec)
-            generateKey()
+            PairingKey(alias, generateKey())
         }
+    }
+
+    private fun credential(): ByteArray? = try {
+        file.readFully()
+    } catch (missing: java.io.FileNotFoundException) {
+        // openRead restores a legacy .bak before opening the base file.
+        if (!isAbsent()) throw missing
+        null
     }
 
     fun read(): Pairing? {
-        val bytes = try {
-            file.readFully()
-        } catch (missing: java.io.FileNotFoundException) {
-            // openRead restores a legacy .bak before opening the base file.
-            if (!isAbsent()) throw missing
-            return null
+        val bytes = credential() ?: return null
+        return Pairing(key(aliasFor(bytes)).decrypt(bytes).decodeToString())
+    }
+
+    // A listed key can fail lookup, encryption or decryption. Only verified
+    // renewal may replace it. Never overwrite the alias used by the saved PIN response.
+    fun verifyKey(renewing: Boolean): PairingKey {
+        val saved = credential()
+        val alias = aliasFor(saved)
+        return runCatching { key(alias, allowCreation = saved == null).verify() }.getOrElse { failure ->
+            if (!renewing || failure !is Exception) throw failure
+            generate(if (alias == ALIAS) ALTERNATE else ALIAS).verify()
         }
-        return Pairing(decrypt(bytes).decodeToString())
     }
 
-    // A key can still be listed after Android stops allowing encryption or decryption.
-    fun verifyKey(renewing: Boolean) {
-        val probe = "todos-sync".encodeToByteArray()
-        val candidate = key(allowCreation = renewing || isAbsent())
-        check(decrypt(encrypt(probe, candidate)).contentEquals(probe))
-    }
-
-    private fun decrypt(bytes: ByteArray): ByteArray {
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(TAG_BITS, bytes.copyOf(IV_SIZE)))
-        return cipher.doFinal(bytes, IV_SIZE, bytes.size - IV_SIZE)
-    }
-
-    private fun encrypt(bytes: ByteArray, key: SecretKey): ByteArray {
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.ENCRYPT_MODE, key)
-        return cipher.iv + cipher.doFinal(bytes)
-    }
-
-    fun write(pair: Pairing) {
-        val encrypted = encrypt(pair.link.encodeToByteArray(), key(allowCreation = isAbsent()))
+    fun write(pair: Pairing, candidate: PairingKey = verifyKey(renewing = false)) {
+        val encrypted = candidate.encrypt(pair.link.encodeToByteArray())
         val stream = file.startWrite()
         try {
             stream.write(encrypted)
@@ -83,6 +110,7 @@ internal class PairStore(
             file.failWrite(stream)
             throw error
         }
+        check(file.readFully().contentEquals(encrypted))
     }
 
     @Suppress("AvoidMutableCollections") // java.nio.file.Path
@@ -101,8 +129,10 @@ internal class PairStore(
         check(isAbsent())
         // A refused alias deletion must not strand the journal or block a
         // fresh pairing. Unpaired startup and PIN preflight both try again.
-        runCatching { deleteKey(keyStore, ALIAS) }.onFailure {
-            Log.w("PairStore", "Could not delete the unused pairing key. Will retry when unpaired.")
+        for (alias in listOf(ALIAS, ALTERNATE)) {
+            runCatching { deleteKey(keyStore, alias) }.onFailure {
+                Log.w("PairStore", "Could not delete the unused pairing key. Will retry when unpaired.")
+            }
         }
     }
 }

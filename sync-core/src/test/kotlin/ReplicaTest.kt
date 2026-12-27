@@ -18,6 +18,88 @@ class ReplicaTest {
     private val work = UUID.randomUUID().toString()
     private val home = UUID.randomUUID().toString()
 
+    @Test fun failedDownloadDirectorySyncKeepsTheLastSelectionAcrossRestarts() {
+        val directory = Files.createTempDirectory("selection")
+        val file = directory.resolve("local")
+        val selector = directory.resolve("local.current")
+        try {
+            for (previous in listOf(null, UUID.randomUUID())) {
+                if (previous != null) Checkpoint(selector).write {
+                    it.writeLong(previous.mostSignificantBits)
+                    it.writeLong(previous.leastSignificantBits)
+                }
+                val expected = previous?.let { directory.resolve("local.copy-$it") } ?: file
+                Files.write(expected, byteArrayOf(7))
+                val location = ReplicaLocation(file) {
+                    if (it == directory) throw java.io.IOException("Directory sync after rename")
+                }
+                fun open(path: java.nio.file.Path): Replica {
+                    if (path == expected) throw java.io.IOException("Can't read original")
+                    return Replica(path)
+                }
+                val failure = assertFailsWith<java.io.IOException> { location.open(true, ::open) }
+                assertEquals("Directory sync after rename", failure.message)
+                assertEquals(expected, location.current())
+                assertEquals(expected, ReplicaLocation(file).current())
+                assertFailsWith<java.io.IOException> { ReplicaLocation(file).open(false, ::open) }
+                assertContentEquals(byteArrayOf(7), Files.readAllBytes(expected))
+            }
+        } finally {
+            directory.toFile().deleteRecursively()
+        }
+    }
+
+    @Test fun firstDownloadMergesRecoveredDraftsAndKeepsLaterEditsOnTheSelectedCopy() {
+        val directory = Files.createTempDirectory("download")
+        val file = directory.resolve("local")
+        val previous = UUID.randomUUID()
+        val active = directory.resolve("local.copy-$previous")
+        val remote = seed()
+        try {
+            Checkpoint(directory.resolve("local.current")).write {
+                it.writeLong(previous.mostSignificantBits)
+                it.writeLong(previous.leastSignificantBits)
+            }
+            Repo.load().use { repo ->
+                val status = SyncStatus(repo.create().get().url)
+                val draft = Replica(active).use { local ->
+                    local.merge(remote, status)
+                    val item = TodoItem("", work, "Unsent", notes = "Still here")
+                    local.save(local.edit(item), item)
+                    local.state.drafts.waiting.single()
+                }
+                val bytes = Files.readAllBytes(active)
+                var unavailable = true
+                val location = ReplicaLocation(file)
+                val pending = location.open(true) { path ->
+                    if (path == active && unavailable) throw java.io.IOException("Temporary storage failure")
+                    Replica(path)
+                }
+                pending.use { local ->
+                    assertFalse(local.state.initialized)
+                    assertEquals(active, location.current())
+                    unavailable = false
+                    local.merge(remote, status)
+                    assertEquals(1, local.state.pending)
+                    assertEquals(draft, local.state.drafts.waiting.single())
+                    local.complete(draft.id, true)
+                }
+                repeat(2) {
+                    val selected = ReplicaLocation(file).current()
+                    assertNotEquals(active, selected)
+                    Replica(selected).use { local ->
+                        assertEquals(2, local.state.pending)
+                        assertTrue(local.state.drafts.waiting.single().completed)
+                    }
+                }
+                assertContentEquals(bytes, Files.readAllBytes(active))
+            }
+        } finally {
+            remote.free()
+            directory.toFile().deleteRecursively()
+        }
+    }
+
     @Test fun restoreRequiresMalformedCheckpointBytes() {
         val directory = Files.createTempDirectory("decode")
         val file = directory.resolve("local")

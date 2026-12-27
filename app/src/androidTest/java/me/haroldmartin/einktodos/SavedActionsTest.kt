@@ -592,6 +592,54 @@ class SavedActionsTest {
         assertTrue(original.contentEquals(file.readBytes()))
     }
 
+    @Test fun transientConfirmationFailureKeepsUnsentEditsOnTheOriginal() {
+        val tea = phone.add("Tea")
+        phone.install()
+        phone.start()
+        assertTrue(runBlocking { phone.repository.complete(tea.id, true) })
+        for (failure in listOf(OutOfMemoryError("Test"), IllegalStateException("Test"), java.io.IOException("Test"))) {
+            phone.nextOriginalFailure = java.io.IOException("Initial read failure")
+            phone.start()
+            assertEquals(StartupBlock.STORAGE, phone.state.startupBlock)
+            phone.nextOriginalFailure = failure
+            phone.repository.restoreFromMac(StartupBlock.STORAGE)
+            phone.awaitStorage()
+            if (failure !is java.io.IOException) assertEquals(StartupBlock.STORAGE, phone.state.startupBlock)
+            if (phone.state.startupBlock != null) {
+                phone.repository.retryStartup()
+                phone.awaitStorage()
+            }
+            assertTrue(phone.state.local.initialized && isCompleted(tea))
+            assertEquals(1, phone.state.local.pending)
+            phone.start()
+            assertTrue(isCompleted(tea))
+            assertFalse(phone.directory.resolve("local.current").exists())
+        }
+    }
+
+    @Test fun pendingDownloadRetriesOriginalOnRestartAndBeforeTheFirstMerge() {
+        val tea = phone.add("Tea")
+        phone.install()
+        phone.start()
+        assertTrue(runBlocking { phone.repository.complete(tea.id, true) })
+        val original = phone.directory.resolve("local").readBytes()
+        for (restart in listOf(true, false)) {
+            phone.isOriginalUnreadable = true
+            phone.start()
+            assertEquals(StartupBlock.STORAGE, phone.state.startupBlock)
+            phone.repository.restoreFromMac(StartupBlock.STORAGE)
+            phone.await { it.isPaired }
+            assertFalse(phone.state.local.initialized)
+            phone.isOriginalUnreadable = false
+            if (restart) phone.start() else phone.sync()
+            assertTrue(phone.state.local.initialized && isCompleted(tea))
+            assertEquals(1, phone.state.local.pending)
+            phone.start()
+            assertTrue(isCompleted(tea))
+            assertTrue(original.contentEquals(phone.directory.resolve("local").readBytes()))
+        }
+    }
+
     @Test fun missingKeyAndUnverifiedOwnerNeverReplaceTheCredentialOrJournal() {
         phone.install()
         phone.start()
@@ -671,11 +719,8 @@ class SavedActionsTest {
         }
     }
 
-    @Test fun unusableKeyStopsPairingBeforeThePinIsSent() {
-        phone.isKeyDeletionBlocked = true
-        phone.start()
-        // The sandbox holds a real key that cannot encrypt a new credential.
-        val spec = KeyGenParameterSpec.Builder("todos-sync", KeyProperties.PURPOSE_DECRYPT)
+    private fun installDecryptOnlyKey(alias: String = "todos-sync") {
+        val spec = KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_DECRYPT)
             .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
             .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
             .build()
@@ -683,6 +728,71 @@ class SavedActionsTest {
             init(spec)
             generateKey()
         }
+    }
+
+    @Test fun listedUnusableKeyCanBeRenewedWithoutUnpairingOrLosingUndo() {
+        val tea = phone.add("Tea")
+        val milk = phone.add("Milk")
+        phone.install()
+        phone.start()
+        assertTrue(runBlocking { phone.repository.complete(tea.id, true) })
+        swipe(milk)
+        val action = phone.state.removing.single().actionId
+        installDecryptOnlyKey()
+        phone.pair()
+        assertEquals(1, phone.pinAttempts)
+        phone.start()
+        assertTrue(phone.state.isPaired && isCompleted(tea))
+        assertEquals(action, phone.state.removing.single().actionId)
+        assertEquals(1, phone.state.local.pending)
+        installDecryptOnlyKey("todos-sync-renewal")
+        phone.pair()
+        assertEquals(2, phone.pinAttempts)
+        phone.start()
+        assertTrue(phone.state.isPaired && isCompleted(tea))
+        assertEquals(action, phone.state.removing.single().actionId)
+        phone.repository.unpair()
+        phone.await { !it.isPaired }
+        val keys = java.security.KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        assertFalse(keys.containsAlias("todos-sync") || keys.containsAlias("todos-sync-renewal"))
+    }
+
+    @Test fun listedUnusableKeyAfterRestartRequiresTheSameDocumentBeforeReplacement() {
+        val tea = phone.add("Tea")
+        phone.install()
+        phone.start()
+        swipe(tea)
+        val action = phone.state.removing.single().actionId
+        phone.kill()
+        installDecryptOnlyKey()
+        val credential = phone.target.noBackupFilesDir.resolve("pairing")
+        val original = credential.readBytes()
+        val journal = phone.actions.readBytes()
+        phone.start()
+        assertEquals(StartupBlock.READ, phone.state.startupBlock)
+        phone.isOtherMac = true
+        phone.pair()
+        assertEquals(1, phone.pinAttempts)
+        assertFalse(phone.state.isPaired)
+        assertTrue(original.contentEquals(credential.readBytes()))
+        assertTrue(journal.contentEquals(phone.actions.readBytes()))
+        val keys = java.security.KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        assertTrue(keys.containsAlias("todos-sync"))
+        phone.start()
+        assertEquals(StartupBlock.READ, phone.state.startupBlock)
+        phone.isOtherMac = false
+        phone.pair()
+        assertEquals(2, phone.pinAttempts)
+        phone.start()
+        assertTrue(phone.state.isPaired)
+        assertEquals(action, phone.state.removing.single().actionId)
+    }
+
+    @Test fun unusableKeyStopsPairingBeforeThePinIsSent() {
+        phone.isKeyDeletionBlocked = true
+        phone.start()
+        // The sandbox holds a real key that cannot encrypt a new credential.
+        installDecryptOnlyKey()
         phone.pair()
         assertEquals(0, phone.pinAttempts)
         assertTrue(phone.state.problem.orEmpty().contains("PIN was not sent"))

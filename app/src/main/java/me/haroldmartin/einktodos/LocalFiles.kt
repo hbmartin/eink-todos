@@ -20,6 +20,11 @@ import java.util.UUID
 private const val PAIRING_ID = "pairing-id"
 internal const val REVOKED = "revoked"
 
+internal sealed interface PairingCheck {
+    data class Ready(val key: PairingKey, val document: String?) : PairingCheck
+    data class Blocked(val message: String) : PairingCheck
+}
+
 /** Device tests replace these to interrupt a save or move the clock. */
 @Suppress("AvoidMutableCollections") // java.nio.file.Path
 internal data class Storage(
@@ -44,18 +49,12 @@ internal class LocalFiles(private val app: Context, private val storage: Storage
 
     fun open(pair: Pairing, recovery: StartupBlock?): Replica {
         val location = ReplicaLocation(path(pair, "local"))
-        if (recovery == StartupBlock.STORAGE) {
-            // Separate consent to start a download without touching the old checkpoint.
-            return runCatching { storage.replica(location.current()) }.getOrElse {
-                location.separateCopy(storage.replica)
-            }
-        }
-        val file = location.current()
         // Even after confirmation, keep the original if a transient read failure cleared.
         return try {
-            storage.replica(file)
+            location.open(allowDownload = recovery == StartupBlock.STORAGE, storage.replica)
         } catch (invalid: InvalidCheckpointException) {
             if (recovery != StartupBlock.DOCUMENT) throw invalid
+            val file = location.current()
             val backup = file.resolveSibling("local.unreadable-" + UUID.randomUUID())
             Files.move(file, backup, StandardCopyOption.ATOMIC_MOVE)
             FileChannel.open(file.parent).use { it.force(true) }
@@ -67,28 +66,26 @@ internal class LocalFiles(private val app: Context, private val storage: Storage
         preferences.getString(PAIRING_ID, null)?.let { ActionJournal.recoveryDocument(journalPath, it) }
     }.getOrNull()
 
-    fun pairingProblem(local: Replica?, recovery: String?): String? {
-        if (recovery != null && recovery != recoveryDocument()) {
-            return "Could not verify the saved pairing. The PIN was not sent. Go back and retry."
+    fun checkPairing(local: Replica?, expected: String?): PairingCheck {
+        if (local == null && expected != null && expected != recoveryDocument()) {
+            return PairingCheck.Blocked("Could not verify the saved pairing. The PIN was not sent. Go back and retry.")
         }
-        val verified = runCatching { store.verifyKey(renewing = local != null || recovery != null) }
+        val verified = runCatching { store.verifyKey(renewing = expected != null) }
         return when {
-            verified.isFailure -> {
-                "Android could not use the pairing key. The PIN was not sent. Check device security and retry."
-            }
-            runCatching { local?.saveForPairing() }.isFailure -> {
-                "Could not save your local edits. The PIN was not sent. Check device storage and retry."
-            }
-            else -> {
-                null
-            }
+            verified.isFailure -> PairingCheck.Blocked(
+                "Android could not use the pairing key. The PIN was not sent. Check device security and retry.",
+            )
+            runCatching { local?.saveForPairing() }.isFailure -> PairingCheck.Blocked(
+                "Could not save your local edits. The PIN was not sent. Check device storage and retry.",
+            )
+            else -> PairingCheck.Ready(verified.getOrThrow(), expected)
         }
     }
 
-    fun enroll(address: String, pin: String, expectedDocument: String?): Pairing {
+    fun enroll(address: String, pin: String, ready: PairingCheck.Ready): Pairing {
         val pair = storage.enroll(address.trim(), pin)
-        require(expectedDocument == null || expectedDocument == pair.document.toString())
-        store.write(pair)
+        require(ready.document == null || ready.document == pair.document.toString())
+        store.write(pair, ready.key)
         preferences.edit { remove(REVOKED).remove("last") }
         return pair
     }

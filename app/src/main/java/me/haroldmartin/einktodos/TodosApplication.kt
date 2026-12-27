@@ -454,11 +454,10 @@ internal class TodoRepository(
 
     fun pair(address: String, pin: String) {
         scope.launch {
-            if (!preparePairing()) return@launch
+            val ready = preparePairing() ?: return@launch
             update { copy(isPairing = true, message = null) }
             runCatching {
-                val expected = pairing?.document?.toString() ?: state.value.recoveryDocument
-                val pair = files.enroll(address, pin, expected)
+                val pair = files.enroll(address, pin, ready)
                 val live = replica
                 if (live == null) open(pair) else activate(pair, live)
             }.onFailure {
@@ -469,17 +468,18 @@ internal class TodoRepository(
     }
 
     // Check local storage before spending a one-use PIN. Renewal keeps the open document and journal.
-    private fun preparePairing(): Boolean {
+    private fun preparePairing(): PairingCheck.Ready? {
         val current = state.value
         val isAllowed = current.isPairingAllowed && !current.isPairing && app.networkAllowed()
         val isRenewal = pairing != null || current.hasRenewalTarget
-        if (!isAllowed || (!isRenewal && !restorePairing(fresh = true))) return false
-        val problem = files.pairingProblem(replica, current.recoveryDocument)
-        if (problem != null) {
+        if (!isAllowed || (!isRenewal && !restorePairing(fresh = true))) return null
+        val expected = pairing?.document?.toString() ?: current.recoveryDocument
+        val result = files.checkPairing(replica, expected)
+        if (result is PairingCheck.Blocked) {
             if (replica?.needsRecovery == true) pauseForRecovery()
-            update { copy(message = problem) }
+            update { copy(message = result.message) }
         }
-        return problem == null
+        return result as? PairingCheck.Ready
     }
 
     fun unpair() {

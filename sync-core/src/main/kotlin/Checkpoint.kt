@@ -3,43 +3,106 @@ package me.haroldmartin.todos.sync
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.FileOutputStream
+import java.io.IOException
 import java.nio.channels.FileChannel
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.util.UUID
 
-/**
- * An explicit fresh download can use a different file without moving the old one.
- * The choice belongs to the document and survives an unpair and a process restart.
- */
-class ReplicaLocation(private val original: Path) {
-    private val selection = original.resolveSibling("local.current")
+private fun syncDirectory(path: Path) = FileChannel.open(path).use { it.force(true) }
 
-    fun current(): Path {
-        if (Files.notExists(selection)) return original
-        val id = DataInputStream(Files.newInputStream(selection)).use { input ->
+/** A download is provisional until it has a checkpoint of its own. */
+class ReplicaLocation(
+    private val original: Path,
+    private val syncDirectory: (Path) -> Unit = ::syncDirectory,
+) {
+    private val selection = original.resolveSibling("local.current")
+    private val download = original.resolveSibling("local.download")
+
+    private fun read(file: Path): Path? {
+        if (Files.notExists(file)) return null
+        val id = DataInputStream(Files.newInputStream(file)).use { input ->
             UUID(input.readLong(), input.readLong()).also { check(input.read() == -1) }
         }
         return copyPath(id)
     }
 
-    fun separateCopy(open: (Path) -> Replica): Replica {
+    fun current(): Path {
+        val candidate = read(download)
+        if (candidate != null && !Files.notExists(candidate)) {
+            // A completed download wins, including edits saved before process death.
+            // An indeterminate stat must never send us back to a stale document.
+            check(Files.exists(candidate))
+            Files.move(download, selection, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+            syncDirectory(selection.parent)
+            return candidate
+        }
+        return read(selection) ?: original
+    }
+
+    fun open(allowDownload: Boolean, open: (Path) -> Replica): Replica {
+        val active = current()
+        val pending = read(download)
+        val local = try {
+            open(active)
+        } catch (failure: IOException) {
+            if (failure is InvalidCheckpointException || (!allowDownload && pending == null)) throw failure
+            return separateCopy(active, pending, open)
+        }
+        if (pending != null) cancelDownload(local)
+        return local
+    }
+
+    private fun cancelDownload(local: Replica) {
+        try {
+            Files.delete(download)
+            syncDirectory(download.parent)
+        } catch (failure: Throwable) {
+            local.close()
+            throw failure
+        }
+    }
+
+    private fun separateCopy(active: Path, pending: Path?, open: (Path) -> Replica): Replica {
         val id = UUID.randomUUID()
-        val path = copyPath(id)
+        val path = pending ?: copyPath(id)
         check(Files.notExists(path))
         val fresh = open(path)
         try {
             check(!fresh.state.initialized)
-            Checkpoint(selection).write { out ->
-                out.writeLong(id.mostSignificantBits)
-                out.writeLong(id.leastSignificantBits)
+            // Opening an empty replica requires almost no resources. Recheck the
+            // real file independently, including when the Mac eventually replies.
+            fun retry(): Replica? = try {
+                open(active)
+            } catch (failure: IOException) {
+                if (failure is InvalidCheckpointException) throw failure
+                null
             }
+            retry()?.let { recovered ->
+                fresh.close()
+                if (pending != null) cancelDownload(recovered)
+                return recovered
+            }
+            fresh.retryOriginal = ::retry
+            if (pending == null) prepareDownload(id)
             return fresh
         } catch (failure: Throwable) {
             fresh.close()
             throw failure
         }
+    }
+
+    private fun prepareDownload(id: UUID) {
+        // Checkpoint can fail *after* its rename. Only publish the request once
+        // that barrier succeeds. Losing the request before the first checkpoint
+        // merely asks for consent again. Saving that checkpoint syncs both names.
+        val staged = original.resolveSibling("local.staged")
+        Checkpoint(staged, syncDirectory).write { out ->
+            out.writeLong(id.mostSignificantBits)
+            out.writeLong(id.leastSignificantBits)
+        }
+        Files.move(staged, download, StandardCopyOption.ATOMIC_MOVE)
     }
 
     private fun copyPath(id: UUID) = original.resolveSibling("local.copy-$id")
@@ -50,7 +113,7 @@ class ReplicaLocation(private val original: Path) {
 // created it immediately before this checkpoint.
 internal class Checkpoint(
     private val file: Path,
-    private val syncDirectory: (Path) -> Unit = { FileChannel.open(it).use { channel -> channel.force(true) } },
+    private val syncDirectory: (Path) -> Unit = ::syncDirectory,
 ) {
     private val directory = file.toAbsolutePath().parent
     private var uncertain = false
