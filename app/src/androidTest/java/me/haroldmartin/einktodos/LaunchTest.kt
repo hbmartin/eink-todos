@@ -108,7 +108,10 @@ class LaunchTest {
                 val name = endpoint("study-mac.local:47321")
                 val ip = endpoint("192.0.2.20:47321")
                 val vpn = endpoint("mac.example.com:47321")
+                files.rememberRoute(pair, ip)
                 files.rememberRoute(pair, name)
+                assertEquals(listOf(name, ip), LocalFiles(isolated, Storage()).candidates(pair, emptyList(), ""))
+
                 files.rememberRoute(pair, ip)
                 assertEquals(listOf(name, ip, vpn), files.candidates(pair, emptyList(), vpn.authority))
 

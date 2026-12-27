@@ -2,6 +2,7 @@ package me.haroldmartin.todos.sync
 
 import okhttp3.ConnectionPool
 import okhttp3.Dispatcher
+import okhttp3.Dns
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -128,10 +129,13 @@ private val baseClient = OkHttpClient.Builder()
 internal fun socketUrl(uri: URI): String =
     if ('%' in uri.host) "wss://scoped.todos.invalid:${uri.port}/" else uri.toString()
 
-private fun client(trust: PinnedTrust, uri: URI): OkHttpClient {
+private val localNameDns = LocalNameDns()
+
+private fun client(trust: PinnedTrust, uri: URI, localDns: Dns = localNameDns): OkHttpClient {
     val context = SSLContext.getInstance("TLS")
     context.init(null, arrayOf(trust), null)
     val builder = baseClient.newBuilder()
+    if (uri.isLocalName) builder.dns(localDns)
     if ('%' in uri.host) {
         val literal = uri.host.removeSurrounding("[", "]")
         require(':' in literal)
@@ -267,13 +271,22 @@ internal fun upgradeResult(code: Int, features: String?, revoked: String?, requi
     else HostEvent.CONNECTED
 }
 
-class HostDialer(
+class HostDialer internal constructor(
     private val pairing: Pairing,
     private val addresses: () -> List<URI>,
     private val requireFeatures: Boolean = true,
     private val prefer: (URI) -> Boolean = { false },
+    private val localDns: Dns,
     private val report: (HostEvent, URI) -> Unit = { _, _ -> },
 ) : Dialer, AutoCloseable {
+    constructor(
+        pairing: Pairing,
+        addresses: () -> List<URI>,
+        requireFeatures: Boolean = true,
+        prefer: (URI) -> Boolean = { false },
+        report: (HostEvent, URI) -> Unit = { _, _ -> },
+    ) : this(pairing, addresses, requireFeatures, prefer, localNameDns, report)
+
     private val sockets = mutableSetOf<WebSocket>()
     private var pending: Attempt? = null
     private var active: Transport? = null
@@ -324,7 +337,7 @@ class HostDialer(
                 val request = Request.Builder().url(socketUrl(uri))
                     .header("Authorization", "Bearer " + pairing.secret)
                     .header("X-Todos-Features", FEATURES).build()
-                sockets.add(client(PinnedTrust(pairing.fingerprint), uri)
+                sockets.add(client(PinnedTrust(pairing.fingerprint), uri, localDns)
                     .newWebSocket(request, Candidate(this, address, uri)))
             } catch (_: Exception) {
                 failed(HostEvent.OFFLINE, address)
