@@ -64,7 +64,7 @@ internal class NetworkLocalDns(
         val previous = cached
         if (previous != null && found.matches(previous.first)) {
             // The VPN can switch between networks that are already connected.
-            if (found.isVpnOrUnknown) previous.second.discardUsedAnswers()
+            if (found.isVpnOrUnknown) previous.second.routeMayHaveChanged()
             if (found.transports != null) cached = found to previous.second
             return previous.second
         }

@@ -20,6 +20,7 @@ import java.nio.file.Files
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit.MILLISECONDS
 import java.util.concurrent.TimeUnit.SECONDS
 import java.util.concurrent.atomic.AtomicInteger
@@ -320,6 +321,48 @@ class DialerTest {
             }
         } finally {
             release.countDown()
+            directory.toFile().deleteRecursively()
+        }
+    }
+
+    @Test fun automaticVpnRedialPrefersItsOwnAnswerOverOneFromTheEarlierRoute() {
+        val directory = Files.createTempDirectory("session-route-dns")
+        val earlier = CountDownLatch(1)
+        val earlierFinished = CountDownLatch(1)
+        val calls = AtomicInteger()
+        val now = AtomicLong()
+        val workers = object : ThreadPoolExecutor(2, 2, 0, SECONDS, LinkedBlockingQueue()) {
+            override fun afterExecute(task: Runnable, failure: Throwable?) = earlierFinished.countDown()
+        }
+        try {
+            server().use { mac ->
+                mac.enqueue(syncUpgrade())
+                val name = endpoint("moving-mac.local:${mac.port}")
+                val resolver = { _: String ->
+                    if (calls.incrementAndGet() == 1) {
+                        earlier.await()
+                        listOf(InetAddress.getByAddress(byteArrayOf(192.toByte(), 0, 2, 21)))
+                    } else {
+                        // Let the earlier query answer while the redial still waits for this one.
+                        earlier.countDown()
+                        earlierFinished.await()
+                        listOf(InetAddress.getByName("127.0.0.1"))
+                    }
+                }
+                LocalNameDns(resolver, timeoutMs = 500, workers = workers, now = now::get).use { dns ->
+                    val provider = { dns.apply { routeMayHaveChanged() } }
+                    NetworkSession(pairing(), directory, { listOf(name) }, localDnsProvider = provider) { event, _ ->
+                        if (event == HostEvent.OFFLINE) now.set(SECONDS.toNanos(4))
+                        events.offer(event)
+                    }.use {
+                        expect(HostEvent.OFFLINE)
+                        expect(HostEvent.CONNECTED)
+                        assertEquals(2, calls.get())
+                    }
+                }
+            }
+        } finally {
+            earlier.countDown()
             directory.toFile().deleteRecursively()
         }
     }
