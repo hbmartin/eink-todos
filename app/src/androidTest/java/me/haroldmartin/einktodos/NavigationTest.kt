@@ -6,15 +6,20 @@ import android.content.Intent
 import android.content.res.Configuration
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.hasAnyDescendant
+import androidx.compose.ui.test.hasScrollToIndexAction
 import androidx.compose.ui.test.hasSetTextAction
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeLeft
+import androidx.compose.ui.test.swipeUp
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
@@ -104,6 +109,36 @@ class NavigationTest {
 
     private fun awaitDetails(todo: TodoItem) =
         compose.waitUntil("Details of ${todo.title} are shown", WAIT) { isShown("Todo details") && isShown(todo.title) }
+
+    @Test fun pageButtonsKeepListPositionAndAllowTouchScrolling() {
+        repeat(50) { phone.add("Paging todo ${it + 1}") }
+        phone.sync()
+        val lastIndex = phone.await { it.items.count { todo -> todo.title.startsWith("Paging todo ") } == 50 }
+            .items.count { !it.completed } - 1
+        phone.target.startActivity(intent())
+        awaitText("Page buttons")
+        val previous = compose.onNodeWithText("Previous")
+        val next = compose.onNodeWithText("Next")
+        previous.assertDoesNotExist()
+        next.assertDoesNotExist()
+
+        press("Page buttons")
+        previous.assertIsNotEnabled()
+        next.assertIsEnabled().performClick()
+        previous.assertIsEnabled()
+
+        press("Page buttons")
+        previous.assertDoesNotExist()
+        press("Page buttons")
+        previous.assertIsEnabled().performClick()
+        previous.assertIsNotEnabled()
+
+        val list = compose.onNode(hasScrollToIndexAction() and hasAnyDescendant(hasText("Paging todo ", substring = true)))
+        list.performTouchInput { swipeUp() }
+        previous.assertIsEnabled()
+        list.performScrollToIndex(lastIndex)
+        next.assertIsNotEnabled()
+    }
 
     @Test fun singleAndGroupedRemindersReturnToTheFilteredList() {
         browseCompletedWork()
