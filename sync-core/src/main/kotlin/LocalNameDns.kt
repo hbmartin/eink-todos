@@ -4,6 +4,7 @@ import okhttp3.Dns
 import java.net.InetAddress
 import java.net.UnknownHostException
 import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.FutureTask
 import java.util.concurrent.ThreadPoolExecutor
@@ -41,38 +42,90 @@ class LocalNameDns internal constructor(
     private val workers: ThreadPoolExecutor = localLookupWorkers(),
     private val now: () -> Long = System::nanoTime,
 ) : AutoCloseable {
-    constructor(resolve: (String) -> List<InetAddress> = Dns.SYSTEM::lookup) : this(resolve, 3_000)
+    /** On a device that sleeps, [now] must count that time. Otherwise it wakes with old answers that seem recent. */
+    constructor(
+        now: () -> Long = System::nanoTime,
+        resolve: (String) -> List<InetAddress> = Dns.SYSTEM::lookup,
+    ) : this(resolve, 3_000, now = now)
 
-    private class Lookup(private val now: () -> Long, resolve: () -> List<InetAddress>) : FutureTask<List<InetAddress>>(resolve) {
-        private val startedAt = now()
-        @Volatile private var completedAt: Long? = null
+    // A name can have several native queries. The first success answers every caller.
+    // The lock on lookups guards all of its state.
+    private inner class Lookup(private val key: String, private val hostname: String) {
+        val answer = CompletableFuture<List<InetAddress>>()
+        private val queries = mutableListOf<FutureTask<Unit>>()
+        private var queriedAt = 0L
+        private var completedAt: Long? = null
         private var usedAt: Long? = null
 
-        override fun done() {
-            completedAt = now()
+        fun query() {
+            // If the queue is full, this caller fails and the next one waits for the earlier query.
+            queriedAt = now()
+            lateinit var query: FutureTask<Unit>
+            query = FutureTask {
+                val result = runCatching {
+                    resolve(hostname).ifEmpty { throw UnknownHostException("No addresses for $hostname") }
+                }
+                synchronized(lookups) { finish(query, result) }
+            }
+            workers.execute(query)
+            queries.add(query)
+        }
+
+        private fun finish(query: FutureTask<Unit>, result: Result<List<InetAddress>>) {
+            queries.remove(query)
+            if (answer.isDone) return
+            result.onSuccess {
+                completedAt = now()
+                answer.complete(it)
+                cancelQueries()
+            }.onFailure {
+                // Only successful answers may survive the caller's timeout.
+                if (queries.isEmpty()) {
+                    lookups.remove(key, this)
+                    answer.completeExceptionally(it)
+                }
+            }
         }
 
         fun used() {
             if (usedAt == null) usedAt = now()
         }
 
+        fun cancel() {
+            answer.cancel(true)
+            cancelQueries()
+        }
+
+        private fun cancelQueries() {
+            queries.forEach {
+                it.cancel(true)
+                workers.remove(it)
+            }
+            queries.clear()
+        }
+
+        // The query has kept a caller of an earlier session waiting for the whole timeout.
+        fun isStuck(now: Long, sessionStartedAt: Long) =
+            !answer.isDone && queriedAt < sessionStartedAt && now - queriedAt >= MILLISECONDS.toNanos(timeoutMs)
+
         fun expired(now: Long) = usedAt?.let { now - it >= usedLookupLifetime }
             ?: completedAt?.let { now - it >= completedLookupLifetime }
-            ?: (!isDone && now - startedAt >= runningLookupLifetime)
+            ?: (now - queriedAt >= runningLookupLifetime)
     }
 
     private val lookups = linkedMapOf<String, Lookup>()
     private var closed = false
 
-    internal val dns = object : Dns {
-        override fun lookup(hostname: String) = this@LocalNameDns.lookup(hostname)
+    /** Attempts in one session share a query. A new session sends its own if it finds an earlier one stuck. */
+    internal fun session(): Dns {
+        val startedAt = now()
+        return Dns { hostname -> lookup(hostname, startedAt) }
     }
 
-    internal fun lookup(hostname: String): List<InetAddress> = try {
-        val key = hostname.lowercase()
-        val lookup = pendingLookup(key, hostname)
+    internal fun lookup(hostname: String, sessionStartedAt: Long = now()): List<InetAddress> = try {
+        val lookup = pendingLookup(hostname.lowercase(), hostname, sessionStartedAt)
         // A timeout belongs to this caller. The next dial can use the same lookup or its result.
-        val addresses = lookup.get(timeoutMs, MILLISECONDS)
+        val addresses = lookup.answer.get(timeoutMs, MILLISECONDS)
         synchronized(lookups) { lookup.used() }
         addresses
     } catch (failure: ExecutionException) {
@@ -82,47 +135,32 @@ class LocalNameDns internal constructor(
         throw lookupFailure(hostname, failure)
     }
 
-    private fun pendingLookup(key: String, hostname: String): Lookup = synchronized(lookups) {
+    private fun pendingLookup(key: String, hostname: String, sessionStartedAt: Long): Lookup = synchronized(lookups) {
         check(!closed)
         val now = now()
         lookups.values.removeIf {
             val expired = it.expired(now)
-            if (expired) cancel(it)
+            if (expired) it.cancel()
             expired
         }
-        lookups.getOrPut(key) {
-            if (lookups.size >= MAX_TRACKED_LOOKUPS) {
-                lookups.entries.firstOrNull { it.value.isDone }?.let { lookups.remove(it.key) }
-            }
-            startLookup(key, hostname)
+        lookups[key]?.let {
+            if (it.isStuck(now, sessionStartedAt)) it.query()
+            return it
         }
-    }
-
-    private fun startLookup(key: String, hostname: String): Lookup {
-        lateinit var lookup: Lookup
-        lookup = Lookup(now) {
-            try {
-                resolve(hostname).ifEmpty { throw UnknownHostException("No addresses for $hostname") }
-            } catch (failure: Throwable) {
-                // Only successful answers may survive the caller's timeout.
-                synchronized(lookups) { lookups.remove(key, lookup) }
-                throw failure
-            }
+        if (lookups.size >= MAX_TRACKED_LOOKUPS) {
+            lookups.entries.firstOrNull { it.value.answer.isDone }?.let { lookups.remove(it.key) }
         }
-        workers.execute(lookup)
-        return lookup
-    }
-
-    private fun cancel(lookup: Lookup) {
-        lookup.cancel(true)
-        workers.remove(lookup)
+        Lookup(key, hostname).also {
+            it.query()
+            lookups[key] = it
+        }
     }
 
     override fun close() {
         synchronized(lookups) {
             if (closed) return
             closed = true
-            lookups.values.forEach(::cancel)
+            lookups.values.forEach { it.cancel() }
             lookups.clear()
             workers.shutdownNow()
         }
