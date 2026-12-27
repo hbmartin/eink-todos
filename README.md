@@ -16,12 +16,12 @@ Android checks the pairing key before sending a PIN. **Pair again** also saves t
 
 If you see **Finish unpairing**, check storage and tap **Retry**. Android removes the remaining action files before you can enter a new PIN.
 
-If you see **Could not open local data**, try **Retry** first. If the Android pairing key is missing or unusable, **Pair again** can replace it using a new PIN for the same Mac document. After a restart, this option is available when the saved action journal identifies the document. Pairing again keeps pending actions. Confirming **Unpair** discards those actions and their recovery copies.
+If you see **Could not open local data**, try **Retry** first. If Android can't read the saved pairing or use its key, **Pair again** can renew it using a new PIN for the same Mac document. After a restart, this option is available when the saved action journal identifies the document. Pairing again keeps pending actions. Confirming **Unpair** discards those actions and their recovery copies.
 
 If you see **Could not open saved todos**, check memory and storage and tap **Retry**. If opening the file keeps failing, there are two recovery paths.
 
 - **Restore from Mac** archives a file that Android recognizes as damaged.
-- **Download another copy** leaves the original file untouched. Android checks it again while confirming the download, after a restart while waiting for the Mac, and when the first lists arrive. If Android can read the original by then, it keeps your unsent edits.
+- **Download another copy** leaves the original file untouched. Android checks it again while confirming the download, after a restart while waiting for the Mac, and when the first lists arrive. If Android can read the original by then, it keeps your unsent edits. If the original still takes too much memory to open, Android can finish the download without it.
 
 Both choices require confirmation, keep the pairing and wait for the Mac to send the lists before applying or reviewing pending actions. If Android can’t tell which saved copy is current, **Download another copy** preserves the earlier files. Edits saved only in an unreadable file may be unavailable in the new copy. Android keeps using the selected copy after a restart or pairing again with the same document.
 

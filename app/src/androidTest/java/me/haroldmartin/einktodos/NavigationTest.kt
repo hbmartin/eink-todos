@@ -429,7 +429,12 @@ class NavigationTest {
         assertEquals(null, phone.state.startupBlock)
         assertTrue(phone.directory.listFiles()!!.single { it.name.startsWith("local.unreadable-") }
             .readBytes().contentEquals(broken))
+        assertTrue(!phone.directory.resolve("local.download").exists())
         phone.sync()
+        phone.isOriginalUnreadable = true
+        phone.start()
+        assertEquals(StartupBlock.STORAGE, phone.state.startupBlock)
+        phone.isOriginalUnreadable = false
         phone.start()
         assertTrue(phone.state.items.single { it.id == call.id }.completed)
         assertEquals(1, phone.state.local.pending)

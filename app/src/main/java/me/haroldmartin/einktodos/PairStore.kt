@@ -6,7 +6,10 @@ import android.security.keystore.KeyProperties
 import android.util.AtomicFile
 import android.util.Log
 import me.haroldmartin.todos.sync.Pairing
+import java.io.DataInputStream
+import java.io.EOFException
 import java.io.File
+import java.io.IOException
 import java.nio.file.Files
 import java.security.KeyStore
 import javax.crypto.Cipher
@@ -89,11 +92,41 @@ internal class PairStore(
         return Pairing(key(aliasFor(bytes)).decrypt(bytes).decodeToString())
     }
 
+    // PIN preflight needs only the alias marker, even for a very large damaged file.
+    private fun savedAlias(): String? {
+        if (isAbsent()) return null
+        val header = ByteArray(alternateHeader.size)
+        return try {
+            DataInputStream(file.openRead()).use { it.readFully(header) }
+            aliasFor(header)
+        } catch (_: EOFException) {
+            ALIAS
+        }
+    }
+
+    // Without a readable header either alias could protect the old pairing.
+    // Probe existing keys or create an absent one. Never replace a listed key.
+    private fun renewalKey(): PairingKey {
+        for (alias in listOf(ALIAS, ALTERNATE)) {
+            val probe = runCatching { key(alias, allowCreation = true).verify() }
+            probe.exceptionOrNull()?.let { if (it !is Exception) throw it }
+            probe.getOrNull()?.let { return it }
+        }
+        throw IOException("Cannot identify a safe pairing key")
+    }
+
     // A listed key can fail lookup, encryption or decryption. Only verified
     // renewal may replace it. Never overwrite the alias used by the saved PIN response.
     fun verifyKey(renewing: Boolean): PairingKey {
-        val saved = credential()
-        val alias = aliasFor(saved)
+        val base = file.baseFile
+        if (base.isDirectory || File(base.path + ".new").isDirectory || base.parentFile?.canWrite() != true) {
+            throw IOException("Cannot replace the saved pairing")
+        }
+        val lookup = runCatching { savedAlias() }
+        val failure = lookup.exceptionOrNull()
+        if (renewing && (failure is IOException || failure is SecurityException)) return renewalKey()
+        val saved = lookup.getOrThrow()
+        val alias = saved ?: ALIAS
         return runCatching { key(alias, allowCreation = saved == null).verify() }.getOrElse { failure ->
             if (!renewing || failure !is Exception) throw failure
             generate(if (alias == ALIAS) ALTERNATE else ALIAS).verify()

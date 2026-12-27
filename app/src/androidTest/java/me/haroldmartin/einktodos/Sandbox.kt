@@ -77,6 +77,7 @@ internal class Sandbox : AutoCloseable {
     @Volatile var isKeyDeletionBlocked = false
     @Volatile var openFailure: Throwable? = null
     @Volatile var nextOriginalFailure: Throwable? = null
+    @Volatile var originalFailure: Throwable? = null
     @Volatile var isOriginalUnreadable = false
     @Volatile var isOtherMac = false
     @Volatile var pinAttempts = 0
@@ -144,6 +145,7 @@ internal class Sandbox : AutoCloseable {
             replica = { file ->
                 openFailure?.let { throw it }
                 if (file == directory.resolve("local").toPath()) {
+                    originalFailure?.let { throw it }
                     nextOriginalFailure?.let {
                         nextOriginalFailure = null
                         throw it

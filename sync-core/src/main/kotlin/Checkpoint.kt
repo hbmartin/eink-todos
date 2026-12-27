@@ -4,11 +4,13 @@ import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.FileOutputStream
 import java.io.IOException
+import java.io.InterruptedIOException
 import java.nio.channels.FileChannel
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.util.UUID
+import java.util.concurrent.CancellationException
 
 private fun syncDirectory(path: Path) = FileChannel.open(path).use { it.force(true) }
 
@@ -95,27 +97,65 @@ class ReplicaLocation(
 
     fun current(): Path = checkNotNull(resolve(false).active)
 
+    // Only a failure opening the old checkpoint can be bypassed, and only
+    // with download consent. A decode failure requires a separate restore.
+    private fun tryOriginal(file: Path, open: (Path) -> Replica): Replica? = try {
+        open(file)
+    } catch (failure: Exception) {
+        when (failure) {
+            is InvalidCheckpointException, is InterruptedException, is InterruptedIOException,
+            is CancellationException -> throw failure
+            else -> null
+        }
+    } catch (_: OutOfMemoryError) {
+        // An oversized document can fail to load even when a new copy fits.
+        null
+    }
+
     fun open(allowDownload: Boolean, open: (Path) -> Replica): Replica {
         val choice = resolve(allowDownload)
         val active = choice.active ?: return separateCopy(choice, open)
-        val local = try {
-            open(active)
-        } catch (failure: IOException) {
-            if (failure is InvalidCheckpointException || (!allowDownload && choice.pending == null)) throw failure
-            return separateCopy(choice, open)
-        }
-        if (choice.pending != null) cancelDownload(choice.request, local)
-        return local
+        if (!allowDownload && choice.pending == null) return open(active)
+        val local = tryOriginal(active, open) ?: return separateCopy(choice, open)
+        return preferOriginal(choice, local)
     }
 
-    private fun cancelDownload(request: Path, local: Replica) {
-        try {
-            Files.delete(request)
-            syncDirectory(request.parent)
-        } catch (failure: Throwable) {
-            local.close()
-            throw failure
+    // Confirmation applies only to a checkpoint that still fails to decode.
+    // Retire any earlier download durably before archiving the damaged file.
+    fun restore(open: (Path) -> Replica): Replica {
+        val choice = resolve(false)
+        val active = checkNotNull(choice.active)
+        val local = try {
+            open(active)
+        } catch (_: InvalidCheckpointException) {
+            cancelDownloads()
+            val backup = active.resolveSibling("local.unreadable-" + UUID.randomUUID())
+            Files.move(active, backup, StandardCopyOption.ATOMIC_MOVE)
+            syncDirectory(active.parent)
+            return open(active)
         }
+        return preferOriginal(choice, local)
+    }
+
+    private fun cancelDownloads() {
+        // resolve() has already promoted any request with a saved checkpoint.
+        Files.deleteIfExists(download)
+        Files.deleteIfExists(recovery)
+        syncDirectory(selection.parent)
+    }
+
+    private fun preferOriginal(choice: Choice, local: Replica): Replica {
+        if (choice.pending == null) return local
+        // The original remains authoritative while the candidate is empty.
+        // Opening it again retries any cleanup that could not finish here.
+        try {
+            cancelDownloads()
+        } catch (_: IOException) {
+            return local
+        } catch (_: SecurityException) {
+            return local
+        }
+        return local
     }
 
     private fun separateCopy(choice: Choice, open: (Path) -> Replica): Replica {
@@ -133,19 +173,15 @@ class ReplicaLocation(
                 } catch (_: UnreadableSelector) {
                     null
                 }
-                return try {
-                    active?.let(open)
-                } catch (failure: IOException) {
-                    if (failure is InvalidCheckpointException) throw failure
-                    null
-                }
+                return active?.let { tryOriginal(it, open) }
             }
             retry()?.let { recovered ->
                 fresh.close()
-                if (choice.pending != null) cancelDownload(choice.request, recovered)
-                return recovered
+                return preferOriginal(choice, recovered)
             }
-            fresh.retryOriginal = ::retry
+            // A single temporary allocation or read failure at first sync
+            // must not hide unsent changes. A persistent one must not stall it.
+            fresh.retryOriginal = { retry() ?: retry() }
             if (choice.pending == null) prepareDownload(id, choice.request)
             return fresh
         } catch (failure: Throwable) {

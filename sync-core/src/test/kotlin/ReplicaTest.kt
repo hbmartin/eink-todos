@@ -49,6 +49,113 @@ class ReplicaTest {
         }
     }
 
+    @Test fun persistentUnexpectedOpenFailureOnlyAllowsAConfirmedDownload() {
+        val directory = Files.createTempDirectory("unexpected-open")
+        val file = directory.resolve("local")
+        val remote = seed()
+        try {
+            Files.write(file, byteArrayOf(1))
+            fun open(path: java.nio.file.Path): Replica {
+                if (path == file) throw IllegalStateException("Test decoder resource failure")
+                return Replica(path)
+            }
+            assertFailsWith<IllegalStateException> { ReplicaLocation(file).open(false, ::open) }
+            assertFailsWith<InvalidCheckpointException> { ReplicaLocation(file).open(true, ::Replica) }
+            assertFailsWith<java.util.concurrent.CancellationException> {
+                ReplicaLocation(file).open(true) {
+                    if (it == file) throw java.util.concurrent.CancellationException()
+                    Replica(it)
+                }
+            }
+            assertTrue(Files.notExists(directory.resolve("local.download")))
+            ReplicaLocation(file).open(true, ::open).use { assertFalse(it.state.initialized) }
+            Repo.load().use { repo ->
+                ReplicaLocation(file).open(false, ::open).use {
+                    it.merge(remote, SyncStatus(repo.create().get().url))
+                }
+            }
+            ReplicaLocation(file).open(false, ::open).use { assertTrue(it.state.initialized) }
+            assertContentEquals(byteArrayOf(1), Files.readAllBytes(file))
+        } finally {
+            remote.free()
+            directory.toFile().deleteRecursively()
+        }
+    }
+
+    @Test fun failedRequestCleanupNeverHidesTheRecoveredCheckpoint() {
+        val directory = Files.createTempDirectory("cancel")
+        val file = directory.resolve("local")
+        val remote = seed()
+        try {
+            Repo.load().use { repo ->
+                Replica(file).use { local ->
+                    local.merge(remote, SyncStatus(repo.create().get().url))
+                    val item = TodoItem("", work, "Unsent")
+                    local.save(local.edit(item), item)
+                }
+            }
+            for (request in listOf("local.download", "local.recovery")) {
+                val marker = directory.resolve(request)
+                val active = if (request == "local.recovery") {
+                    val id = UUID.randomUUID()
+                    val path = Files.copy(file, directory.resolve("local.copy-$id"))
+                    Checkpoint(directory.resolve("local.current")).write {
+                        it.writeLong(id.mostSignificantBits)
+                        it.writeLong(id.leastSignificantBits)
+                    }
+                    path
+                } else file
+                Checkpoint(marker).write { it.writeLong(1); it.writeLong(2) }
+                val location = ReplicaLocation(file) { throw java.io.IOException("Failed directory sync") }
+                location.open(false, ::Replica).use {
+                    assertEquals("Unsent", it.state.drafts.waiting.single().title)
+                    assertEquals(1, it.state.pending)
+                }
+                assertTrue(Files.notExists(marker))
+                assertEquals(active, ReplicaLocation(file).current())
+            }
+        } finally {
+            remote.free()
+            directory.toFile().deleteRecursively()
+        }
+    }
+
+    @Test fun restoreMustRetireBothEmptyRequestsBeforeArchivingCorruptBytes() {
+        val directory = Files.createTempDirectory("retire")
+        val file = directory.resolve("local")
+        val id = UUID.randomUUID()
+        val active = directory.resolve("local.copy-$id")
+        val broken = byteArrayOf(1)
+        try {
+            Files.write(active, broken)
+            Checkpoint(directory.resolve("local.current")).write {
+                it.writeLong(id.mostSignificantBits)
+                it.writeLong(id.leastSignificantBits)
+            }
+            val pending = listOf("local.download", "local.recovery").map(directory::resolve)
+            fun request() = pending.forEach { path ->
+                Checkpoint(path).write { it.writeLong(1); it.writeLong(2) }
+            }
+            request()
+            val blocked = ReplicaLocation(file) { throw java.io.IOException("Failed cancellation barrier") }
+            assertFailsWith<java.io.IOException> { blocked.restore(::Replica) }
+            assertContentEquals(broken, Files.readAllBytes(active))
+            request()
+            ReplicaLocation(file).restore(::Replica).use { assertFalse(it.state.initialized) }
+            assertTrue(pending.all { Files.notExists(it) })
+            val backup = directory.toFile().listFiles()!!.single { it.name.startsWith("local.unreadable-") }
+            assertContentEquals(broken, backup.readBytes())
+            assertFailsWith<java.io.IOException> {
+                ReplicaLocation(file).open(false) { path ->
+                    if (path == active) throw java.io.IOException("Later failure needs new consent")
+                    Replica(path)
+                }
+            }
+        } finally {
+            directory.toFile().deleteRecursively()
+        }
+    }
+
     @Test fun damagedSelectorsRequireConsentAndKeepAllEarlierCopiesAcrossInterruptions() {
         val directory = Files.createTempDirectory("selectors")
         val remote = seed()
