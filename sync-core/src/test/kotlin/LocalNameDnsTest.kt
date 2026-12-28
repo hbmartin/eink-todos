@@ -6,6 +6,7 @@ import java.net.UnknownHostException
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
 import java.util.concurrent.LinkedBlockingQueue
@@ -220,6 +221,19 @@ class LocalNameDnsTest {
             return answer
         }
 
+        fun vpnRedialWithCachedAnswerAndBothNameSlotsBusy(hostname: String): Future<List<InetAddress>> {
+            val absolute = "$hostname."
+            dialStalledNames(0, hostname)
+            stalls.getValue(hostname).countDown()
+            dialStalledNames(0, absolute)
+            dialStalledNames(4, absolute)
+            assertEquals(2, calls(absolute))
+
+            laterQueriesAnswer = true
+            dns.routeMayHaveChanged()
+            return redialWithoutASpareWorker(hostname)
+        }
+
         override fun close() {
             stalls.values.forEach { it.countDown() }
             dns.close()
@@ -313,6 +327,94 @@ class LocalNameDnsTest {
             names.stalls.getValue("moving-mac.local").countDown()
             assertEquals(listOf(address), answer.get(2, SECONDS))
             assertEquals(2, names.calls("moving-mac.local"))
+        }
+    }
+
+    @Test fun anExpiredVpnAnswerDoesNotLetABackupTakeTheReservedWorker() {
+        val hostname = "moving-mac.local"
+        val now = AtomicLong()
+        val calls = AtomicInteger()
+        val first = CountDownLatch(1)
+        val firstFinished = CountDownLatch(1)
+        val verificationStarted = CountDownLatch(1)
+        val otherNamesStarted = CountDownLatch(3)
+        val blocked = CountDownLatch(1)
+        val callers = Executors.newFixedThreadPool(3)
+        val workers = object : ThreadPoolExecutor(5, 5, 0, SECONDS, LinkedBlockingQueue()) {
+            override fun afterExecute(task: Runnable, failure: Throwable?) = firstFinished.countDown()
+        }
+        val resolver = { name: String ->
+            when {
+                name == "healthy-mac.local" -> listOf(address)
+                name == hostname && calls.incrementAndGet() == 1 -> {
+                    first.await()
+                    listOf(oldAddress)
+                }
+                else -> {
+                    if (name == hostname) verificationStarted.countDown() else otherNamesStarted.countDown()
+                    blocked.awaitDespiteCancellation()
+                    listOf(address)
+                }
+            }
+        }
+        LocalNameDns(resolver, timeoutMs = 750, workers = workers, now = now::get).use { dns ->
+            fun expectTimeout(name: String) {
+                assertIs<TimeoutException>(assertFailsWith<UnknownHostException> { dns.lookup(name) }.cause)
+            }
+            try {
+                expectTimeout(hostname)
+                first.countDown()
+                assertTrue(firstFinished.await(2, SECONDS))
+                now.set(SECONDS.toNanos(30))
+                dns.routeMayHaveChanged()
+                val replaced = callers.submit<List<InetAddress>> { dns.lookup(hostname) }
+                assertTrue(verificationStarted.await(2, SECONDS))
+                // A replacement leaves the earlier result unused while the verification query still runs.
+                dns.routeMayHaveChanged()
+                assertEquals(listOf(oldAddress), replaced.get(2, SECONDS))
+
+                now.set(SECONDS.toNanos(40))
+                val others = (1..3).map { number -> callers.submit { expectTimeout("stalled-mac-$number.local") } }
+                assertTrue(otherNamesStarted.await(2, SECONDS))
+                others.forEach { it.get(2, SECONDS) }
+                dns.routeMayHaveChanged()
+                expectTimeout(hostname)
+                assertEquals(listOf(address), dns.lookup("healthy-mac.local"))
+                assertEquals(2, calls.get())
+            } finally {
+                first.countDown()
+                blocked.countDown()
+                callers.shutdownNow()
+            }
+        }
+    }
+
+    @Test fun aVpnDialWaitsForANameSlotBeforeUsingAnAlreadyCachedAnswer() {
+        val hostname = "moving-mac.local"
+        StalledNames(hostname, "$hostname.", timeoutMs = 600).use { names ->
+            val answer = names.vpnRedialWithCachedAnswerAndBothNameSlotsBusy(hostname)
+            names.stalls.getValue("$hostname.").countDown()
+            assertEquals(listOf(address), answer.get(2, SECONDS))
+            assertEquals(2, names.calls(hostname))
+        }
+    }
+
+    @Test fun aVpnDialUsesItsCachedFallbackWhenNeitherNameSlotFreesBeforeTheDeadline() {
+        val hostname = "moving-mac.local"
+        StalledNames(hostname, "$hostname.", timeoutMs = 600).use { names ->
+            val answer = names.vpnRedialWithCachedAnswerAndBothNameSlotsBusy(hostname)
+            assertEquals(listOf(oldAddress), answer.get(2, SECONDS))
+            assertEquals(1, names.calls(hostname))
+        }
+    }
+
+    @Test fun aVpnDialCannotUseACachedFallbackAfterSleepingWhileItWaitsForANameSlot() {
+        val hostname = "moving-mac.local"
+        StalledNames(hostname, "$hostname.", timeoutMs = 600).use { names ->
+            val answer = names.vpnRedialWithCachedAnswerAndBothNameSlotsBusy(hostname)
+            names.now.addAndGet(HOURS.toNanos(8))
+            val failure = assertFailsWith<ExecutionException> { answer.get(2, SECONDS) }
+            assertIs<TimeoutException>(assertIs<UnknownHostException>(failure.cause).cause)
         }
     }
 
