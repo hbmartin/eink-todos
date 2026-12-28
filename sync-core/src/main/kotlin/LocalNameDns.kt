@@ -49,11 +49,11 @@ private class Answer(val addresses: List<InetAddress>, val session: Long, privat
     private var usedBySession: Long? = null
     val isUsed get() = usedAt != null
 
-    fun use(at: Long, session: Long) {
-        if (!isUsed) {
-            usedAt = at
-            usedBySession = session
-        }
+    fun use(at: Long, session: Long): Boolean {
+        if (isUsed) return false
+        usedAt = at
+        usedBySession = session
+        return true
     }
 
     fun wasUsedBefore(routeSession: Long) = usedBySession?.let { it < routeSession } == true
@@ -110,7 +110,12 @@ class LocalNameDns internal constructor(
 
     // The first successful query that is still fresh answers every caller. If the route may have changed since it was
     // sent, a query from the current dial goes first. The earlier answer is used only if that query is slow or fails.
-    private inner class Lookup(private val key: String, val hostname: String, private var earlier: Answer? = null) {
+    private inner class Lookup(
+        private val key: String,
+        val hostname: String,
+        private var earlier: Answer? = null,
+        private var earlierWaitStartedAt: Long = 0L,
+    ) {
         // Count absolute and relative spellings together while keeping their answers separate.
         val workerKey = key.removeSuffix(".")
         val answer = CompletableFuture<Answer>()
@@ -119,7 +124,7 @@ class LocalNameDns internal constructor(
         var completed: Answer? = null
             private set
 
-        fun query(session: Long, at: Long): Boolean {
+        fun query(session: Long, at: Long, waitStartedAt: Long): Boolean {
             val sameName = outstanding.count { it.lookup.workerKey == workerKey }
             if (sameName >= MAX_QUERIES_PER_NAME) return false
             // Checking a usable answer from an earlier route can use the reserved worker.
@@ -134,6 +139,10 @@ class LocalNameDns internal constructor(
             outstanding.add(query)
             queries.add(query)
             latest = query
+            if (session >= routeSession) {
+                earlierWaitStartedAt = waitStartedAt
+                if (earlier?.usableAfterWaiting(at, earlierWaitStartedAt) == false) earlier = null
+            }
             return true
         }
 
@@ -143,10 +152,20 @@ class LocalNameDns internal constructor(
             val hasCurrentQuery = queries.any { it.session >= routeSession }
             fresh.onSuccess {
                 val found = Answer(it, query.session, at)
-                if (query.session < routeSession && hasCurrentQuery) earlier = found else complete(found)
+                if (query.session < routeSession && hasCurrentQuery) {
+                    earlier = found
+                    earlierWaitStartedAt = at
+                } else {
+                    complete(found)
+                }
             }.onFailure {
-                // A stalled query from an earlier dial must not delay the fallback.
-                val fallback = if (hasCurrentQuery) null else available(at)
+                // A stalled query from an earlier dial must not delay the fallback, while an earlier query failing
+                // must not cancel a sibling query that is still running.
+                val fallback = if (hasCurrentQuery || (queries.isNotEmpty() && query.session < routeSession)) {
+                    null
+                } else {
+                    available(at)
+                }
                 if (fallback != null) {
                     complete(fallback)
                 } else if (queries.isEmpty()) {
@@ -166,11 +185,12 @@ class LocalNameDns internal constructor(
         }
 
         /**
-         * The best answer for a caller that can wait no longer. An earlier answer counts as fresh if it was fresh one
-         * DNS wait ago, because it can expire while the dial waits for its own query.
+         * The best answer for a caller that can wait no longer. An unused earlier answer remains eligible if it was
+         * fresh when the dial's wait began and did not age past a full DNS wait (for example across device sleep).
          */
-        fun available(at: Long) =
-            completed?.takeUnless { it.wasUsedBefore(routeSession) } ?: earlier?.takeIf { it.usableAfterWaiting(at) }
+        fun available(at: Long, waitStartedAt: Long = earlierWaitStartedAt) =
+            completed?.takeUnless { it.wasUsedBefore(routeSession) }
+                ?: earlier?.takeIf { it.usableAfterWaiting(at, waitStartedAt) }
 
         private fun hasUnusedEarlierAnswer(at: Long) = earlier?.let { !it.isUsed && !it.expired(at) } == true
 
@@ -191,10 +211,10 @@ class LocalNameDns internal constructor(
         }
 
         fun needsQuery(session: Long, at: Long): Boolean {
-            // Each route check drops used answers. The current dial accepted one that is still here, so share it.
-            completed?.let { return it.session < routeSession && !it.isUsed }
-            // Expiry removes the earlier answer's worker priority, but the pending query still needs a route check.
             val hasOnlyEarlierQueries = latest?.let { it.session < routeSession } == true
+            // Each route check drops used answers. The current dial accepted or already validated one, so share it.
+            completed?.let { return it.session < routeSession && !it.isUsed && hasOnlyEarlierQueries }
+            // Expiry removes the earlier answer's worker priority, but the pending query still needs a route check.
             return hasOnlyEarlierQueries && earlier?.isUsed == false || shouldRetry(session, at)
         }
 
@@ -204,6 +224,7 @@ class LocalNameDns internal constructor(
 
         fun expire(at: Long): Boolean {
             completed?.let { return it.expired(at) }
+            if (earlier?.usableAfterWaiting(at, earlierWaitStartedAt) == false) earlier = null
             queries.removeIf {
                 val expired = it.expired(at)
                 if (expired) it.cancel()
@@ -212,7 +233,7 @@ class LocalNameDns internal constructor(
             if (queries.isNotEmpty()) return false
             available(at)?.let {
                 complete(it)
-                return false
+                return it.expired(at)
             }
             answer.completeExceptionally(expirationFailure())
             capacityChanged.signalAll()
@@ -245,17 +266,18 @@ class LocalNameDns internal constructor(
 
     private fun lookup(hostname: String, session: Long): List<InetAddress> = try {
         // Waiting for a worker and waiting for DNS share the same caller timeout.
+        val waitStartedAt = now()
         val deadline = System.nanoTime() + timeoutNanos
-        val lookup = awaitLookup(hostname.lowercase(), hostname, session, deadline)
+        val lookup = awaitLookup(hostname.lowercase(), hostname, session, deadline, waitStartedAt)
         val answer = try {
             lookup.answer.get(deadline - System.nanoTime(), NANOSECONDS)
         } catch (timeout: TimeoutException) {
-            lock.withLock { lookup.available(now()) } ?: throw timeout
+            lock.withLock { lookup.available(now(), waitStartedAt) } ?: throw timeout
         }
         lock.withLock {
             if (answer.wasUsedBefore(routeSession)) throw CancellationException("DNS answer belonged to a previous route")
             // Cancelling a socket does not interrupt its DNS wait. A replaced dial must not use up the answer.
-            if (session >= routeSession) answer.use(now(), session)
+            if (session >= routeSession && answer.use(now(), session)) capacityChanged.signalAll()
             answer.addresses
         }
     } catch (failure: ExecutionException) {
@@ -265,34 +287,52 @@ class LocalNameDns internal constructor(
         throw lookupFailure(hostname, failure)
     }
 
-    private fun awaitLookup(key: String, hostname: String, session: Long, deadline: Long): Lookup = lock.withLock {
+    private fun awaitLookup(
+        key: String,
+        hostname: String,
+        session: Long,
+        deadline: Long,
+        waitStartedAt: Long,
+    ): Lookup = lock.withLock {
         // Keep the previous lookup as a fallback while this dial waits to submit its own query.
         var pending: Lookup? = null
         while (!closed) {
             if (session < routeSession) throw CancellationException("DNS dial was replaced")
             val at = now()
-            val fallback = pending?.completed?.takeIf { it.usableAfterWaiting(at) }
+            val fallback = pending?.completed?.takeIf { it.usableAfterWaiting(at, waitStartedAt) }
             if (deadline - System.nanoTime() <= 0) {
-                if (pending != null && (pending.completed == null || fallback != null)) return pending
+                if (pending != null && (!pending.answer.isDone || fallback != null)) return pending
                 throw TimeoutException("Waiting for DNS workers for $hostname")
             }
-            findOrStartLookup(key, hostname, session, at, fallback)?.let { return it }
+            findOrStartLookup(key, hostname, session, at, waitStartedAt, fallback)?.let { return it }
             pending = lookups[key] ?: pending
             capacityChanged.awaitNanos(deadline - System.nanoTime())
         }
         error("DNS resolver is closed")
     }
 
-    private fun Answer.usableAfterWaiting(at: Long) = !wasUsedBefore(routeSession) && !expired(at - timeoutNanos)
+    private fun Answer.usableAfterWaiting(at: Long, waitStartedAt: Long): Boolean {
+        if (wasUsedBefore(routeSession)) return false
+        if (isUsed) return !expired(at)
+        return !expired(waitStartedAt) && !expired(at - timeoutNanos)
+    }
 
     /** Returns null if the dial needs a query that cannot be sent yet. */
-    private fun findOrStartLookup(key: String, hostname: String, session: Long, at: Long, fallback: Answer?): Lookup? {
+    private fun findOrStartLookup(
+        key: String,
+        hostname: String,
+        session: Long,
+        at: Long,
+        waitStartedAt: Long,
+        fallback: Answer?,
+    ): Lookup? {
         lookups.values.removeIf { it.expire(at) }
         val existing = lookups[key]
         if (existing != null && !existing.needsQuery(session, at)) return existing
         // A completed lookup becomes a fallback, even if the cache entry expired while this dial waited.
-        val lookup = existing?.takeIf { it.completed == null } ?: Lookup(key, hostname, existing?.completed ?: fallback)
-        if (!lookup.query(session, at)) return null
+        val earlier = (existing?.completed ?: fallback)?.takeUnless { it.isUsed }
+        val lookup = existing?.takeIf { it.completed == null } ?: Lookup(key, hostname, earlier, waitStartedAt)
+        if (!lookup.query(session, at, waitStartedAt)) return null
         if (lookup === existing) return existing
         if (existing == null && lookups.size >= MAX_TRACKED_LOOKUPS) {
             lookups.entries.firstOrNull { it.value.answer.isDone }?.let { lookups.remove(it.key) }

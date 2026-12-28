@@ -214,15 +214,15 @@ class LocalNameDnsTest {
         }
 
         /** Starts a redial for a name that needs another query while no worker can be spared for it. */
-        fun redialWithoutASpareWorker(hostname: String): Future<List<InetAddress>> {
+        fun redialWithoutASpareWorker(hostname: String, dial: Dns = dns.session()): Future<List<InetAddress>> {
             now.set(SECONDS.toNanos(4))
-            val answer = callers.submit<List<InetAddress>> { dns.lookup(hostname) }
+            val answer = callers.submit<List<InetAddress>> { dial.lookup(hostname) }
             assertFailsWith<TimeoutException> { answer.get(100, MILLISECONDS) }
             assertEquals(1, calls(hostname))
             return answer
         }
 
-        fun vpnRedialWithCachedAnswerAndBothNameSlotsBusy(hostname: String): Future<List<InetAddress>> {
+        fun prepareVpnCachedAnswerWithBothNameSlotsBusy(hostname: String) {
             val absolute = "$hostname."
             dialStalledNames(0, hostname)
             stalls.getValue(hostname).countDown()
@@ -232,6 +232,10 @@ class LocalNameDnsTest {
 
             laterQueriesAnswer = true
             dns.routeMayHaveChanged()
+        }
+
+        fun vpnRedialWithCachedAnswerAndBothNameSlotsBusy(hostname: String): Future<List<InetAddress>> {
+            prepareVpnCachedAnswerWithBothNameSlotsBusy(hostname)
             return redialWithoutASpareWorker(hostname)
         }
 
@@ -439,21 +443,101 @@ class LocalNameDnsTest {
 
     @Test fun aCachedFallbackRemainsSharedUntilTheNextVpnRouteCheckDiscardsIt() {
         val hostname = "moving-mac.local"
-        StalledNames(hostname, "$hostname.", timeoutMs = 1_000).use { names ->
-            val first = names.vpnRedialWithCachedAnswerAndBothNameSlotsBusy(hostname)
-            // Stagger the waits so the first candidate can use the cached answer while the other still holds it.
-            assertFailsWith<TimeoutException> { first.get(200, MILLISECONDS) }
-            val waiting = names.redialWithoutASpareWorker(hostname)
+        StalledNames(hostname, "$hostname.", timeoutMs = 1_200).use { names ->
+            names.prepareVpnCachedAnswerWithBothNameSlotsBusy(hostname)
+            val dial = names.dns.session()
+            val first = names.redialWithoutASpareWorker(hostname, dial)
+            // Stagger the second candidate so the first accepts the fallback while the other still has time left.
+            assertFailsWith<TimeoutException> { first.get(400, MILLISECONDS) }
+            val waiting = names.redialWithoutASpareWorker(hostname, dial)
             assertEquals(listOf(oldAddress), first.get(2, SECONDS))
-            assertEquals(listOf(oldAddress), names.dns.lookup(hostname))
+            // Accepting the fallback wakes waiting candidates in the same dial immediately.
+            assertEquals(listOf(oldAddress), waiting.get(300, MILLISECONDS))
+            assertEquals(listOf(oldAddress), dial.lookup(hostname))
 
             names.dns.routeMayHaveChanged()
-            val failure = assertFailsWith<ExecutionException> { waiting.get(2, SECONDS) }
-            assertIs<CancellationException>(assertIs<UnknownHostException>(failure.cause).cause)
             val current = names.redialWithoutASpareWorker(hostname)
             names.stalls.getValue("$hostname.").countDown()
             assertEquals(listOf(address), current.get(2, SECONDS))
             assertEquals(2, names.calls(hostname))
+        }
+    }
+
+    @Test fun aVpnDialDoesNotResurrectAnAlreadyExpiredFallbackAfterAnEarlierQueryFails() {
+        val hostname = "moving-mac.local"
+        val now = AtomicLong()
+        val calls = AtomicInteger()
+        val first = CountDownLatch(1)
+        val firstFinished = CountDownLatch(1)
+        val secondStarted = CountDownLatch(1)
+        val second = CountDownLatch(1)
+        val otherNamesStarted = CountDownLatch(3)
+        val blocked = CountDownLatch(1)
+        val callers = Executors.newFixedThreadPool(5)
+        val workers = object : ThreadPoolExecutor(5, 5, 0, SECONDS, LinkedBlockingQueue()) {
+            override fun afterExecute(task: Runnable, failure: Throwable?) = firstFinished.countDown()
+        }
+        val resolver = { name: String ->
+            when {
+                name == "healthy-mac.local" -> listOf(address)
+                name != hostname -> {
+                    otherNamesStarted.countDown()
+                    blocked.awaitDespiteCancellation()
+                    listOf(address)
+                }
+                else -> when (calls.incrementAndGet()) {
+                    1 -> {
+                        first.await()
+                        listOf(oldAddress)
+                    }
+                    2 -> {
+                        secondStarted.countDown()
+                        second.await()
+                        throw UnknownHostException(name)
+                    }
+                    else -> throw UnknownHostException(name)
+                }
+            }
+        }
+        LocalNameDns(resolver, timeoutMs = 1_000, workers = workers, now = now::get).use { dns ->
+            fun expectTimeout(name: String) {
+                assertIs<TimeoutException>(assertFailsWith<UnknownHostException> { dns.lookup(name) }.cause)
+            }
+            try {
+                expectTimeout(hostname)
+                first.countDown()
+                assertTrue(firstFinished.await(2, SECONDS))
+
+                now.set(MILLISECONDS.toNanos(34_900))
+                dns.routeMayHaveChanged()
+                val replaced = callers.submit<List<InetAddress>> { dns.lookup(hostname) }
+                assertTrue(secondStarted.await(2, SECONDS))
+
+                val others = (1..3).map { number -> callers.submit { expectTimeout("stalled-mac-$number.local") } }
+                assertTrue(otherNamesStarted.await(2, SECONDS))
+
+                // The earlier answer expired before this dial started, and 4 workers are busy.
+                now.set(MILLISECONDS.toNanos(35_100))
+                dns.routeMayHaveChanged()
+                val current = callers.submit<List<InetAddress>> { dns.lookup(hostname) }
+                assertFailsWith<TimeoutException> { current.get(150, MILLISECONDS) }
+                // The expired answer must not bypass the reserved worker, even when the pending query is recent.
+                assertEquals(listOf(address), dns.lookup("healthy-mac.local"))
+                assertEquals(2, calls.get())
+
+                // When the previous route's query fails, the waiting dial sends its own without reusing oldAddress.
+                second.countDown()
+                val failure = assertFailsWith<ExecutionException> { current.get(2, SECONDS) }
+                assertEquals(hostname, assertIs<UnknownHostException>(assertIs<UnknownHostException>(failure.cause).cause).message)
+                assertEquals(3, calls.get())
+                assertEquals(listOf(oldAddress), replaced.get(2, SECONDS))
+                others.forEach { it.get(2, SECONDS) }
+            } finally {
+                first.countDown()
+                second.countDown()
+                blocked.countDown()
+                callers.shutdownNow()
+            }
         }
     }
 
@@ -539,7 +623,10 @@ class LocalNameDnsTest {
     }
 
     /** Two queries for one name. The first was sent before the VPN changed route, the second by the current dial. */
-    private inner class RouteChange(second: () -> List<InetAddress>) : AutoCloseable {
+    private inner class RouteChange(
+        timeoutMs: Long = 500,
+        second: (Int) -> List<InetAddress>,
+    ) : AutoCloseable {
         val calls = AtomicInteger()
         val earlier = CountDownLatch(1)
         val laterStarted = CountDownLatch(1)
@@ -550,15 +637,16 @@ class LocalNameDnsTest {
             override fun afterExecute(task: Runnable, failure: Throwable?) = earlierFinished.countDown()
         }
         private val resolver = { _: String ->
-            if (calls.incrementAndGet() == 1) {
+            val call = calls.incrementAndGet()
+            if (call == 1) {
                 earlier.await()
                 listOf(oldAddress)
             } else {
                 laterStarted.countDown()
-                second()
+                second(call)
             }
         }
-        val dns = LocalNameDns(resolver, timeoutMs = 500, workers = workers, now = now::get)
+        val dns = LocalNameDns(resolver, timeoutMs = timeoutMs, workers = workers, now = now::get)
 
         init {
             assertFailsWith<UnknownHostException> { dns.lookup("moving-mac.local") }
@@ -629,8 +717,8 @@ class LocalNameDnsTest {
     @Test fun aVpnDialSendsItsOwnQueryWhenARecentQueryIsPendingBesideAnUnusedAnswer() {
         val caller = Executors.newSingleThreadExecutor()
         lateinit var route: RouteChange
-        route = RouteChange {
-            if (route.calls.get() == 2) route.later.await()
+        route = RouteChange { call ->
+            if (call == 2) route.later.await()
             listOf(address)
         }
         route.use {
@@ -650,8 +738,8 @@ class LocalNameDnsTest {
     @Test fun aVpnDialStillValidatesWhenTheEarlierAnswerExpiresBesideARecentQuery() {
         val caller = Executors.newSingleThreadExecutor()
         lateinit var route: RouteChange
-        route = RouteChange {
-            if (route.calls.get() == 2) {
+        route = RouteChange { call ->
+            if (call == 2) {
                 route.later.await()
                 listOf(oldAddress)
             } else {
@@ -668,10 +756,169 @@ class LocalNameDnsTest {
                 // The answer is now expired, but the previous route's query is younger than the retry threshold.
                 route.now.addAndGet(MILLISECONDS.toNanos(200))
                 assertEquals(listOf(address), route.dial())
-                replaced.get(2, SECONDS)
+                assertEquals(listOf(address), replaced.get(2, SECONDS))
                 assertEquals(3, route.calls.get())
             } finally {
                 caller.shutdownNow()
+            }
+        }
+    }
+
+    @Test fun aVpnDialDoesNotFallBackToAnAlreadyExpiredAnswerWhenValidationFails() {
+        val callers = Executors.newFixedThreadPool(2)
+        val validationFailed = CountDownLatch(1)
+        val earlierCancelled = CountDownLatch(1)
+        lateinit var route: RouteChange
+        route = RouteChange { call ->
+            if (call == 2) {
+                try {
+                    route.later.await()
+                } catch (failure: InterruptedException) {
+                    earlierCancelled.countDown()
+                    throw failure
+                }
+                listOf(address)
+            } else {
+                validationFailed.countDown()
+                throw UnknownHostException("moving-mac.local")
+            }
+        }
+        route.use {
+            try {
+                route.answerEarlierQuery()
+                route.now.addAndGet(MILLISECONDS.toNanos(34_900))
+                val replaced = callers.submit<List<InetAddress>> { route.dial() }
+                assertTrue(route.laterStarted.await(2, SECONDS))
+
+                // The earlier answer expired before this dial started. A quick validation failure must neither
+                // return the expired answer nor cancel the pending query from the previous route.
+                route.now.addAndGet(MILLISECONDS.toNanos(200))
+                val current = callers.submit<List<InetAddress>> { route.dial() }
+                assertTrue(validationFailed.await(2, SECONDS))
+                assertFailsWith<TimeoutException> { current.get(100, MILLISECONDS) }
+                assertEquals(1, earlierCancelled.count)
+                route.later.countDown()
+                assertEquals(listOf(address), current.get(2, SECONDS))
+                assertEquals(listOf(address), replaced.get(2, SECONDS))
+                assertEquals(3, route.calls.get())
+            } finally {
+                callers.shutdownNow()
+            }
+        }
+    }
+
+    @Test fun anExpiredEarlierAnswerDoesNotForceExtraQueriesOnLaterRouteChecks() {
+        val callers = Executors.newFixedThreadPool(3)
+        val secondFailed = CountDownLatch(1)
+        val thirdStarted = CountDownLatch(1)
+        val third = CountDownLatch(1)
+        lateinit var route: RouteChange
+        route = RouteChange { call ->
+            when (call) {
+                2 -> {
+                    route.later.await()
+                    secondFailed.countDown()
+                    throw UnknownHostException("moving-mac.local")
+                }
+                3 -> {
+                    thirdStarted.countDown()
+                    third.await()
+                    listOf(address)
+                }
+                else -> listOf(oldAddress)
+            }
+        }
+        route.use {
+            try {
+                route.answerEarlierQuery()
+                route.now.addAndGet(MILLISECONDS.toNanos(34_900))
+                val first = callers.submit<List<InetAddress>> { route.dial() }
+                assertTrue(route.laterStarted.await(2, SECONDS))
+
+                // Dial 2 validates after the earlier answer expired, clearing it as a fallback.
+                route.now.addAndGet(MILLISECONDS.toNanos(200))
+                val second = callers.submit<List<InetAddress>> { route.dial() }
+                assertTrue(thirdStarted.await(2, SECONDS))
+                route.later.countDown()
+                assertTrue(secondFailed.await(2, SECONDS))
+
+                // A later route check while Dial 2's query is still recent joins it without starting a fourth query.
+                route.now.addAndGet(MILLISECONDS.toNanos(100))
+                val thirdDial = callers.submit<List<InetAddress>> { route.dial() }
+                assertFailsWith<TimeoutException> { thirdDial.get(50, MILLISECONDS) }
+                third.countDown()
+                assertEquals(listOf(address), thirdDial.get(2, SECONDS))
+                assertEquals(listOf(address), second.get(2, SECONDS))
+                assertEquals(listOf(address), first.get(2, SECONDS))
+                assertEquals(3, route.calls.get())
+            } finally {
+                third.countDown()
+                callers.shutdownNow()
+            }
+        }
+    }
+
+    @Test fun aUsedFallbackDoesNotOutliveTheUsedLookupLifetime() {
+        val caller = Executors.newSingleThreadExecutor()
+        lateinit var route: RouteChange
+        route = RouteChange {
+            route.later.await()
+            throw UnknownHostException("moving-mac.local")
+        }
+        route.use {
+            try {
+                route.answerEarlierQuery()
+                route.dns.routeMayHaveChanged()
+                val dial = route.dns.session()
+                // The first candidate times out and marks the earlier answer used while the query still runs.
+                assertEquals(listOf(oldAddress), dial.lookup("moving-mac.local"))
+
+                // Past usedLookupLifetime (2s), but still within usedLookupLifetime + timeoutMs (2.5s).
+                route.now.addAndGet(MILLISECONDS.toNanos(2_200))
+                val second = caller.submit<List<InetAddress>> { dial.lookup("moving-mac.local") }
+                assertFailsWith<TimeoutException> { second.get(50, MILLISECONDS) }
+                route.later.countDown()
+                val failure = assertFailsWith<ExecutionException> { second.get(2, SECONDS) }
+                assertEquals(
+                    "moving-mac.local",
+                    assertIs<UnknownHostException>(assertIs<UnknownHostException>(failure.cause).cause).message,
+                )
+                assertEquals(2, route.calls.get())
+            } finally {
+                caller.shutdownNow()
+            }
+        }
+    }
+
+    @Test fun aRetiredUsedFallbackIsNotReturnedToACallerStillHoldingTheLookup() {
+        val callers = Executors.newFixedThreadPool(2)
+        lateinit var route: RouteChange
+        route = RouteChange(timeoutMs = 1_000) {
+            route.later.await()
+            throw UnknownHostException("moving-mac.local")
+        }
+        route.use {
+            try {
+                route.answerEarlierQuery()
+                route.dns.routeMayHaveChanged()
+                val dial = route.dns.session()
+                val first = callers.submit<List<InetAddress>> { dial.lookup("moving-mac.local") }
+                assertTrue(route.laterStarted.await(2, SECONDS))
+                // Stagger the second candidate so both hold the pending lookup when the first times out.
+                assertFailsWith<TimeoutException> { first.get(500, MILLISECONDS) }
+                val held = callers.submit<List<InetAddress>> { dial.lookup("moving-mac.local") }
+
+                assertEquals(listOf(oldAddress), first.get(2, SECONDS))
+                // The next route check retires the used fallback while the second candidate still holds the lookup.
+                route.dns.routeMayHaveChanged()
+                route.later.countDown()
+                val failure = assertFailsWith<ExecutionException> { held.get(2, SECONDS) }
+                assertEquals(
+                    "moving-mac.local",
+                    assertIs<UnknownHostException>(assertIs<UnknownHostException>(failure.cause).cause).message,
+                )
+            } finally {
+                callers.shutdownNow()
             }
         }
     }
@@ -731,8 +978,8 @@ class LocalNameDnsTest {
 
     @Test fun candidatesInOneVpnDialShareTheEarlierAnswerThatItAccepted() {
         lateinit var route: RouteChange
-        route = RouteChange {
-            if (route.calls.get() == 2) throw UnknownHostException("moving-mac.local")
+        route = RouteChange { call ->
+            if (call == 2) throw UnknownHostException("moving-mac.local")
             route.later.await()
             listOf(address)
         }
@@ -750,8 +997,8 @@ class LocalNameDnsTest {
         val caller = Executors.newSingleThreadExecutor()
         val stalledCancelled = CountDownLatch(1)
         lateinit var route: RouteChange
-        route = RouteChange {
-            if (route.calls.get() > 2) throw UnknownHostException("moving-mac.local")
+        route = RouteChange { call ->
+            if (call > 2) throw UnknownHostException("moving-mac.local")
             try {
                 route.later.await()
             } catch (failure: InterruptedException) {
