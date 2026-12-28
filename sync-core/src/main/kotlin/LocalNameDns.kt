@@ -18,6 +18,8 @@ import kotlin.concurrent.withLock
 
 private const val MAX_TRACKED_LOOKUPS = 32
 private const val MAX_QUERIES_PER_NAME = 2
+// Two stalled names can each have a backup and still leave a worker for a third.
+private const val WORKERS = 2 * MAX_QUERIES_PER_NAME + 1
 private val runningLookupLifetime = SECONDS.toNanos(45)
 // Keep an unused result through the repository's maximum 30 second retry delay.
 private val completedLookupLifetime = SECONDS.toNanos(35)
@@ -25,8 +27,8 @@ private val completedLookupLifetime = SECONDS.toNanos(35)
 private val usedLookupLifetime = SECONDS.toNanos(2)
 
 // A retired network's native lookups can outlive cancellation. Give each network its own bounded pool.
-private fun localLookupWorkers() = ThreadPoolExecutor(4, 4, 30, SECONDS, ArrayBlockingQueue(16)) { runnable ->
-    Thread(runnable, "Todos local DNS").apply { isDaemon = true }
+private fun localLookupWorkers() = ThreadPoolExecutor(WORKERS, WORKERS, 30, SECONDS, ArrayBlockingQueue(16)) { task ->
+    Thread(task, "Todos local DNS").apply { isDaemon = true }
 }.apply { allowCoreThreadTimeOut(true) }
 
 private fun lookupFailure(hostname: String, cause: Throwable) =
@@ -111,8 +113,11 @@ class LocalNameDns internal constructor(
             private set
 
         fun query(session: Long, at: Long): Boolean {
-            if (queries.isNotEmpty() && outstanding.size >= backupSubmissionLimit) return false
-            if (outstanding.count { it.lookup.workerKey == workerKey } >= MAX_QUERIES_PER_NAME) return false
+            val sameName = outstanding.count { it.lookup.workerKey == workerKey }
+            if (sameName >= MAX_QUERIES_PER_NAME) return false
+            // A query that checks an answer from an earlier route is the dial's own, not a backup.
+            val isBackup = sameName > 0 && earlier == null
+            if (isBackup && outstanding.size >= backupSubmissionLimit) return false
             val query = Query(this, session, at)
             try {
                 workers.execute(query)
@@ -150,6 +155,7 @@ class LocalNameDns internal constructor(
             earlier = null
             answer.complete(found)
             cancelQueries()
+            capacityChanged.signalAll()
         }
 
         /**
@@ -200,6 +206,7 @@ class LocalNameDns internal constructor(
                 return false
             }
             answer.completeExceptionally(expirationFailure())
+            capacityChanged.signalAll()
             return true
         }
 
@@ -207,6 +214,7 @@ class LocalNameDns internal constructor(
     }
 
     private val lock = ReentrantLock()
+    // Signaled when a query leaves the queue or a worker, and when a lookup settles.
     private val capacityChanged = lock.newCondition()
     private val lookups = linkedMapOf<String, Lookup>()
     private val outstanding = mutableSetOf<Query>()
@@ -247,14 +255,21 @@ class LocalNameDns internal constructor(
     }
 
     private fun awaitLookup(key: String, hostname: String, session: Long, deadline: Long): Lookup = lock.withLock {
+        // A pending lookup that still needs a query from this dial. It may answer before a worker is free.
+        var pending: Lookup? = null
         while (!closed) {
-            if (deadline - System.nanoTime() <= 0) throw TimeoutException("Waiting for DNS workers for $hostname")
+            if (deadline - System.nanoTime() <= 0) {
+                return pending ?: throw TimeoutException("Waiting for DNS workers for $hostname")
+            }
             findOrStartLookup(key, hostname, session)?.let { return it }
+            pending = lookups[key]
+            if (pending?.answer?.isDone == true) return pending
             capacityChanged.awaitNanos(deadline - System.nanoTime())
         }
         error("DNS resolver is closed")
     }
 
+    /** Returns null if the dial needs a query that cannot be sent yet. */
     private fun findOrStartLookup(key: String, hostname: String, session: Long): Lookup? {
         val at = now()
         lookups.values.removeIf { it.expire(at) }
@@ -262,7 +277,8 @@ class LocalNameDns internal constructor(
         if (existing != null && !existing.needsQuery(session, at)) return existing
         // A completed lookup cannot take another query. Its answer becomes the new lookup's fallback.
         val lookup = existing?.takeIf { it.completed == null } ?: Lookup(key, hostname, existing?.completed)
-        if (!lookup.query(session, at) || lookup === existing) return existing
+        if (!lookup.query(session, at)) return null
+        if (lookup === existing) return existing
         if (existing == null && lookups.size >= MAX_TRACKED_LOOKUPS) {
             lookups.entries.firstOrNull { it.value.answer.isDone }?.let { lookups.remove(it.key) }
         }

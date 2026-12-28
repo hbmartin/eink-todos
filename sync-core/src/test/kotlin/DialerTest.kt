@@ -220,7 +220,7 @@ class DialerTest {
     @Test fun newNetworkResolvesWhileAllPreviousWorkersAreBlocked() {
         server().use { mac ->
             mac.enqueue(syncUpgrade())
-            val names = (1..4).map { endpoint("moving-mac-$it.local:${mac.port}") }
+            val names = (1..5).map { endpoint("moving-mac-$it.local:${mac.port}") }
             val started = CountDownLatch(names.size)
             val release = CountDownLatch(1)
             val oldDns = LocalNameDns {

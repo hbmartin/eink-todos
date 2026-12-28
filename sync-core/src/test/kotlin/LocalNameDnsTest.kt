@@ -4,8 +4,10 @@ import okhttp3.Dns
 import java.net.InetAddress
 import java.net.UnknownHostException
 import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.Future
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit.HOURS
@@ -34,9 +36,9 @@ class LocalNameDnsTest {
         }
     }
 
-    @Test fun aFifthLookupWaitsForAWorker() {
-        val callers = Executors.newFixedThreadPool(5)
-        val started = CountDownLatch(4)
+    @Test fun aSixthLookupWaitsForAWorker() {
+        val callers = Executors.newFixedThreadPool(6)
+        val started = CountDownLatch(5)
         val release = CountDownLatch(1)
         val resolver = object : Dns {
             override fun lookup(hostname: String): List<InetAddress> {
@@ -47,7 +49,7 @@ class LocalNameDnsTest {
         }
         val dns = LocalNameDns(resolver::lookup, timeoutMs = 5_000)
         try {
-            val active = (1..4).map { callers.submit<List<InetAddress>> { dns.lookup("mac-$it.local") } }
+            val active = (1..5).map { callers.submit<List<InetAddress>> { dns.lookup("mac-$it.local") } }
             assertTrue(started.await(2, SECONDS))
             val queued = callers.submit<List<InetAddress>> { dns.lookup("another-mac.local") }
             assertFailsWith<TimeoutException> { queued.get(250, MILLISECONDS) }
@@ -175,39 +177,142 @@ class LocalNameDnsTest {
         }
     }
 
-    @Test fun backupsForStalledNamesLeaveAWorkerForAnotherName() {
-        val stalledNames = listOf("stuck-mac.local", "stuck-vpn.local")
+    /** Names in [stalled] block in native DNS, even after cancellation, until their latch opens. */
+    private inner class StalledNames(vararg stalled: String, timeoutMs: Long = 250) : AutoCloseable {
         val now = AtomicLong()
-        val started = CountDownLatch(3)
-        val release = CountDownLatch(1)
-        val resolver = { hostname: String ->
-            if (hostname in stalledNames) {
-                started.countDown()
-                release.awaitDespiteCancellation()
-            }
-            listOf(address)
+        val stalls = stalled.associateWith { CountDownLatch(1) }
+        private val calls = ConcurrentHashMap<String, AtomicInteger>()
+        private val callers = Executors.newCachedThreadPool()
+        val dns = LocalNameDns(::resolve, timeoutMs = timeoutMs, now = now::get)
+
+        /** Set this to answer queries for a stalled name after its first one. */
+        @Volatile var laterQueriesAnswer = false
+
+        private fun resolve(hostname: String): List<InetAddress> {
+            val call = calls.computeIfAbsent(hostname) { AtomicInteger() }.incrementAndGet()
+            if (call > 1 && laterQueriesAnswer) return listOf(address)
+            val stall = stalls[hostname] ?: return listOf(address)
+            stall.awaitDespiteCancellation()
+            return listOf(oldAddress)
         }
-        LocalNameDns(resolver, timeoutMs = 250, now = now::get).use { dns ->
-            try {
-                val first = dns.session()
-                stalledNames.forEach { hostname ->
-                    val failure = assertFailsWith<UnknownHostException> { first.lookup(hostname) }
-                    assertIs<TimeoutException>(failure.cause)
-                }
 
-                now.set(SECONDS.toNanos(4))
-                val redial = dns.session()
-                stalledNames.forEach { hostname ->
-                    val failure = assertFailsWith<UnknownHostException> { redial.lookup(hostname) }
-                    assertIs<TimeoutException>(failure.cause)
-                }
+        fun calls(hostname: String) = calls[hostname]?.get() ?: 0
 
-                // Two originals and one backup are still running when the third name resolves.
-                assertTrue(started.await(2, SECONDS))
-                assertEquals(listOf(address), redial.lookup("healthy-mac.local"))
-            } finally {
-                release.countDown()
+        fun assertTimesOut(dial: Dns, hostname: String) {
+            val failure = assertFailsWith<UnknownHostException> { dial.lookup(hostname) }
+            assertIs<TimeoutException>(failure.cause)
+        }
+
+        /** Looks up stalled names at once, as one dial does with its candidates. */
+        fun dialStalledNames(atSeconds: Long, vararg hostnames: String = stalls.keys.toTypedArray()): Dns {
+            now.set(SECONDS.toNanos(atSeconds))
+            val dial = dns.session()
+            hostnames.map { callers.submit { assertTimesOut(dial, it) } }.forEach { it.get(5, SECONDS) }
+            return dial
+        }
+
+        /** Starts a redial for a name that needs another query while no worker can be spared for it. */
+        fun redialWithoutASpareWorker(hostname: String): Future<List<InetAddress>> {
+            now.set(SECONDS.toNanos(4))
+            val answer = callers.submit<List<InetAddress>> { dns.lookup(hostname) }
+            assertFailsWith<TimeoutException> { answer.get(100, MILLISECONDS) }
+            assertEquals(1, calls(hostname))
+            return answer
+        }
+
+        override fun close() {
+            stalls.values.forEach { it.countDown() }
+            dns.close()
+            callers.shutdownNow()
+        }
+    }
+
+    @Test fun backupsForTwoStalledNamesLeaveAWorkerForAnotherNameEvenAfterExpiration() {
+        StalledNames("stuck-mac.local", "stuck-vpn.local").use { names ->
+            listOf(0L, 4L, 50L, 54L).forEach { seconds ->
+                val dial = names.dialStalledNames(seconds)
+                assertEquals(listOf(address), dial.lookup("healthy-mac-$seconds.local"))
             }
+            names.stalls.keys.forEach { assertEquals(2, names.calls(it)) }
+        }
+    }
+
+    @Test fun cancelledQueriesForThreeStalledNamesLeaveAWorkerForAnotherName() {
+        StalledNames("stuck-mac.local", "stuck-vpn.local", "stuck-old-mac.local").use { names ->
+            listOf(0L, 4L, 50L, 54L).forEach { seconds ->
+                val dial = names.dialStalledNames(seconds)
+                assertEquals(listOf(address), dial.lookup("healthy-mac-$seconds.local"))
+            }
+        }
+    }
+
+    @Test fun anotherSpellingOfAStalledNameLeavesAWorkerForAnotherName() {
+        StalledNames("stuck-mac.local", "stuck-vpn.local", "stuck-old-mac.local", "stuck-mac.local.").use { names ->
+            val dial = names.dns.session()
+            names.stalls.keys.take(3).forEach { names.assertTimesOut(dial, it) }
+            names.now.set(SECONDS.toNanos(4))
+            val redial = names.dns.session()
+            listOf("stuck-vpn.local", "stuck-mac.local.").forEach { names.assertTimesOut(redial, it) }
+            assertEquals(listOf(address), redial.lookup("healthy-mac.local"))
+        }
+    }
+
+    @Test fun aStalledPreferredNameLeavesABackupForTheNextName() {
+        StalledNames("gone-mac.local", "slow-mac.local").use { names ->
+            names.dialStalledNames(atSeconds = 0)
+            names.now.set(SECONDS.toNanos(4))
+            val redial = names.dns.session()
+            names.assertTimesOut(redial, "gone-mac.local")
+            names.laterQueriesAnswer = true
+            assertEquals(listOf(address), redial.lookup("slow-mac.local"))
+        }
+    }
+
+    @Test fun aRedialSendsItsBackupWhenAWorkerBecomesFreeDuringItsDnsWait() {
+        StalledNames("mac-1.local", "mac-2.local", "mac-3.local", "slow-mac.local", timeoutMs = 1_000).use { names ->
+            names.dialStalledNames(atSeconds = 0)
+            names.laterQueriesAnswer = true
+            val answer = names.redialWithoutASpareWorker("slow-mac.local")
+            names.stalls.getValue("mac-1.local").countDown()
+            assertEquals(listOf(address), answer.get(2, SECONDS))
+            assertEquals(2, names.calls("slow-mac.local"))
+        }
+    }
+
+    @Test fun aRedialWithoutABackupUsesTheEarlierQueryAsSoonAsItAnswers() {
+        StalledNames("mac-1.local", "mac-2.local", "mac-3.local", "slow-mac.local", timeoutMs = 1_000).use { names ->
+            names.dialStalledNames(atSeconds = 0)
+            val answer = names.redialWithoutASpareWorker("slow-mac.local")
+            names.stalls.getValue("slow-mac.local").countDown()
+            assertEquals(listOf(oldAddress), answer.get(500, MILLISECONDS))
+            assertEquals(1, names.calls("slow-mac.local"))
+        }
+    }
+
+    @Test fun aVpnDialSendsItsOwnQueriesForTwoNamesPendingFromAnEarlierRoute() {
+        StalledNames("gone-mac.local", "moving-mac.local").use { names ->
+            names.dialStalledNames(atSeconds = 0)
+            names.now.set(SECONDS.toNanos(4))
+            names.dns.routeMayHaveChanged()
+            val dial = names.dns.session()
+            names.assertTimesOut(dial, "gone-mac.local")
+            names.laterQueriesAnswer = true
+            assertEquals(listOf(address), dial.lookup("moving-mac.local"))
+        }
+    }
+
+    @Test fun aVpnDialWithoutASpareWorkerStillPrefersItsOwnQueryToAnAnswerFromAnEarlierRoute() {
+        val others = arrayOf("mac-1.local", "mac-2.local", "mac-3.local")
+        StalledNames("moving-mac.local", "moving-mac.local.", *others, timeoutMs = 1_000).use { names ->
+            names.dialStalledNames(0, "moving-mac.local", "moving-mac.local.")
+            names.dialStalledNames(0, *others)
+            names.laterQueriesAnswer = true
+            names.dns.routeMayHaveChanged()
+            val answer = names.redialWithoutASpareWorker("moving-mac.local")
+            // The other spelling still runs, and a backup would take the last worker. This query is not a backup.
+            names.stalls.getValue("moving-mac.local").countDown()
+            assertEquals(listOf(address), answer.get(2, SECONDS))
+            assertEquals(2, names.calls("moving-mac.local"))
         }
     }
 
