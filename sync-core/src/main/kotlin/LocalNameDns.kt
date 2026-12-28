@@ -4,6 +4,7 @@ import okhttp3.Dns
 import java.net.InetAddress
 import java.net.UnknownHostException
 import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.CancellationException
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.FutureTask
@@ -45,11 +46,17 @@ internal class PermissionSafeDns(private val resolver: Dns) : Dns {
 
 private class Answer(val addresses: List<InetAddress>, val session: Long, private val completedAt: Long) {
     private var usedAt: Long? = null
+    private var usedBySession: Long? = null
     val isUsed get() = usedAt != null
 
-    fun use(at: Long) {
-        if (usedAt == null) usedAt = at
+    fun use(at: Long, session: Long) {
+        if (!isUsed) {
+            usedAt = at
+            usedBySession = session
+        }
     }
+
+    fun wasUsedBefore(routeSession: Long) = usedBySession?.let { it < routeSession } == true
 
     fun expired(at: Long): Boolean {
         usedAt?.let { return at - it >= usedLookupLifetime }
@@ -163,14 +170,14 @@ class LocalNameDns internal constructor(
          * DNS wait ago, because it can expire while the dial waits for its own query.
          */
         fun available(at: Long) =
-            completed ?: earlier?.takeIf { it.usableAfterWaiting(at) }
+            completed?.takeUnless { it.wasUsedBefore(routeSession) } ?: earlier?.takeIf { it.usableAfterWaiting(at) }
 
         private fun hasUnusedEarlierAnswer(at: Long) = earlier?.let { !it.isUsed && !it.expired(at) } == true
 
         /** Returns true if this lookup has nothing left to offer. */
         fun discardUsed(): Boolean {
-            if (earlier?.isUsed == true) earlier = null
-            return completed?.isUsed == true
+            if (earlier?.wasUsedBefore(routeSession) == true) earlier = null
+            return completed?.wasUsedBefore(routeSession) == true
         }
 
         fun cancel() {
@@ -186,9 +193,9 @@ class LocalNameDns internal constructor(
         fun needsQuery(session: Long, at: Long): Boolean {
             // Each route check drops used answers. The current dial accepted one that is still here, so share it.
             completed?.let { return it.session < routeSession && !it.isUsed }
-            // An unused earlier answer may come from another route even if the pending query is recent.
+            // Expiry removes the earlier answer's worker priority, but the pending query still needs a route check.
             val hasOnlyEarlierQueries = latest?.let { it.session < routeSession } == true
-            return hasOnlyEarlierQueries && hasUnusedEarlierAnswer(at) || shouldRetry(session, at)
+            return hasOnlyEarlierQueries && earlier?.isUsed == false || shouldRetry(session, at)
         }
 
         private fun shouldRetry(session: Long, at: Long) = latest?.let {
@@ -246,10 +253,11 @@ class LocalNameDns internal constructor(
             lock.withLock { lookup.available(now()) } ?: throw timeout
         }
         lock.withLock {
+            if (answer.wasUsedBefore(routeSession)) throw CancellationException("DNS answer belonged to a previous route")
             // Cancelling a socket does not interrupt its DNS wait. A replaced dial must not use up the answer.
-            if (session >= routeSession) answer.use(now())
+            if (session >= routeSession) answer.use(now(), session)
+            answer.addresses
         }
-        answer.addresses
     } catch (failure: ExecutionException) {
         throw lookupFailure(hostname, failure.cause ?: failure)
     } catch (failure: Exception) {
@@ -261,6 +269,7 @@ class LocalNameDns internal constructor(
         // Keep the previous lookup as a fallback while this dial waits to submit its own query.
         var pending: Lookup? = null
         while (!closed) {
+            if (session < routeSession) throw CancellationException("DNS dial was replaced")
             val at = now()
             val fallback = pending?.completed?.takeIf { it.usableAfterWaiting(at) }
             if (deadline - System.nanoTime() <= 0) {
@@ -274,7 +283,7 @@ class LocalNameDns internal constructor(
         error("DNS resolver is closed")
     }
 
-    private fun Answer.usableAfterWaiting(at: Long) = !expired(at - timeoutNanos)
+    private fun Answer.usableAfterWaiting(at: Long) = !wasUsedBefore(routeSession) && !expired(at - timeoutNanos)
 
     /** Returns null if the dial needs a query that cannot be sent yet. */
     private fun findOrStartLookup(key: String, hostname: String, session: Long, at: Long, fallback: Answer?): Lookup? {
@@ -302,6 +311,7 @@ class LocalNameDns internal constructor(
         lock.withLock {
             routeSession = nextSession
             lookups.values.removeIf { it.discardUsed() }
+            capacityChanged.signalAll()
         }
     }
 

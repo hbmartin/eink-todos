@@ -4,6 +4,7 @@ import okhttp3.Dns
 import java.net.InetAddress
 import java.net.UnknownHostException
 import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.CancellationException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutionException
@@ -418,6 +419,44 @@ class LocalNameDnsTest {
         }
     }
 
+    @Test fun aReplacedVpnDialStopsWaitingBeforeItCanTakeTheBackupSlot() {
+        val hostname = "slow-mac.local"
+        StalledNames(hostname, "mac-1.local", "mac-2.local", "mac-3.local", timeoutMs = 1_000).use { names ->
+            names.dialStalledNames(atSeconds = 0)
+            names.dns.routeMayHaveChanged()
+            val replaced = names.redialWithoutASpareWorker(hostname)
+
+            names.dns.routeMayHaveChanged()
+            val failure = assertFailsWith<ExecutionException> { replaced.get(300, MILLISECONDS) }
+            assertIs<CancellationException>(assertIs<UnknownHostException>(failure.cause).cause)
+            val current = names.redialWithoutASpareWorker(hostname)
+            names.laterQueriesAnswer = true
+            names.stalls.getValue("mac-1.local").countDown()
+            assertEquals(listOf(address), current.get(2, SECONDS))
+            assertEquals(2, names.calls(hostname))
+        }
+    }
+
+    @Test fun aCachedFallbackRemainsSharedUntilTheNextVpnRouteCheckDiscardsIt() {
+        val hostname = "moving-mac.local"
+        StalledNames(hostname, "$hostname.", timeoutMs = 1_000).use { names ->
+            val first = names.vpnRedialWithCachedAnswerAndBothNameSlotsBusy(hostname)
+            // Stagger the waits so the first candidate can use the cached answer while the other still holds it.
+            assertFailsWith<TimeoutException> { first.get(200, MILLISECONDS) }
+            val waiting = names.redialWithoutASpareWorker(hostname)
+            assertEquals(listOf(oldAddress), first.get(2, SECONDS))
+            assertEquals(listOf(oldAddress), names.dns.lookup(hostname))
+
+            names.dns.routeMayHaveChanged()
+            val failure = assertFailsWith<ExecutionException> { waiting.get(2, SECONDS) }
+            assertIs<CancellationException>(assertIs<UnknownHostException>(failure.cause).cause)
+            val current = names.redialWithoutASpareWorker(hostname)
+            names.stalls.getValue("$hostname.").countDown()
+            assertEquals(listOf(address), current.get(2, SECONDS))
+            assertEquals(2, names.calls(hostname))
+        }
+    }
+
     @Test fun aDialWaitsForOneOfTwoCancelledNativeQueriesToReturn() {
         val now = AtomicLong()
         val calls = AtomicInteger()
@@ -601,6 +640,35 @@ class LocalNameDnsTest {
                 assertTrue(route.laterStarted.await(2, SECONDS))
                 route.answerEarlierQuery()
                 assertEquals(listOf(address), route.dial())
+                assertEquals(3, route.calls.get())
+            } finally {
+                caller.shutdownNow()
+            }
+        }
+    }
+
+    @Test fun aVpnDialStillValidatesWhenTheEarlierAnswerExpiresBesideARecentQuery() {
+        val caller = Executors.newSingleThreadExecutor()
+        lateinit var route: RouteChange
+        route = RouteChange {
+            if (route.calls.get() == 2) {
+                route.later.await()
+                listOf(oldAddress)
+            } else {
+                listOf(address)
+            }
+        }
+        route.use {
+            try {
+                route.answerEarlierQuery()
+                route.now.addAndGet(MILLISECONDS.toNanos(34_900))
+                val replaced = caller.submit<List<InetAddress>> { route.dial() }
+                assertTrue(route.laterStarted.await(2, SECONDS))
+
+                // The answer is now expired, but the previous route's query is younger than the retry threshold.
+                route.now.addAndGet(MILLISECONDS.toNanos(200))
+                assertEquals(listOf(address), route.dial())
+                replaced.get(2, SECONDS)
                 assertEquals(3, route.calls.get())
             } finally {
                 caller.shutdownNow()
