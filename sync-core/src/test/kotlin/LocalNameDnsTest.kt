@@ -143,6 +143,72 @@ class LocalNameDnsTest {
         }
     }
 
+    @Test fun anAnswerThatReachesItsReuseLimitDuringALookupDoesNotFailTheDial() {
+        // Every clock reading advances time, so each offset puts the reuse limit between a different pair of readings.
+        for (nanosBeforeLimit in 0L..8L) {
+            val calls = AtomicInteger()
+            val ticking = AtomicBoolean()
+            val time = AtomicLong()
+            val resolver = { _: String ->
+                calls.incrementAndGet()
+                listOf(address)
+            }
+            val now = { if (ticking.get()) time.getAndIncrement() else time.get() }
+            LocalNameDns(resolver, timeoutMs = 3_000, now = now).use { dns ->
+                assertEquals(listOf(address), dns.lookup("mac.local"))
+                time.set(SECONDS.toNanos(2) - nanosBeforeLimit)
+                ticking.set(true)
+                assertEquals(listOf(address), dns.lookup("mac.local"), "$nanosBeforeLimit ns before the limit")
+                assertTrue(calls.get() <= 2)
+            }
+        }
+    }
+
+    @Test fun aCallerThatResumesAfterTheReuseLimitLooksAgain() {
+        val hostname = "mac.local"
+        val calls = AtomicInteger()
+        val now = AtomicLong()
+        val release = CountDownLatch(1)
+        val waiting = CountDownLatch(1)
+        val resume = AtomicBoolean()
+        val slowCaller = AtomicReference<Thread>()
+        val callers = Executors.newSingleThreadExecutor()
+        val resolver = { _: String ->
+            if (calls.incrementAndGet() == 1) {
+                release.await()
+                listOf(oldAddress)
+            } else {
+                listOf(address)
+            }
+        }
+        // Hold one caller in its wait until another dial has used the answer and the reuse limit has passed.
+        fun awaitChange(condition: Condition, nanos: Long): Boolean {
+            if (Thread.currentThread() !== slowCaller.get() || resume.get()) return condition.await(nanos, NANOSECONDS)
+            waiting.countDown()
+            while (!resume.get()) condition.await(10, MILLISECONDS)
+            return true
+        }
+        LocalNameDns(resolver, timeoutMs = 5_000, now = now::get, awaitChange = ::awaitChange).use { dns ->
+            try {
+                val slow = callers.submit<List<InetAddress>> {
+                    slowCaller.set(Thread.currentThread())
+                    dns.lookup(hostname)
+                }
+                assertTrue(waiting.await(2, SECONDS))
+                release.countDown()
+                assertEquals(listOf(oldAddress), dns.lookup(hostname))
+                now.set(SECONDS.toNanos(2))
+                resume.set(true)
+                assertEquals(listOf(address), slow.get(2, SECONDS))
+                assertEquals(2, calls.get())
+            } finally {
+                release.countDown()
+                resume.set(true)
+                callers.shutdownNow()
+            }
+        }
+    }
+
     @Test fun aSuppliedClockExpiresAnswersFromBeforeTheDeviceSlept() {
         val calls = AtomicInteger()
         val now = AtomicLong()
@@ -852,10 +918,8 @@ class LocalNameDnsTest {
             assertFailsWith<UnknownHostException> { atDeadline { dns.lookup(hostname) } }
             assertTrue(workers.oneFinished.await(2, SECONDS))
             dns.routeMayHaveChanged()
-            val dial = dns.session()
-            val failure = assertFailsWith<UnknownHostException> { dial.lookup(hostname) }
-            assertIs<TimeoutException>(failure.cause)
-            assertEquals(listOf(address), dial.lookup(hostname))
+            // The dial still has time left, so it looks again instead of failing or using the old answer.
+            assertEquals(listOf(address), dns.lookup(hostname))
             assertEquals(3, calls.get())
         }
     }

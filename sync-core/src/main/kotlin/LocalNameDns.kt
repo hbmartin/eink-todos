@@ -263,21 +263,7 @@ class LocalNameDns internal constructor(
             val waitStartedAt = now()
             val deadline = System.nanoTime() + timeoutNanos
             val key = hostname.lowercase()
-            lock.withLock {
-                val answer = awaitAnswer(key, hostname, deadline, waitStartedAt)
-                // Sleep can intervene between worker completion and the caller resuming. Check and mark at one instant.
-                val at = now()
-                if (answer.wasUsedBefore(routeSession)) throw CancellationException("DNS answer belonged to a previous route")
-                if (!answer.usableAfterWaiting(at, waitStartedAt)) throw TimeoutException("DNS answer for $hostname expired")
-                // Cancelling a socket does not interrupt its DNS wait. A replaced dial must not use up the answer.
-                if (id >= routeSession && accepted[key] !== answer) {
-                    accepted.values.removeIf { it.expired(at) }
-                    accepted[key] = answer
-                    answer.use(at, id)
-                    changed.signalAll()
-                }
-                answer.addresses
-            }
+            lock.withLock { awaitAnswer(key, hostname, deadline, waitStartedAt).addresses }
         } catch (failure: ExecutionException) {
             throw lookupFailure(hostname, failure.cause ?: failure)
         } catch (failure: Exception) {
@@ -285,28 +271,49 @@ class LocalNameDns internal constructor(
             throw lookupFailure(hostname, failure)
         }
 
-        /** Under the resolver lock, wait first for admission and then for a result, sharing one deadline. */
+        /** [at] must be the clock reading that found [answer] usable. A later one could find it expired. */
+        private fun accept(key: String, answer: Answer, at: Long): Answer {
+            // Cancelling a socket does not interrupt its DNS wait. A replaced dial must not use up the answer.
+            if (id >= routeSession && accepted[key] !== answer) {
+                accepted.values.removeIf { it.expired(at) }
+                accepted[key] = answer
+                answer.use(at, id)
+                changed.signalAll()
+            }
+            return answer
+        }
+
+        /**
+         * Under the resolver lock, wait first for admission and then for a result, sharing one deadline. Each pass
+         * checks and accepts an answer at a single instant.
+         */
         private fun awaitAnswer(key: String, hostname: String, deadline: Long, waitStartedAt: Long): Answer {
             // Before admission, keep a reference even if the cache evicts it. Once admitted, follow that
-            // lookup to completion without resubmitting on every worker signal.
+            // lookup to completion without resubmitting on every worker signal. Look again only if its
+            // answer is too old by the time this caller resumes, for example after sleep.
             var pending: Lookup? = null
             var joined: Lookup? = null
             var timedOut = false
             while (!closed) {
-                if (joined == null && id < routeSession) throw CancellationException("DNS dial was replaced")
                 val at = now()
+                if (joined?.completed?.usableAfterWaiting(at, waitStartedAt) == false) joined = null
+                if (joined == null && id < routeSession) throw CancellationException("DNS dial was replaced")
                 accepted[key]?.takeIf { it.usableAfterWaiting(at, waitStartedAt) }?.let { return it }
                 timedOut = timedOut || deadline - System.nanoTime() <= 0
                 if (joined == null && !timedOut) {
                     // Even an evicted lookup can hold an answer already accepted on this route.
-                    pending?.completed?.takeIf { it.isUsed && it.usableAfterWaiting(at, waitStartedAt) }?.let { return it }
+                    pending?.completed?.takeIf { it.isUsed && it.usableAfterWaiting(at, waitStartedAt) }
+                        ?.let { return accept(key, it, at) }
                     joined = findOrStartLookup(key, hostname, id, at, waitStartedAt, pending)
                     if (joined == null) pending = lookups[key] ?: pending
                 }
-                joined?.result?.let { return it.getOrElse { cause -> throw ExecutionException(cause) } }
+                joined?.result?.let {
+                    return accept(key, it.getOrElse { cause -> throw ExecutionException(cause) }, at)
+                }
                 if (timedOut) {
-                    return (joined ?: pending)?.available(at, waitStartedAt)
+                    val fallback = (joined ?: pending)?.available(at, waitStartedAt)
                         ?: throw TimeoutException("Waiting for DNS for $hostname")
+                    return accept(key, fallback, at)
                 }
                 timedOut = !changed.awaitChange(deadline - System.nanoTime())
             }
