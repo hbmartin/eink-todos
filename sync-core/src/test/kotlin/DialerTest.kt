@@ -111,6 +111,14 @@ class DialerTest {
         checkQueuedDns(HostEvent.REJECTED)
     }
 
+    @Test fun revocationWithdrawsQueuedDns() {
+        checkQueuedDns(HostEvent.REVOKED)
+    }
+
+    @Test fun macUpdateRequiredWithdrawsQueuedDns() {
+        checkQueuedDns(HostEvent.UPDATE_MAC)
+    }
+
     private fun checkQueuedDns(outcome: HostEvent) {
         val workers = ThreadPoolExecutor(1, 1, 0, SECONDS, LinkedBlockingQueue())
         val release = CountDownLatch(1)
@@ -128,6 +136,10 @@ class DialerTest {
                     val response = when (outcome) {
                         HostEvent.CONNECTED -> syncUpgrade()
                         HostEvent.REJECTED -> MockResponse(403)
+                        HostEvent.REVOKED -> MockResponse(403, headersOf("X-Todos-Revoked", "1"))
+                        HostEvent.UPDATE_MAC -> MockResponse.Builder()
+                            .webSocketUpgrade(object : WebSocketListener() {})
+                            .addHeader("X-Todos-Features", "reminders-v1").build()
                         else -> MockResponse(503)
                     }
                     mac.enqueue(response)

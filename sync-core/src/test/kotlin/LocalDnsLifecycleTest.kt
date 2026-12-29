@@ -2,6 +2,7 @@ package me.haroldmartin.todos.sync
 
 import java.net.InetAddress
 import java.net.UnknownHostException
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.CancellationException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutionException
@@ -10,10 +11,14 @@ import java.util.concurrent.Future
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit.HOURS
+import java.util.concurrent.TimeUnit.MILLISECONDS
 import java.util.concurrent.TimeUnit.SECONDS
 import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.locks.Condition
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -363,6 +368,241 @@ class LocalDnsLifecycleTest {
             dns.routeMayHaveChanged()
             assertEquals(fresh, dns.lookup(host))
             assertEquals(2, calls.get())
+        }
+    }
+
+    @Test fun anExpiredValidatorRetriesInsteadOfAcceptingAnUnvalidatedEarlierAnswer() {
+        for (replacementFails in listOf(false, true)) {
+            calls.set(0)
+            time.set(0)
+            val workers = LookupWorkers(2)
+            val earlierStarted = CountDownLatch(1)
+            val earlier = CountDownLatch(1)
+            val validatorStarted = CountDownLatch(1)
+            val validator = CountDownLatch(1)
+            val expiring = ThreadLocal<Boolean>()
+            fun now(): Long {
+                if (expiring.get() == true) time.set(SECONDS.toNanos(49))
+                return time.get()
+            }
+            val resolve = { _: String ->
+                when (calls.incrementAndGet()) {
+                    1 -> {
+                        earlierStarted.countDown()
+                        earlier.await()
+                        old
+                    }
+                    2 -> {
+                        validatorStarted.countDown()
+                        validator.await()
+                        expiring.set(true)
+                        old
+                    }
+                    else -> if (replacementFails) throw UnknownHostException(host) else fresh
+                }
+            }
+            try {
+                LocalNameDns(resolve, 3_000, workers, ::now, ::awaitChange).use { dns ->
+                    assertFailsWith<UnknownHostException> { atDeadline { dns.lookup(host) } }
+                    assertTrue(earlierStarted.await(2, SECONDS))
+                    time.set(SECONDS.toNanos(4))
+                    dns.routeMayHaveChanged()
+                    val waiting = callers.waitForDns { dns.lookup(host) }
+                    assertTrue(validatorStarted.await(2, SECONDS))
+
+                    time.set(SECONDS.toNanos(20))
+                    earlier.countDown()
+                    assertTrue(workers.oneFinished.await(2, SECONDS))
+
+                    validator.countDown()
+                    val expected = if (replacementFails) old else fresh
+                    assertEquals(expected, waiting.get(2, SECONDS))
+                    assertEquals(3, calls.get())
+                }
+            } finally {
+                earlier.countDown()
+                validator.countDown()
+            }
+        }
+    }
+
+    @Test fun anOfflineAttemptKeepsASharedQueuedQueryEvenIfAnotherAttemptEndsLater() {
+        val workers = LookupWorkers(1)
+        resolver(workers).use { dns ->
+            workers.occupyWorker()
+            val first = dns.session()
+            val offline = dns.session()
+            val firstWait = callers.waitForDns { first.lookup(host) }
+            val offlineWait = callers.waitForDns { offline.lookup(host) }
+            assertEquals(1, workers.queue.size)
+
+            offline.end(AttemptEnd.OFFLINE)
+            offlineWait.assertCancelled()
+            first.end(AttemptEnd.CONNECTED)
+            firstWait.assertCancelled()
+            assertEquals(1, workers.queue.size)
+
+            val retry = dns.session()
+            val retryWait = callers.waitForDns { retry.lookup(host) }
+            retry.end(AttemptEnd.CONNECTED)
+            retryWait.assertCancelled()
+            assertTrue(workers.queue.isEmpty())
+
+            release.countDown()
+            workers.submit {}.get(2, SECONDS)
+            assertEquals(0, calls.get())
+        }
+    }
+
+    @Test fun aPreviousRouteDenialWithoutACurrentQueryLetsTheNewRouteRetry() {
+        val started = CountDownLatch(1)
+        val workers = LookupWorkers(2)
+        resolver(workers) { call ->
+            if (call == 1) {
+                started.countDown()
+                release.await()
+                throw SecurityException("Old route")
+            }
+            fresh
+        }.use { dns ->
+            assertFailsWith<UnknownHostException> { atDeadline { dns.lookup(host) } }
+            assertTrue(started.await(2, SECONDS))
+            time.set(SECONDS.toNanos(1))
+            dns.routeMayHaveChanged()
+            val waiting = callers.waitForDns { dns.lookup(host) }
+            release.countDown()
+            assertEquals(fresh, waiting.get(2, SECONDS))
+            assertEquals(2, calls.get())
+        }
+    }
+
+    @Test fun aCurrentDenialOverridesAnAcceptedFallbackForWaitingAndLaterCandidates() {
+        val denied = SecurityException("Local access denied")
+        val started = CountDownLatch(1)
+        val waitingStarted = CountDownLatch(1)
+        val resume = AtomicBoolean()
+        val held = AtomicReference<Thread>()
+        val workers = LookupWorkers(2)
+        fun heldAwait(condition: Condition, nanos: Long): Boolean {
+            if (Thread.currentThread() !== held.get() || resume.get()) return awaitChange(condition, nanos)
+            waitingStarted.countDown()
+            while (!resume.get()) condition.await(10, MILLISECONDS)
+            return true
+        }
+        val resolve = { _: String ->
+            when (calls.incrementAndGet()) {
+                1 -> old
+                2 -> {
+                    started.countDown()
+                    release.await()
+                    throw denied
+                }
+                else -> fresh
+            }
+        }
+        LocalNameDns(resolve, 3_000, workers, time::get, ::heldAwait).use { dns ->
+            try {
+                assertFailsWith<UnknownHostException> { atDeadline { dns.lookup(host) } }
+                assertTrue(workers.oneFinished.await(2, SECONDS))
+                dns.routeMayHaveChanged()
+                val dial = dns.session()
+                val waiting = callers.submit<List<InetAddress>> {
+                    held.set(Thread.currentThread())
+                    dial.lookup(host)
+                }
+                assertTrue(waitingStarted.await(2, SECONDS))
+                assertTrue(started.await(2, SECONDS))
+                assertEquals(old, atDeadline { dial.lookup(host) })
+
+                release.countDown()
+                assertTrue(workers.twoFinished.await(2, SECONDS))
+                resume.set(true)
+                val failure = assertFailsWith<ExecutionException> { waiting.get(2, SECONDS) }
+                assertSame(denied, assertIs<UnknownHostException>(failure.cause).cause)
+                assertEquals(fresh, dial.lookup(host))
+                assertEquals(3, calls.get())
+            } finally {
+                resume.set(true)
+            }
+        }
+    }
+
+    @Test fun withdrawingAQueuedValidatorAfterEarlierExpiryEvictsTheLookup() {
+        val workers = LookupWorkers(1)
+        resolver(workers) { call ->
+            if (call == 1) old else throw UnknownHostException(host)
+        }.use { dns ->
+            assertFailsWith<UnknownHostException> { atDeadline { dns.lookup(host) } }
+            assertTrue(workers.oneFinished.await(2, SECONDS))
+            workers.occupyWorker()
+            dns.routeMayHaveChanged()
+            val dial = dns.session()
+            val waiting = callers.waitForDns { dial.lookup(host) }
+            assertEquals(1, workers.queue.size)
+
+            time.set(SECONDS.toNanos(40))
+            dial.end(AttemptEnd.CLOSED)
+            waiting.assertCancelled()
+            assertTrue(workers.queue.isEmpty())
+
+            release.countDown()
+            val failure = assertFailsWith<UnknownHostException> { dns.lookup(host) }
+            assertEquals(host, assertIs<UnknownHostException>(failure.cause).message)
+            assertEquals(2, calls.get())
+        }
+    }
+
+    @Test fun multiDotLocalHostnamesShareThePerNameWorkerQuota() {
+        val started = CountDownLatch(2)
+        val workers = LookupWorkers(5)
+        resolver(workers) { call ->
+            if (call <= 2) {
+                started.countDown()
+                release.awaitDespiteCancellation()
+                old
+            } else {
+                fresh
+            }
+        }.use { dns ->
+            assertFailsWith<UnknownHostException> { atDeadline { dns.lookup(host) } }
+            time.set(SECONDS.toNanos(4))
+            assertFailsWith<UnknownHostException> { atDeadline { dns.lookup(host) } }
+            assertTrue(started.await(2, SECONDS))
+
+            val multiDot = assertFailsWith<UnknownHostException> { atDeadline { dns.lookup("$host..") } }
+            assertIs<TimeoutException>(multiDot.cause)
+            assertEquals(fresh, dns.lookup("other.local"))
+            assertEquals(3, calls.get())
+        }
+    }
+
+    @Test fun trackingLimitRefusesSubmissionsWhenAllTrackedLookupsArePending() {
+        val workers = ThreadPoolExecutor(1, 1, 0, SECONDS, LinkedBlockingQueue())
+        resolver(workers).use { dns ->
+            workers.occupyWorker()
+            for (index in 1..32) {
+                assertFailsWith<UnknownHostException> { atDeadline { dns.lookup("pending-$index.local") } }
+            }
+            assertEquals(32, workers.queue.size)
+            val overflow = assertFailsWith<UnknownHostException> { atDeadline { dns.lookup("overflow.local") } }
+            assertIs<TimeoutException>(overflow.cause)
+            assertEquals(32, workers.queue.size)
+        }
+    }
+
+    @Test fun aRejectedSubmitDoesNotEvictAnExistingCompletedLookup() {
+        val workers = ThreadPoolExecutor(1, 1, 0, SECONDS, ArrayBlockingQueue(31))
+        resolver(workers).use { dns ->
+            assertEquals(fresh, dns.lookup("cached.local"))
+            assertEquals(1, calls.get())
+            workers.occupyWorker()
+            for (index in 1..31) {
+                assertFailsWith<UnknownHostException> { atDeadline { dns.lookup("pending-$index.local") } }
+            }
+            val overflow = assertFailsWith<UnknownHostException> { atDeadline { dns.lookup("overflow.local") } }
+            assertIs<TimeoutException>(overflow.cause)
+            assertEquals(fresh, dns.lookup("cached.local"))
+            assertEquals(1, calls.get())
         }
     }
 }

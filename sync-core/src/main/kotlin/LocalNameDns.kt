@@ -65,6 +65,7 @@ class LocalNameDns internal constructor(
         private var earlier: DnsAnswer? = null,
     ) {
         private val interested = mutableSetOf<Long>()
+        private var retainedBySession: Long? = null
         private val queries = mutableListOf<LocalDnsWorkers.Query>()
         private var latest: LocalDnsWorkers.Query? = null
         private var earlierWaitStartedAt = 0L
@@ -73,16 +74,24 @@ class LocalNameDns internal constructor(
         val completed get() = result as? DnsAnswer
 
         fun attach(session: Long) {
-            if (result == null) interested.add(session)
+            if (result != null) return
+            if (retainedBySession?.let { session > it } == true) retainedBySession = null
+            interested.add(session)
         }
 
         /** A caller timeout alone does not end an attempt. A later IP win can still withdraw its queued work. */
         fun detach(session: Long, reason: AttemptEnd): Boolean {
-            if (!interested.remove(session) || interested.isNotEmpty() || reason == AttemptEnd.OFFLINE) return false
+            if (!interested.remove(session)) return false
+            if (reason == AttemptEnd.OFFLINE) {
+                retainedBySession = maxOf(retainedBySession ?: session, session)
+                return false
+            }
+            if (interested.isNotEmpty() || retainedBySession != null) return false
             retireQueries { it.queued }
             if (queries.isNotEmpty()) return false
             // Withdrawing a queued validator must neither lose the old answer nor count as validation.
-            settle(earlier ?: DnsResult.Expired)
+            val preserved = earlier?.takeIf { !it.expired(now()) }
+            settle(preserved ?: DnsResult.Expired)
             return completed == null
         }
 
@@ -94,6 +103,8 @@ class LocalNameDns internal constructor(
             if (olderRoute && earlier?.isUsed == false) return true
             return last != null && last.session < session && at - last.submittedAt >= timeoutNanos
         }
+
+        fun needsValidationAfterExpiry(session: Long, at: Long) = latest == null && needsQuery(session, at)
 
         fun submit(session: Long, at: Long, start: Long): Boolean {
             val validating = earlier?.let { !it.isUsed && !it.expired(at) } == true
@@ -145,6 +156,7 @@ class LocalNameDns internal constructor(
             result = outcome
             earlier = null
             interested.clear()
+            retainedBySession = null
             cancelQueries()
             changed.signalAll()
         }
@@ -200,8 +212,7 @@ class LocalNameDns internal constructor(
         }
 
         override fun lookup(hostname: String): List<InetAddress> = try {
-            val caller = Caller(hostname)
-            lock.withLock { caller.awaitAnswer().addresses }
+            lock.withLock { Caller(hostname).awaitAnswer().addresses }
         } catch (failure: ExecutionException) {
             throw lookupFailure(hostname, failure.cause ?: failure)
         } catch (failure: Exception) {
@@ -232,6 +243,15 @@ class LocalNameDns internal constructor(
                 return answer
             }
 
+            private fun cachedAnswer(at: Long): DnsAnswer? {
+                val existing = lookups[key] ?: return null
+                if (existing.expire(at)) {
+                    lookups.remove(key, existing)
+                    return null
+                }
+                return existing.completed?.takeIf { !existing.needsQuery(id, at) }
+            }
+
             fun awaitAnswer(): DnsAnswer {
                 var timedOut = false
                 while (!closed && ended == null) {
@@ -240,20 +260,31 @@ class LocalNameDns internal constructor(
                     if (lookup != null && lookup.expire(at)) lookups.remove(key, lookup)
                     // A current denial ends this resolution, even if a sibling has since accepted a fallback.
                     val outcome = lookup?.result
-                    if (outcome is DnsResult.Denied) throw ExecutionException(outcome.cause)
+                    if (outcome is DnsResult.Denied) {
+                        accepted.remove(key)
+                        throw ExecutionException(outcome.cause)
+                    }
                     accept(accepted[key], at)?.let { return it }
                     if (waitingFor == WaitFor.RESULT && outcome != null) {
                         if (outcome is DnsResult.Failed) throw ExecutionException(outcome.cause)
-                        if (outcome is DnsAnswer) accept(outcome, at)?.let { return it }
-                        // The query expired or the answer aged out while we were waiting.
-                        observed = null
-                        waitingFor = WaitFor.ADMISSION
+                        val needsValidation = outcome is DnsAnswer && id >= routeSession &&
+                            lookup.needsValidationAfterExpiry(id, at)
+                        if (needsValidation) {
+                            // Expired validation leaves the earlier answer available as a fallback, not validated.
+                            waitingFor = WaitFor.ADMISSION
+                        } else {
+                            if (outcome is DnsAnswer) accept(outcome, at)?.let { return it }
+                            // The query expired or the answer aged out while we were waiting.
+                            observed = null
+                            waitingFor = WaitFor.ADMISSION
+                        }
                     }
                     if (waitingFor == WaitFor.ADMISSION && id < routeSession) {
                         throw CancellationException("DNS dial was replaced")
                     }
                     if (timedOut || deadline - System.nanoTime() <= 0) {
-                        return accept(observed?.fallback(), at)
+                        val fallback = if (observed != null) observed?.fallback() else cachedAnswer(at)
+                        return accept(fallback, at)
                             ?: throw TimeoutException("Waiting for DNS for $hostname")
                     }
                     if (waitingFor == WaitFor.ADMISSION) {
