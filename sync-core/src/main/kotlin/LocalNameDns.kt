@@ -18,6 +18,8 @@ private const val MAX_TRACKED_LOOKUPS = 32
 private fun lookupFailure(hostname: String, cause: Throwable) =
     UnknownHostException("Could not resolve $hostname").apply { initCause(cause) }
 
+private fun lookupTimeout(hostname: String) = TimeoutException("Waiting for DNS for $hostname")
+
 // Android can throw SecurityException when local network access is denied. OkHttp expects an IOException.
 internal class PermissionSafeDns(private val resolver: Dns) : Dns {
     override fun lookup(hostname: String): List<InetAddress> = try {
@@ -58,7 +60,7 @@ class LocalNameDns internal constructor(
 
     // Only callers and dial choices can outlive the lookup cache. They share one watch per name under
     // the resolver lock. A denial detaches it so a subsequent call can check permission independently.
-    private inner class DenialWatch(private val key: String) {
+    private inner class DenialWatch(val key: String) {
         private var owners = 0
         var denial: DnsResult.Denied? = null
 
@@ -235,7 +237,7 @@ class LocalNameDns internal constructor(
         }
 
         override fun lookup(hostname: String): List<InetAddress> = try {
-            Caller(hostname).resolve()
+            resolve(hostname)
         } catch (failure: ExecutionException) {
             throw lookupFailure(hostname, failure.cause ?: failure)
         } catch (failure: Exception) {
@@ -243,62 +245,37 @@ class LocalNameDns internal constructor(
             throw lookupFailure(hostname, failure)
         }
 
+        private fun resolve(hostname: String): List<InetAddress> {
+            val deadline = System.nanoTime() + timeoutNanos
+            val start = now()
+            if (!lock.tryLock(deadline - System.nanoTime(), NANOSECONDS)) throw lookupTimeout(hostname)
+            return try {
+                val permission = watch(hostname.lowercase())
+                try {
+                    Caller(hostname, deadline, start, permission).awaitAnswer().addresses
+                } finally {
+                    permission.release()
+                }
+            } finally {
+                lock.unlock()
+            }
+        }
+
         /** Admission, native DNS and retries share one deadline. Elapsed time including sleep ages answers. */
-        private inner class Caller(private val hostname: String) {
-            private val deadline = System.nanoTime() + timeoutNanos
-            private val start = now()
-            private val key = hostname.lowercase()
+        private inner class Caller(
+            private val hostname: String,
+            private val deadline: Long,
+            private val start: Long,
+            private val permission: DenialWatch,
+        ) {
+            private val key get() = permission.key
             // Keep a reference across cache eviction. Once admitted, wait for this lookup to settle before
             // considering a retry, even if unrelated workers wake us or capacity becomes available.
             private var observed: Lookup? = null
             private var fallbackAnswer: DnsAnswer? = null
             private var waitingFor = WaitFor.ADMISSION
 
-            private fun timeout() = TimeoutException("Waiting for DNS for $hostname")
-
-            fun resolve(): List<InetAddress> {
-                if (!lock.tryLock(deadline - System.nanoTime(), NANOSECONDS)) {
-                    throw timeout()
-                }
-                return try {
-                    val permission = watch(key)
-                    try {
-                        awaitAnswer(permission).addresses
-                    } finally {
-                        permission.release()
-                    }
-                } finally {
-                    lock.unlock()
-                }
-            }
-
-            /** Every return path checks and records eligibility at the same instant under the resolver lock. */
-            private fun accept(answer: DnsAnswer?, at: Long): DnsAnswer? {
-                if (answer == null || !answer.usable(at, start)) return null
-                // A replaced route can finish a query it joined, but cannot consume its replacement's answer.
-                if (id >= routeSession && accepted[key]?.answer !== answer) {
-                    accepted.values.removeIf {
-                        if (it.watch.denial == null && !it.answer.expired(at)) return@removeIf false
-                        it.watch.release()
-                        true
-                    }
-                    accepted.put(key, Choice(answer, watch(key)))?.watch?.release()
-                    answer.use(at, id)
-                    changed.signalAll()
-                }
-                return answer
-            }
-
-            private fun cachedAnswer(at: Long): DnsAnswer? {
-                val existing = lookups[key] ?: return null
-                if (existing.expire(at)) {
-                    lookups.remove(key, existing)
-                    return null
-                }
-                return existing.completed?.takeIf { !existing.needsQuery(id, at) }
-            }
-
-            private fun awaitAnswer(permission: DenialWatch): DnsAnswer {
+            fun awaitAnswer(): DnsAnswer {
                 var timedOut = false
                 while (!closed && ended == null) {
                     val at = now()
@@ -308,9 +285,10 @@ class LocalNameDns internal constructor(
                     val outcome = lookup?.result
                     if (outcome is DnsResult.Denied) throw ExecutionException(outcome.cause)
                     // A sibling can be denied while this caller holds an evicted lookup. A caller whose
-                    // admission wait already timed out has no fallback left. A live caller must not retry.
+                    // admission wait already timed out has no fallback left. Result waiters and live waiters
+                    // receive the denial instead of retrying.
                     permission.denial?.let {
-                        if (timedOut || deadline - System.nanoTime() <= 0) throw timeout()
+                        if (waitingFor == WaitFor.ADMISSION && deadlineReached(timedOut)) throw lookupTimeout(hostname)
                         throw ExecutionException(it.cause)
                     }
                     accept(accepted[key]?.takeIf { it.watch === permission }?.answer, at)?.let { return it }
@@ -333,10 +311,10 @@ class LocalNameDns internal constructor(
                     if (waitingFor == WaitFor.ADMISSION && id < routeSession) {
                         throw CancellationException("DNS dial was replaced")
                     }
-                    if (timedOut || deadline - System.nanoTime() <= 0) {
+                    if (deadlineReached(timedOut)) {
                         val candidate = if (observed != null) observed?.fallback() else cachedAnswer(at)
                         return (accept(candidate, at) ?: accept(fallbackAnswer, at))
-                            ?: throw timeout()
+                            ?: throw lookupTimeout(hostname)
                     }
                     if (waitingFor == WaitFor.ADMISSION) {
                         // Even an evicted lookup can hold an answer already used on this route.
@@ -352,6 +330,34 @@ class LocalNameDns internal constructor(
                     timedOut = !changed.awaitChange(deadline - System.nanoTime())
                 }
                 throw CancellationException("DNS session is closed")
+            }
+
+            private fun deadlineReached(timedOut: Boolean) = timedOut || deadline - System.nanoTime() <= 0
+
+            /** Every return path checks and records eligibility at the same instant under the resolver lock. */
+            private fun accept(answer: DnsAnswer?, at: Long): DnsAnswer? {
+                if (answer == null || !answer.usable(at, start)) return null
+                // A replaced route can finish a query it joined, but cannot consume its replacement's answer.
+                if (id >= routeSession && accepted[key]?.answer !== answer) {
+                    accepted.values.removeIf {
+                        if (it.watch.denial == null && !it.answer.expired(at)) return@removeIf false
+                        it.watch.release()
+                        true
+                    }
+                    accepted.put(key, Choice(answer, permission.retain()))?.watch?.release()
+                    answer.use(at, id)
+                    changed.signalAll()
+                }
+                return answer
+            }
+
+            private fun cachedAnswer(at: Long): DnsAnswer? {
+                val existing = lookups[key] ?: return null
+                if (existing.expire(at)) {
+                    lookups.remove(key, existing)
+                    return null
+                }
+                return existing.completed?.takeIf { !existing.needsQuery(id, at) }
             }
         }
     }

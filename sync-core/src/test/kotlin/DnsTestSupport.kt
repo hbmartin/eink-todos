@@ -91,10 +91,15 @@ internal class DelayedDnsCaller(private val timeoutOnResume: Boolean = false) {
 }
 
 internal class LookupWorkers(size: Int) : ThreadPoolExecutor(size, size, 30, SECONDS, ArrayBlockingQueue(16)) {
+    private class Filler(private val action: () -> Unit) : Runnable {
+        override fun run() = action()
+    }
+
     val oneFinished = CountDownLatch(1)
     val twoFinished = CountDownLatch(2)
     val threeFinished = CountDownLatch(3)
     override fun afterExecute(task: Runnable, failure: Throwable?) {
+        if (task is Filler) return
         oneFinished.countDown()
         twoFinished.countDown()
         threeFinished.countDown()
@@ -105,20 +110,22 @@ internal class LookupWorkers(size: Int) : ThreadPoolExecutor(size, size, 30, SEC
         val busy = CountDownLatch(corePoolSize)
         val release = CountDownLatch(1)
         val drained = CountDownLatch(1)
+        var queuedDrain = false
         try {
             repeat(corePoolSize) {
-                execute {
+                execute(Filler {
                     busy.countDown()
                     release.awaitDespiteCancellation()
-                }
+                })
             }
             assertTrue(busy.await(2, SECONDS))
-            repeat(queue.remainingCapacity() - 1) { execute {} }
-            execute { drained.countDown() }
+            repeat(queue.remainingCapacity() - 1) { execute(Filler {}) }
+            execute(Filler { drained.countDown() })
+            queuedDrain = true
             return block()
         } finally {
             release.countDown()
-            assertTrue(drained.await(2, SECONDS))
+            if (queuedDrain) assertTrue(drained.await(2, SECONDS))
         }
     }
 }
