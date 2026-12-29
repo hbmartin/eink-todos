@@ -49,13 +49,30 @@ class LocalNameDns internal constructor(
     private val pool = LocalDnsWorkers(workers, lock, changed, now, resolve)
     private val timeoutNanos = MILLISECONDS.toNanos(timeoutMs)
     private val lookups = linkedMapOf<String, Lookup>()
-    // Every answer a caller could still take, by hostname. Callers and dials keep answers that no lookup holds.
-    private val answers = mutableMapOf<String, MutableList<DnsAnswer>>()
+    private val watches = mutableMapOf<String, DenialWatch>()
     private var nextSession = 0L
     private var routeSession = 0L
     private var closed = false
 
     private fun DnsAnswer.usable(at: Long, start: Long) = eligible(at, start, routeSession, timeoutNanos)
+
+    // Only callers and dial choices can outlive the lookup cache. They share one watch per name under
+    // the resolver lock. A denial detaches it so a subsequent call can check permission independently.
+    private inner class DenialWatch(private val key: String) {
+        private var owners = 0
+        var denial: DnsResult.Denied? = null
+
+        fun retain() = apply { owners++ }
+
+        fun release() {
+            // A delayed caller must never remove the watch of a newer permission check.
+            if (--owners == 0) watches.remove(key, this)
+        }
+    }
+
+    private fun watch(key: String) = watches.getOrPut(key) { DenialWatch(key) }.retain()
+
+    internal val watchedNameCount get() = lock.withLock { watches.size }
 
     /**
      * One shared resolution. A null result means queries are pending. Callers may keep the result after cache
@@ -122,10 +139,7 @@ class LocalNameDns internal constructor(
             check(queries.remove(query))
             val previousRoute = query.session < routeSession
             if (outcome is DnsResult.Denied && !previousRoute) {
-                // Dials and admission waiters can hold answers this lookup never did, such as one taken through
-                // an expired cache entry. Invalidate every earlier answer for the name at publication, before a
-                // later lookup can supply a new one.
-                answers.remove(key)?.forEach { it.invalidate() }
+                watches.remove(key)?.denial = outcome
                 settle(outcome)
                 lookups.remove(key, this)
                 return
@@ -136,7 +150,6 @@ class LocalNameDns internal constructor(
             retireQueries { it.expired(at) }
             val hasCurrentQuery = queries.any { it.session >= routeSession }
             if (outcome is DnsAnswer) {
-                track(key, outcome, at)
                 if (previousRoute && hasCurrentQuery) {
                     earlier = outcome
                     earlierWaitStartedAt = at
@@ -203,15 +216,18 @@ class LocalNameDns internal constructor(
 
     internal fun session() = lock.withLock { DialSession(nextSession++) }
 
+    private class Choice(val answer: DnsAnswer, val watch: DenialWatch)
+
     /** Candidates in one attempt share the first accepted answer, independent of cache eviction or late validation. */
     internal inner class DialSession internal constructor(private val id: Long) : Dns {
-        private val accepted = mutableMapOf<String, DnsAnswer>()
+        private val accepted = mutableMapOf<String, Choice>()
         private var ended: AttemptEnd? = null
 
         fun end(reason: AttemptEnd) {
             lock.withLock {
                 if (ended != null) return
                 ended = reason
+                accepted.values.forEach { it.watch.release() }
                 accepted.clear()
                 lookups.values.removeIf { it.detach(id, reason) }
                 changed.signalAll()
@@ -238,12 +254,19 @@ class LocalNameDns internal constructor(
             private var fallbackAnswer: DnsAnswer? = null
             private var waitingFor = WaitFor.ADMISSION
 
+            private fun timeout() = TimeoutException("Waiting for DNS for $hostname")
+
             fun resolve(): List<InetAddress> {
                 if (!lock.tryLock(deadline - System.nanoTime(), NANOSECONDS)) {
-                    throw TimeoutException("Waiting for DNS for $hostname")
+                    throw timeout()
                 }
                 return try {
-                    awaitAnswer().addresses
+                    val permission = watch(key)
+                    try {
+                        awaitAnswer(permission).addresses
+                    } finally {
+                        permission.release()
+                    }
                 } finally {
                     lock.unlock()
                 }
@@ -253,9 +276,13 @@ class LocalNameDns internal constructor(
             private fun accept(answer: DnsAnswer?, at: Long): DnsAnswer? {
                 if (answer == null || !answer.usable(at, start)) return null
                 // A replaced route can finish a query it joined, but cannot consume its replacement's answer.
-                if (id >= routeSession && accepted[key] !== answer) {
-                    accepted.values.removeIf { it.expired(at) }
-                    accepted[key] = answer
+                if (id >= routeSession && accepted[key]?.answer !== answer) {
+                    accepted.values.removeIf {
+                        if (it.watch.denial == null && !it.answer.expired(at)) return@removeIf false
+                        it.watch.release()
+                        true
+                    }
+                    accepted.put(key, Choice(answer, watch(key)))?.watch?.release()
                     answer.use(at, id)
                     changed.signalAll()
                 }
@@ -271,7 +298,7 @@ class LocalNameDns internal constructor(
                 return existing.completed?.takeIf { !existing.needsQuery(id, at) }
             }
 
-            private fun awaitAnswer(): DnsAnswer {
+            private fun awaitAnswer(permission: DenialWatch): DnsAnswer {
                 var timedOut = false
                 while (!closed && ended == null) {
                     val at = now()
@@ -280,7 +307,13 @@ class LocalNameDns internal constructor(
                     // A current denial ends this resolution, even if a sibling has since accepted a fallback.
                     val outcome = lookup?.result
                     if (outcome is DnsResult.Denied) throw ExecutionException(outcome.cause)
-                    accept(accepted[key], at)?.let { return it }
+                    // A sibling can be denied while this caller holds an evicted lookup. A caller whose
+                    // admission wait already timed out has no fallback left. A live caller must not retry.
+                    permission.denial?.let {
+                        if (timedOut || deadline - System.nanoTime() <= 0) throw timeout()
+                        throw ExecutionException(it.cause)
+                    }
+                    accept(accepted[key]?.takeIf { it.watch === permission }?.answer, at)?.let { return it }
                     if (waitingFor == WaitFor.RESULT && outcome != null) {
                         if (outcome is DnsResult.Failed) {
                             return accept(fallbackAnswer, at) ?: throw ExecutionException(outcome.cause)
@@ -303,7 +336,7 @@ class LocalNameDns internal constructor(
                     if (timedOut || deadline - System.nanoTime() <= 0) {
                         val candidate = if (observed != null) observed?.fallback() else cachedAnswer(at)
                         return (accept(candidate, at) ?: accept(fallbackAnswer, at))
-                            ?: throw TimeoutException("Waiting for DNS for $hostname")
+                            ?: throw timeout()
                     }
                     if (waitingFor == WaitFor.ADMISSION) {
                         // Even an evicted lookup can hold an answer already used on this route.
@@ -350,15 +383,6 @@ class LocalNameDns internal constructor(
         return lookup
     }
 
-    /** Lets a later denial reach an answer wherever it is held. Forgets answers that no caller can take anymore. */
-    private fun track(key: String, answer: DnsAnswer, at: Long) {
-        answers.values.removeIf { known ->
-            known.removeIf { it.spent(at, timeoutNanos) }
-            known.isEmpty()
-        }
-        answers.getOrPut(key, ::mutableListOf).add(answer)
-    }
-
     /** A VPN can change routes without changing networks. Keep pending work, but retire tried answers. */
     fun routeMayHaveChanged() {
         lock.withLock {
@@ -374,7 +398,7 @@ class LocalNameDns internal constructor(
             closed = true
             lookups.values.forEach { it.cancelQueries() }
             lookups.clear()
-            answers.clear()
+            watches.clear()
             pool.shutdown()
             changed.signalAll()
         }
