@@ -187,13 +187,19 @@ class LocalDnsSessionTest {
         checkPendingCaller(evict = true)
     }
 
-    private fun checkPendingCaller(evict: Boolean) {
+    @Test fun aResultWaiterOutOfTimeStillReceivesDenialAfterEvictionOrSleep() {
+        for (evict in listOf(false, true)) {
+            checkPendingCaller(evict = evict, timeoutOnResume = true)
+        }
+    }
+
+    private fun checkPendingCaller(evict: Boolean, timeoutOnResume: Boolean = false) {
         val time = AtomicLong()
         val denied = SecurityException("Local access denied")
         val calls = AtomicInteger()
         val workers = LookupWorkers(1)
         val callers = Executors.newSingleThreadExecutor()
-        val delayed = DelayedDnsCaller()
+        val delayed = DelayedDnsCaller(timeoutOnResume = timeoutOnResume)
         val resolve = { name: String ->
             if (!name.equals(host, ignoreCase = true)) fresh else when (calls.incrementAndGet()) {
                 1 -> old
@@ -206,7 +212,7 @@ class LocalDnsSessionTest {
                 val dial = dns.session()
                 val first = delayed.start(callers) { dial.lookup(host) }
                 assertTrue(workers.oneFinished.await(2, SECONDS))
-                // The first candidate still holds the successful lookup, with time left.
+                // The first candidate still holds the successful lookup while another candidate triggers a denial.
                 if (evict) {
                     repeat(32) { dns.lookup("evict-$it.local") }
                 } else {
