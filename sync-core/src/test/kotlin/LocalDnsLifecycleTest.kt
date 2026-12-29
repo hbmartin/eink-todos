@@ -61,18 +61,40 @@ class LocalDnsLifecycleTest {
     @Test fun endingADialDuringAdmissionNeverSubmitsWorkWhenTheQueueFrees() {
         val workers = LookupWorkers(1)
         resolver(workers).use { dns ->
-            workers.occupyWorker()
-            val drained = CountDownLatch(1)
-            repeat(workers.queue.remainingCapacity() - 1) { workers.execute {} }
-            workers.execute { drained.countDown() }
-            for (reason in AttemptEnd.entries) {
-                val dial = dns.session()
-                val waiting = callers.waitForDns { dial.lookup(host) }
-                dial.end(reason)
-                waiting.assertCancelled()
+            workers.withFullQueue {
+                for (reason in AttemptEnd.entries) {
+                    val dial = dns.session()
+                    val waiting = callers.waitForDns { dial.lookup(host) }
+                    dial.end(reason)
+                    waiting.assertCancelled()
+                    assertEquals(0, dns.watchedNameCount)
+                }
             }
-            release.countDown()
-            assertTrue(drained.await(2, SECONDS))
+            assertEquals(0, calls.get())
+        }
+    }
+
+    @Test fun timedOutAndInterruptedCallersReleaseTheirWatchBeforeTheDialEnds() {
+        val workers = LookupWorkers(1)
+        resolver(workers).use { dns ->
+            workers.withFullQueue {
+                val dial = dns.session()
+                val timeout = assertFailsWith<UnknownHostException> { atDeadline { dial.lookup(host) } }
+                assertIs<TimeoutException>(timeout.cause)
+                assertEquals(0, dns.watchedNameCount)
+
+                val thread = AtomicReference<Thread>()
+                val waiting = callers.waitForDns {
+                    thread.set(Thread.currentThread())
+                    dial.lookup(host)
+                }
+                assertEquals(1, dns.watchedNameCount)
+                thread.get().interrupt()
+                val failure = assertFailsWith<ExecutionException> { waiting.get(2, SECONDS) }
+                assertIs<InterruptedException>(assertIs<UnknownHostException>(failure.cause).cause)
+                assertEquals(0, dns.watchedNameCount)
+                dial.end(AttemptEnd.CLOSED)
+            }
             assertEquals(0, calls.get())
         }
     }
@@ -587,16 +609,8 @@ class LocalDnsLifecycleTest {
     @Test fun aCurrentDenialOverridesAnAcceptedFallbackForWaitingAndLaterCandidates() {
         val denied = SecurityException("Local access denied")
         val started = CountDownLatch(1)
-        val waitingStarted = CountDownLatch(1)
-        val resume = AtomicBoolean()
-        val held = AtomicReference<Thread>()
+        val delayed = DelayedDnsCaller()
         val workers = LookupWorkers(2)
-        fun heldAwait(condition: Condition, nanos: Long): Boolean {
-            if (Thread.currentThread() !== held.get() || resume.get()) return awaitChange(condition, nanos)
-            waitingStarted.countDown()
-            while (!resume.get()) condition.await(10, MILLISECONDS)
-            return true
-        }
         val resolve = { name: String ->
             if (name != host) fresh else when (calls.incrementAndGet()) {
                 1 -> old
@@ -608,17 +622,13 @@ class LocalDnsLifecycleTest {
                 else -> fresh
             }
         }
-        LocalNameDns(resolve, 3_000, workers, time::get, ::heldAwait).use { dns ->
+        LocalNameDns(resolve, 3_000, workers, time::get, delayed::await).use { dns ->
             try {
                 assertFailsWith<UnknownHostException> { atDeadline { dns.lookup(host) } }
                 assertTrue(workers.oneFinished.await(2, SECONDS))
                 dns.routeMayHaveChanged()
                 val dial = dns.session()
-                val waiting = callers.submit<List<InetAddress>> {
-                    held.set(Thread.currentThread())
-                    dial.lookup(host)
-                }
-                assertTrue(waitingStarted.await(2, SECONDS))
+                val waiting = delayed.start(callers) { dial.lookup(host) }
                 assertTrue(started.await(2, SECONDS))
                 assertEquals(old, atDeadline { dial.lookup(host) })
 
@@ -626,15 +636,18 @@ class LocalDnsLifecycleTest {
                 assertTrue(workers.twoFinished.await(2, SECONDS))
                 // The denial has been published, but the original waiter has not observed it yet.
                 assertEquals(fresh, dial.lookup(host))
-                resume.set(true)
+                delayed.resume()
                 val failure = assertFailsWith<ExecutionException> { waiting.get(2, SECONDS) }
                 assertSame(denied, assertIs<UnknownHostException>(failure.cause).cause)
                 // Evict the network copy. The delayed waiter must leave the dial's newer answer intact.
                 repeat(32) { dns.lookup("evict-$it.local") }
                 assertEquals(fresh, dial.lookup(host))
                 assertEquals(3, calls.get())
+                assertEquals(1, dns.watchedNameCount)
+                dial.end(AttemptEnd.CONNECTED)
+                assertEquals(0, dns.watchedNameCount)
             } finally {
-                resume.set(true)
+                delayed.resume()
             }
         }
     }

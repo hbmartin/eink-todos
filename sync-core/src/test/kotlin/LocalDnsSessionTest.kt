@@ -8,19 +8,68 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit.MILLISECONDS
 import java.util.concurrent.TimeUnit.SECONDS
 import java.util.concurrent.TimeoutException
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 class LocalDnsSessionTest {
     private val host = "mac.local"
     private val old = listOf(InetAddress.getByName("192.0.2.1"))
     private val fresh = listOf(InetAddress.getByName("192.0.2.2"))
+
+    @Test fun successfulBurstsLeaveNoDenialStateAfterTheLastOwnerEnds() {
+        val time = AtomicLong()
+        val calls = AtomicInteger()
+        LocalNameDns(time::get) { name ->
+            if (name == "failed.local") throw UnknownHostException(name)
+            calls.incrementAndGet()
+            fresh
+        }.use { dns ->
+            repeat(2_048) { index ->
+                val dial = dns.session()
+                dial.lookup("mac-$index.local")
+                assertEquals(1, dns.watchedNameCount)
+                dial.end(AttemptEnd.CONNECTED)
+            }
+            assertEquals(0, dns.watchedNameCount)
+            repeat(2_048) {
+                dns.routeMayHaveChanged()
+                assertEquals(fresh, dns.lookup(host))
+            }
+            assertEquals(4_096, calls.get())
+            assertEquals(0, dns.watchedNameCount)
+            time.set(SECONDS.toNanos(3_600))
+            assertFailsWith<UnknownHostException> { dns.lookup("failed.local") }
+            assertEquals(0, dns.watchedNameCount)
+        }
+    }
+
+    @Test fun watchesAreSharedAcrossDialsAndReleasedOnExpiryEndAndClose() {
+        val time = AtomicLong()
+        val dns = LocalNameDns(time::get) { fresh }
+        dns.use {
+            val first = dns.session()
+            val second = dns.session()
+            first.lookup(host)
+            second.lookup(host.uppercase())
+            assertEquals(1, dns.watchedNameCount)
+            first.end(AttemptEnd.CLOSED)
+            assertEquals(1, dns.watchedNameCount)
+            time.set(SECONDS.toNanos(2))
+            second.lookup("other.local")
+            assertEquals(1, dns.watchedNameCount)
+            second.end(AttemptEnd.TERMINAL)
+            assertEquals(0, dns.watchedNameCount)
+            dns.session().lookup(host)
+            assertEquals(1, dns.watchedNameCount)
+        }
+        assertEquals(0, dns.watchedNameCount)
+    }
 
     @Test fun denialAfterTheOnlyWaiterTookAFallbackInvalidatesTheDialsChoice() {
         val workers = LookupWorkers(1)
@@ -47,139 +96,134 @@ class LocalDnsSessionTest {
         }
     }
 
+    private enum class Resume { BEFORE_DENIAL, AT_DEADLINE, WITH_TIME_LEFT }
+
     @Test fun aDelayedAdmissionWaiterCannotReuseTheDeniedFallback() {
-        val workers = LookupWorkers(1)
-        val callers = Executors.newSingleThreadExecutor()
-        val release = CountDownLatch(1)
-        val drained = CountDownLatch(1)
-        val waiting = CountDownLatch(1)
-        val resume = AtomicBoolean()
-        val delayed = ThreadLocal<Boolean>()
-        val calls = AtomicInteger()
-        val resolve = { _: String ->
-            if (calls.incrementAndGet() == 1) old else throw SecurityException("Local access denied")
-        }
-        LocalNameDns(resolve, 3_000, workers, { 0L }) { nanos ->
-            if (delayed.get() == true) {
-                waiting.countDown()
-                while (!resume.get()) await(10, MILLISECONDS)
-                false
-            } else awaitChange(this, nanos)
-        }.use { dns ->
-            try {
-                assertFailsWith<UnknownHostException> { atDeadline { dns.lookup(host) } }
-                assertTrue(workers.oneFinished.await(2, SECONDS))
-                dns.routeMayHaveChanged()
-                val dial = dns.session()
-                // A full queue leaves the first candidate holding the original cached lookup.
-                val busy = CountDownLatch(1)
-                workers.execute {
-                    busy.countDown()
-                    release.awaitDespiteCancellation()
-                }
-                assertTrue(busy.await(2, SECONDS))
-                repeat(workers.queue.remainingCapacity() - 1) { workers.execute {} }
-                workers.execute { drained.countDown() }
-                val first = callers.submit<UnknownHostException> {
-                    delayed.set(true)
-                    assertFailsWith<UnknownHostException> { dial.lookup(host) }
-                }
-                assertTrue(waiting.await(2, SECONDS))
-                release.countDown()
-                assertTrue(drained.await(2, SECONDS))
-                // Another candidate submits validation and takes the fallback. Wait for the denial to publish.
-                assertEquals(old, atDeadline { dial.lookup(host) })
-                workers.submit {}.get(2, SECONDS)
-                resume.set(true)
-                assertIs<TimeoutException>(first.get(2, SECONDS).cause)
-                assertEquals(2, calls.get())
-            } finally {
-                resume.set(true)
-                release.countDown()
-                callers.shutdownNow()
-            }
-        }
+        checkAdmissionDenial(Resume.AT_DEADLINE, MILLISECONDS.toNanos(34_900))
     }
 
     @Test fun aFallbackTakenThroughAnExpiredCacheEntryDoesNotSurviveADenial() {
-        checkDenialOfAnAnswerTheLookupNeverHeld(takenBeforeDenial = true)
+        checkAdmissionDenial(Resume.BEFORE_DENIAL)
     }
 
     @Test fun aWaiterHoldingAnExpiredCacheEntryCannotTakeItsAnswerAfterADenial() {
-        checkDenialOfAnAnswerTheLookupNeverHeld(takenBeforeDenial = false)
+        checkAdmissionDenial(Resume.AT_DEADLINE)
     }
 
-    private fun checkDenialOfAnAnswerTheLookupNeverHeld(takenBeforeDenial: Boolean) {
+    @Test fun anAdmissionWaiterWithTimeLeftStopsOnDenial() {
+        checkAdmissionDenial(Resume.WITH_TIME_LEFT)
+    }
+
+    @Test fun aDenialReachesAFallbackOneNanosecondBeforeGraceEnds() {
+        checkAdmissionDenial(Resume.BEFORE_DENIAL, SECONDS.toNanos(38) - 1)
+    }
+
+    private fun checkAdmissionDenial(
+        resume: Resume,
+        replacementAt: Long = MILLISECONDS.toNanos(35_100),
+    ) {
         val workers = LookupWorkers(1)
         val callers = Executors.newSingleThreadExecutor()
-        val release = CountDownLatch(1)
-        val drained = CountDownLatch(1)
-        val waiting = CountDownLatch(1)
         val deny = CountDownLatch(1)
-        val resume = AtomicBoolean()
-        val delayed = ThreadLocal<Boolean>()
+        val denied = SecurityException("Local access denied")
+        val delayed = DelayedDnsCaller(timeoutOnResume = resume != Resume.WITH_TIME_LEFT)
         val time = AtomicLong()
         val calls = AtomicInteger()
-        val resolve = { _: String ->
-            when (calls.incrementAndGet()) {
+        val resolve = { name: String ->
+            if (name != host) fresh else when (calls.incrementAndGet()) {
                 1 -> old
                 2 -> {
                     deny.awaitDespiteCancellation()
-                    throw SecurityException("Local access denied")
+                    throw denied
                 }
                 else -> fresh
             }
         }
-        LocalNameDns(resolve, 3_000, workers, time::get) { nanos ->
-            if (delayed.get() == true) {
-                waiting.countDown()
-                while (!resume.get()) await(10, MILLISECONDS)
-                false
-            } else awaitChange(this, nanos)
-        }.use { dns ->
+        LocalNameDns(resolve, 3_000, workers, time::get, delayed::await).use { dns ->
             try {
                 assertFailsWith<UnknownHostException> { atDeadline { dns.lookup(host) } }
                 assertTrue(workers.oneFinished.await(2, SECONDS))
                 dns.routeMayHaveChanged()
                 val dial = dns.session()
-                // A full queue leaves the first candidate holding the cached lookup just before its answer expires.
                 time.set(MILLISECONDS.toNanos(34_900))
-                val busy = CountDownLatch(1)
-                workers.execute {
-                    busy.countDown()
-                    release.awaitDespiteCancellation()
+                val first = workers.withFullQueue { delayed.start(callers) { dial.lookup(host) } }
+
+                // If the cache entry expires, only the first candidate can still take the fallback.
+                time.set(replacementAt)
+                if (replacementAt >= SECONDS.toNanos(35)) {
+                    assertEquals(fresh, dns.lookup("unrelated.local"))
+                    assertFailsWith<UnknownHostException> { atDeadline { dial.lookup(host) } }
+                } else {
+                    assertEquals(old, atDeadline { dial.lookup(host) })
                 }
-                assertTrue(busy.await(2, SECONDS))
-                repeat(workers.queue.remainingCapacity() - 1) { workers.execute {} }
-                workers.execute { drained.countDown() }
-                val first = callers.submit<List<InetAddress>> {
-                    delayed.set(true)
-                    dial.lookup(host)
-                }
-                assertTrue(waiting.await(2, SECONDS))
-                release.countDown()
-                assertTrue(drained.await(2, SECONDS))
-                // The next candidate starts after expiry, so its replacement lookup never holds the old answer.
-                time.set(MILLISECONDS.toNanos(35_100))
-                assertFailsWith<UnknownHostException> { atDeadline { dial.lookup(host) } }
-                if (takenBeforeDenial) {
-                    resume.set(true)
+                if (resume == Resume.BEFORE_DENIAL) {
+                    delayed.resume()
                     assertEquals(old, first.get(2, SECONDS))
                 }
                 deny.countDown()
                 workers.submit {}.get(2, SECONDS)
-                if (!takenBeforeDenial) {
-                    resume.set(true)
+                if (resume != Resume.BEFORE_DENIAL) {
+                    delayed.resume()
                     val failure = assertFailsWith<ExecutionException> { first.get(2, SECONDS) }
-                    assertIs<TimeoutException>(failure.cause?.cause, "The waiter took the fallback after a denial")
+                    val cause = assertIs<UnknownHostException>(failure.cause).cause
+                    if (resume == Resume.AT_DEADLINE) assertIs<TimeoutException>(cause) else assertSame(denied, cause)
                 }
                 assertEquals(2, calls.get())
                 assertEquals(fresh, dial.lookup(host), "A later candidate reused the fallback after a denial")
                 assertEquals(3, calls.get())
             } finally {
-                resume.set(true)
-                release.countDown()
+                delayed.resume()
                 deny.countDown()
+                callers.shutdownNow()
+            }
+        }
+    }
+
+    @Test fun aPendingCallerDoesNotRestartDnsAfterDenialDuringSleep() {
+        checkPendingCaller(evict = false)
+    }
+
+    @Test fun aPendingCallerDoesNotRestartDnsAfterDenialFollowingEviction() {
+        checkPendingCaller(evict = true)
+    }
+
+    private fun checkPendingCaller(evict: Boolean) {
+        val time = AtomicLong()
+        val denied = SecurityException("Local access denied")
+        val calls = AtomicInteger()
+        val workers = LookupWorkers(1)
+        val callers = Executors.newSingleThreadExecutor()
+        val delayed = DelayedDnsCaller()
+        val resolve = { name: String ->
+            if (!name.equals(host, ignoreCase = true)) fresh else when (calls.incrementAndGet()) {
+                1 -> old
+                2 -> throw denied
+                else -> fresh
+            }
+        }
+        LocalNameDns(resolve, 3_000, workers, time::get, delayed::await).use { dns ->
+            try {
+                val dial = dns.session()
+                val first = delayed.start(callers) { dial.lookup(host) }
+                assertTrue(workers.oneFinished.await(2, SECONDS))
+                // The first candidate still holds the successful lookup, with time left.
+                if (evict) {
+                    repeat(32) { dns.lookup("evict-$it.local") }
+                } else {
+                    time.set(MILLISECONDS.toNanos(35_100))
+                }
+                val failure = assertFailsWith<UnknownHostException> { dial.lookup(host.uppercase()) }
+                assertSame(denied, failure.cause)
+                assertEquals(2, calls.get())
+                delayed.resume()
+                val earlier = assertFailsWith<ExecutionException> { first.get(2, SECONDS) }
+                assertSame(denied, assertIs<UnknownHostException>(earlier.cause).cause)
+                assertEquals(2, calls.get(), "The earlier caller retried DNS after denial")
+                // Calls begun after the denial should still get their own permission check.
+                assertEquals(fresh, dial.lookup(host))
+                assertEquals(3, calls.get())
+            } finally {
+                delayed.resume()
                 callers.shutdownNow()
             }
         }
