@@ -38,6 +38,10 @@ internal class LocalDnsWorkers(
     private val outstanding = mutableSetOf<Query>()
     private val backupSubmissionLimit = maxOf(2, executor.corePoolSize - 1)
 
+    init {
+        require(executor.rejectedExecutionHandler !is ThreadPoolExecutor.CallerRunsPolicy)
+    }
+
     fun submit(
         hostname: String,
         session: Long,
@@ -46,7 +50,7 @@ internal class LocalDnsWorkers(
         finish: (Query, DnsResult, Long) -> Unit,
     ): Query? {
         // Absolute and relative spellings share a quota, but have separate DNS answers.
-        val workerKey = hostname.lowercase().removeSuffix(".")
+        val workerKey = hostname.lowercase().trimEnd('.')
         val sameName = outstanding.count { it.workerKey == workerKey }
         if (sameName >= MAX_QUERIES_PER_NAME) return null
         if (sameName > 0 && !validatingFreshAnswer && outstanding.size >= backupSubmissionLimit) return null
@@ -110,11 +114,15 @@ internal class LocalDnsWorkers(
         }
 
         fun retire() {
-            val previous = state
-            state = State.RETIRED
-            when (previous) {
-                State.QUEUED -> if (executor.remove(this)) release()
-                State.RUNNING -> task.cancel(true)
+            when (state) {
+                State.QUEUED -> {
+                    state = State.RETIRED
+                    if (executor.remove(this)) release()
+                }
+                State.RUNNING -> {
+                    state = State.RETIRED
+                    task.cancel(true)
+                }
                 else -> error("Query already retired")
             }
         }
