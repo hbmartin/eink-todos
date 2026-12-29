@@ -43,6 +43,9 @@ internal class DnsAnswer(
         return at - completedAt >= unusedLifetime
     }
 
+    // No caller can take this answer again, whenever its wait began. The fallback grace lasts at most one timeout.
+    fun spent(at: Long, timeoutNanos: Long) = expired(if (isUsed) at else at - timeoutNanos)
+
     // Only an unused answer that was fresh at the start of this wait gets the bounded fallback grace.
     // The grace never extends a used answer or gives an expired answer priority for a reserved worker.
     fun eligible(at: Long, waitStartedAt: Long, route: Long, timeoutNanos: Long): Boolean {

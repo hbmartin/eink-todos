@@ -49,6 +49,8 @@ class LocalNameDns internal constructor(
     private val pool = LocalDnsWorkers(workers, lock, changed, now, resolve)
     private val timeoutNanos = MILLISECONDS.toNanos(timeoutMs)
     private val lookups = linkedMapOf<String, Lookup>()
+    // Every answer a caller could still take, by hostname. Callers and dials keep answers that no lookup holds.
+    private val answers = mutableMapOf<String, MutableList<DnsAnswer>>()
     private var nextSession = 0L
     private var routeSession = 0L
     private var closed = false
@@ -67,7 +69,6 @@ class LocalNameDns internal constructor(
         private val interested = mutableSetOf<Long>()
         private var firstRetrySession: Long? = null
         private val queries = mutableListOf<LocalDnsWorkers.Query>()
-        private val acceptedFallbacks = mutableSetOf<DnsAnswer>()
         private var latest: LocalDnsWorkers.Query? = null
         private var earlierWaitStartedAt = 0L
         var result: DnsResult? = null
@@ -77,11 +78,6 @@ class LocalNameDns internal constructor(
         fun attach(session: Long) {
             if (result != null || !interested.add(session)) return
             if (firstRetrySession?.let { session >= it } == true) firstRetrySession = null
-        }
-
-        // A caller may carry its own eligible fallback into a replacement lookup that has no earlier answer.
-        fun recordFallback(answer: DnsAnswer) {
-            if (result == null) acceptedFallbacks.add(answer)
         }
 
         /** A caller timeout alone does not end an attempt. A later IP win can still withdraw its queued work. */
@@ -126,10 +122,10 @@ class LocalNameDns internal constructor(
             check(queries.remove(query))
             val previousRoute = query.session < routeSession
             if (outcome is DnsResult.Denied && !previousRoute) {
-                // Dials and admission waiters can still hold these exact answers after cache eviction.
-                // Invalidate them at publication, before a later lookup can supply a new answer.
-                earlier?.invalidate()
-                acceptedFallbacks.forEach { it.invalidate() }
+                // Dials and admission waiters can hold answers this lookup never did, such as one taken through
+                // an expired cache entry. Invalidate every earlier answer for the name at publication, before a
+                // later lookup can supply a new one.
+                answers.remove(key)?.forEach { it.invalidate() }
                 settle(outcome)
                 lookups.remove(key, this)
                 return
@@ -140,6 +136,7 @@ class LocalNameDns internal constructor(
             retireQueries { it.expired(at) }
             val hasCurrentQuery = queries.any { it.session >= routeSession }
             if (outcome is DnsAnswer) {
+                track(key, outcome, at)
                 if (previousRoute && hasCurrentQuery) {
                     earlier = outcome
                     earlierWaitStartedAt = at
@@ -165,7 +162,6 @@ class LocalNameDns internal constructor(
         private fun settle(outcome: DnsResult) {
             result = outcome
             earlier = null
-            acceptedFallbacks.clear()
             interested.clear()
             firstRetrySession = null
             cancelQueries()
@@ -260,7 +256,6 @@ class LocalNameDns internal constructor(
                 if (id >= routeSession && accepted[key] !== answer) {
                     accepted.values.removeIf { it.expired(at) }
                     accepted[key] = answer
-                    observed?.recordFallback(answer)
                     answer.use(at, id)
                     changed.signalAll()
                 }
@@ -355,6 +350,15 @@ class LocalNameDns internal constructor(
         return lookup
     }
 
+    /** Lets a later denial reach an answer wherever it is held. Forgets answers that no caller can take anymore. */
+    private fun track(key: String, answer: DnsAnswer, at: Long) {
+        answers.values.removeIf { known ->
+            known.removeIf { it.spent(at, timeoutNanos) }
+            known.isEmpty()
+        }
+        answers.getOrPut(key, ::mutableListOf).add(answer)
+    }
+
     /** A VPN can change routes without changing networks. Keep pending work, but retire tried answers. */
     fun routeMayHaveChanged() {
         lock.withLock {
@@ -370,6 +374,7 @@ class LocalNameDns internal constructor(
             closed = true
             lookups.values.forEach { it.cancelQueries() }
             lookups.clear()
+            answers.clear()
             pool.shutdown()
             changed.signalAll()
         }

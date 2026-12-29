@@ -3,6 +3,7 @@ package me.haroldmartin.todos.sync
 import java.net.InetAddress
 import java.net.UnknownHostException
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit.MILLISECONDS
 import java.util.concurrent.TimeUnit.SECONDS
@@ -95,6 +96,90 @@ class LocalDnsSessionTest {
             } finally {
                 resume.set(true)
                 release.countDown()
+                callers.shutdownNow()
+            }
+        }
+    }
+
+    @Test fun aFallbackTakenThroughAnExpiredCacheEntryDoesNotSurviveADenial() {
+        checkDenialOfAnAnswerTheLookupNeverHeld(takenBeforeDenial = true)
+    }
+
+    @Test fun aWaiterHoldingAnExpiredCacheEntryCannotTakeItsAnswerAfterADenial() {
+        checkDenialOfAnAnswerTheLookupNeverHeld(takenBeforeDenial = false)
+    }
+
+    private fun checkDenialOfAnAnswerTheLookupNeverHeld(takenBeforeDenial: Boolean) {
+        val workers = LookupWorkers(1)
+        val callers = Executors.newSingleThreadExecutor()
+        val release = CountDownLatch(1)
+        val drained = CountDownLatch(1)
+        val waiting = CountDownLatch(1)
+        val deny = CountDownLatch(1)
+        val resume = AtomicBoolean()
+        val delayed = ThreadLocal<Boolean>()
+        val time = AtomicLong()
+        val calls = AtomicInteger()
+        val resolve = { _: String ->
+            when (calls.incrementAndGet()) {
+                1 -> old
+                2 -> {
+                    deny.awaitDespiteCancellation()
+                    throw SecurityException("Local access denied")
+                }
+                else -> fresh
+            }
+        }
+        LocalNameDns(resolve, 3_000, workers, time::get) { nanos ->
+            if (delayed.get() == true) {
+                waiting.countDown()
+                while (!resume.get()) await(10, MILLISECONDS)
+                false
+            } else awaitChange(this, nanos)
+        }.use { dns ->
+            try {
+                assertFailsWith<UnknownHostException> { atDeadline { dns.lookup(host) } }
+                assertTrue(workers.oneFinished.await(2, SECONDS))
+                dns.routeMayHaveChanged()
+                val dial = dns.session()
+                // A full queue leaves the first candidate holding the cached lookup just before its answer expires.
+                time.set(MILLISECONDS.toNanos(34_900))
+                val busy = CountDownLatch(1)
+                workers.execute {
+                    busy.countDown()
+                    release.awaitDespiteCancellation()
+                }
+                assertTrue(busy.await(2, SECONDS))
+                repeat(workers.queue.remainingCapacity() - 1) { workers.execute {} }
+                workers.execute { drained.countDown() }
+                val first = callers.submit<List<InetAddress>> {
+                    delayed.set(true)
+                    dial.lookup(host)
+                }
+                assertTrue(waiting.await(2, SECONDS))
+                release.countDown()
+                assertTrue(drained.await(2, SECONDS))
+                // The next candidate starts after expiry, so its replacement lookup never holds the old answer.
+                time.set(MILLISECONDS.toNanos(35_100))
+                assertFailsWith<UnknownHostException> { atDeadline { dial.lookup(host) } }
+                if (takenBeforeDenial) {
+                    resume.set(true)
+                    assertEquals(old, first.get(2, SECONDS))
+                }
+                deny.countDown()
+                workers.submit {}.get(2, SECONDS)
+                if (!takenBeforeDenial) {
+                    resume.set(true)
+                    val failure = assertFailsWith<ExecutionException> { first.get(2, SECONDS) }
+                    assertIs<TimeoutException>(failure.cause?.cause, "The waiter took the fallback after a denial")
+                }
+                assertEquals(2, calls.get())
+                assertEquals(fresh, dial.lookup(host), "A later candidate reused the fallback after a denial")
+                assertEquals(3, calls.get())
+            } finally {
+                resume.set(true)
+                release.countDown()
+                deny.countDown()
                 callers.shutdownNow()
             }
         }
