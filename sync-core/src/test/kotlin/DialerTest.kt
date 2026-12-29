@@ -21,11 +21,14 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit.HOURS
 import java.util.concurrent.TimeUnit.MILLISECONDS
+import java.util.concurrent.TimeUnit.NANOSECONDS
 import java.util.concurrent.TimeUnit.SECONDS
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.locks.Condition
 import kotlin.test.*
 
 class DialerTest {
@@ -84,6 +87,151 @@ class DialerTest {
                     assertNotNull(preferred.takeRequest(1, SECONDS))
                     assertEquals(ip, winner.poll())
                 }
+            }
+        }
+    }
+
+    @Test fun anExpiredAnswerDoesNotRestartDnsAfterTheIpCandidateWins() {
+        checkStoppedAttempt(ipWins = true)
+    }
+
+    @Test fun anExpiredAnswerDoesNotRestartDnsAfterClosingTheDialer() {
+        checkStoppedAttempt(ipWins = false)
+    }
+
+    @Test fun aRetryableDisconnectKeepsQueuedDnsForTheNextAttempt() {
+        checkQueuedDns(HostEvent.OFFLINE)
+    }
+
+    @Test fun anIpWinWithdrawsQueuedDnsEvenAfterItsCallerTimedOut() {
+        checkQueuedDns(HostEvent.CONNECTED)
+    }
+
+    @Test fun terminalRejectionWithdrawsQueuedDns() {
+        checkQueuedDns(HostEvent.REJECTED)
+    }
+
+    private fun checkQueuedDns(outcome: HostEvent) {
+        val workers = ThreadPoolExecutor(1, 1, 0, SECONDS, LinkedBlockingQueue())
+        val release = CountDownLatch(1)
+        val calls = AtomicInteger()
+        val loopback = InetAddress.getByName("127.0.0.1")
+        val resolve = { _: String ->
+            calls.incrementAndGet()
+            listOf(loopback)
+        }
+        // Exhaust just the DNS caller's budget with its query still queued. The IP route decides the attempt.
+        LocalNameDns(resolve, 3_000, workers, now = { 0L }, awaitChange = { false }).use { dns ->
+            workers.execute { release.await() }
+            try {
+                server().use { mac ->
+                    val response = when (outcome) {
+                        HostEvent.CONNECTED -> syncUpgrade()
+                        HostEvent.REJECTED -> MockResponse(403)
+                        else -> MockResponse(503)
+                    }
+                    mac.enqueue(response)
+                    val name = endpoint("queued.local:${mac.port}")
+                    HostDialer(
+                        pairing(), { listOf(name, address(mac)) }, prefer = { it == name }, localDnsProvider = { dns },
+                    ) { event, _ -> events.offer(event) }.use { dialer ->
+                        val attempt = dialer.connect()
+                        expect(outcome)
+                        if (outcome == HostEvent.CONNECTED) attempt.get(2, SECONDS)
+                        else assertFailsWith<ExecutionException> { attempt.get(2, SECONDS) }
+                        val retained = if (outcome == HostEvent.OFFLINE) 1 else 0
+                        assertEquals(retained, workers.queue.size)
+                        release.countDown()
+                        workers.submit {}.get(2, SECONDS)
+                        if (retained == 1) assertEquals(listOf(loopback), dns.lookup(name.host))
+                        assertEquals(retained, calls.get())
+                    }
+                }
+            } finally {
+                release.countDown()
+            }
+        }
+    }
+
+    @Test fun anIpOnlyConnectionDoesNotRequestADnsSessionAtShutdown() {
+        server().use { mac ->
+            mac.enqueue(syncUpgrade())
+            HostDialer(pairing(), { listOf(address(mac)) }, localDnsProvider = { error("Unexpected DNS session") })
+                .use { it.connect().get(3, SECONDS) }
+        }
+    }
+
+    @Test fun aDnsPermissionDenialStillAllowsTheIpCandidateToConnect() {
+        val calls = AtomicInteger()
+        LocalNameDns {
+            calls.incrementAndGet()
+            throw SecurityException("Local access denied")
+        }.use { dns ->
+            server().use { mac ->
+                mac.enqueue(syncUpgrade())
+                val name = endpoint("denied.local:${mac.port}")
+                val ip = address(mac)
+                val winner = LinkedBlockingQueue<java.net.URI>()
+                HostDialer(
+                    pairing(), { listOf(name, ip) }, prefer = { it == name }, localDnsProvider = { dns },
+                ) { event, uri ->
+                    if (event == HostEvent.CONNECTED) winner.offer(uri)
+                }.use { dialer ->
+                    dialer.connect().get(3, SECONDS)
+                    assertEquals(ip, winner.poll())
+                    assertEquals(1, calls.get())
+                }
+            }
+        }
+    }
+
+    private fun checkStoppedAttempt(ipWins: Boolean) {
+        val now = AtomicLong()
+        val submitted = AtomicInteger()
+        val stored = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        val resumed = CountDownLatch(1)
+        val workers = object : ThreadPoolExecutor(2, 2, 0, SECONDS, LinkedBlockingQueue()) {
+            override fun execute(command: Runnable) {
+                submitted.incrementAndGet()
+                super.execute(command)
+            }
+
+            override fun afterExecute(task: Runnable, failure: Throwable?) = stored.countDown()
+        }
+        // Let the worker publish its result, but keep the OkHttp caller asleep until the attempt has ended.
+        fun awaitChange(condition: Condition, nanos: Long): Boolean {
+            if (resumed.count == 0L) return condition.await(nanos, NANOSECONDS)
+            while (resume.count > 0L) condition.await(10, MILLISECONDS)
+            resumed.countDown()
+            return true
+        }
+        val resolve = { _: String -> listOf(InetAddress.getByName("127.0.0.1")) }
+        // The Android network provider owns the resolver beyond the lifetime of any one dialer.
+        LocalNameDns(resolve, 3_000, workers, now::get, ::awaitChange).use { dns ->
+            try {
+                server().use { mac ->
+                    mac.enqueue(syncUpgrade())
+                    val name = endpoint("sleeping-mac.local:${mac.port}")
+                    val routes = if (ipWins) listOf(name, address(mac)) else listOf(name)
+                    HostDialer(pairing(), { routes }, prefer = { it == name }, localDnsProvider = { dns }).use { dialer ->
+                        val attempt = dialer.connect()
+                        assertTrue(stored.await(2, SECONDS))
+                        if (ipWins) attempt.get(2, SECONDS) else dialer.close()
+                        assertTrue(attempt.isDone)
+                        assertEquals(1, submitted.get())
+
+                        now.set(HOURS.toNanos(8))
+                        resume.countDown()
+                        assertTrue(resumed.await(2, SECONDS))
+                        // The waiter still holds the resolver lock at resumed.countDown(). Take that lock
+                        // after it has processed the stale result so all submissions are visible to this test.
+                        dns.session()
+                        assertEquals(1, submitted.get(), "A finished connection attempt submitted another DNS query")
+                    }
+                }
+            } finally {
+                resume.countDown()
             }
         }
     }
