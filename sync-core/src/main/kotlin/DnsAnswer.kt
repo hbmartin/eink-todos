@@ -22,6 +22,7 @@ internal class DnsAnswer(
 ) : DnsResult {
     private var usedAt: Long? = null
     private var usedBySession: Long? = null
+    private var invalidated = false
     val isUsed get() = usedAt != null
 
     fun use(at: Long, session: Long) {
@@ -32,7 +33,12 @@ internal class DnsAnswer(
 
     fun wasUsedBefore(route: Long) = usedBySession?.let { it < route } == true
 
+    fun invalidate() {
+        invalidated = true
+    }
+
     fun expired(at: Long): Boolean {
+        if (invalidated) return true
         usedAt?.let { return at - it >= reuseLifetime }
         return at - completedAt >= unusedLifetime
     }

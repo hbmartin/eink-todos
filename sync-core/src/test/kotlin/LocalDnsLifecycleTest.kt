@@ -427,6 +427,14 @@ class LocalDnsLifecycleTest {
     }
 
     @Test fun aCallerKeepsItsEligibleFallbackWhenJoiningALaterCallersReplacement() {
+        checkReplacementFallback(denied = false)
+    }
+
+    @Test fun aReplacementDenialInvalidatesAFallbackCarriedByOneCaller() {
+        checkReplacementFallback(denied = true)
+    }
+
+    private fun checkReplacementFallback(denied: Boolean) {
         val earlierStarted = CountDownLatch(1)
         val earlier = CountDownLatch(1)
         val validatorStarted = CountDownLatch(1)
@@ -446,7 +454,8 @@ class LocalDnsLifecycleTest {
                 return true
             }
             joinedReplacement.countDown()
-            return awaitChange(condition, nanos)
+            // In the denial case, the first caller reaches its deadline before the replacement returns.
+            return !denied && awaitChange(condition, nanos)
         }
         val resolve = { _: String ->
             when (calls.incrementAndGet()) {
@@ -460,11 +469,13 @@ class LocalDnsLifecycleTest {
                     validator.await()
                     old
                 }
-                else -> {
+                3 -> {
                     replacementStarted.countDown()
                     replacement.await()
+                    if (denied) throw SecurityException("Local access denied")
                     throw UnknownHostException(host)
                 }
+                else -> fresh
             }
         }
         LocalNameDns(resolve, 3_000, workers, time::get, ::heldAwait).use { dns ->
@@ -497,16 +508,23 @@ class LocalDnsLifecycleTest {
                 val second = callers.waitForDns { dns.lookup(host) }
                 assertTrue(replacementStarted.await(2, SECONDS))
 
-                // Candidate 1 resumes, joins Q3, and still falls back to old when Q3 fails with a DNS error.
+                // Only candidate 1 can take the fallback, either at timeout or on an ordinary DNS failure.
                 resumeFirst.set(true)
                 assertTrue(joinedReplacement.await(2, SECONDS))
+                if (denied) assertEquals(old, first.get(2, SECONDS))
                 replacement.countDown()
 
-                assertEquals(old, first.get(2, SECONDS))
                 val failure = assertFailsWith<ExecutionException> { second.get(2, SECONDS) }
-                val cause = assertIs<UnknownHostException>(assertIs<UnknownHostException>(failure.cause).cause)
-                assertEquals(host, cause.message)
-                assertEquals(3, calls.get())
+                val cause = assertIs<UnknownHostException>(failure.cause).cause
+                if (denied) {
+                    assertIs<SecurityException>(cause)
+                    assertEquals(fresh, dial.lookup(host))
+                    assertEquals(4, calls.get())
+                } else {
+                    assertEquals(old, first.get(2, SECONDS))
+                    assertEquals(host, assertIs<UnknownHostException>(cause).message)
+                    assertEquals(3, calls.get())
+                }
             } finally {
                 resumeFirst.set(true)
                 earlier.countDown()
@@ -579,8 +597,8 @@ class LocalDnsLifecycleTest {
             while (!resume.get()) condition.await(10, MILLISECONDS)
             return true
         }
-        val resolve = { _: String ->
-            when (calls.incrementAndGet()) {
+        val resolve = { name: String ->
+            if (name != host) fresh else when (calls.incrementAndGet()) {
                 1 -> old
                 2 -> {
                     started.countDown()
@@ -606,9 +624,13 @@ class LocalDnsLifecycleTest {
 
                 release.countDown()
                 assertTrue(workers.twoFinished.await(2, SECONDS))
+                // The denial has been published, but the original waiter has not observed it yet.
+                assertEquals(fresh, dial.lookup(host))
                 resume.set(true)
                 val failure = assertFailsWith<ExecutionException> { waiting.get(2, SECONDS) }
                 assertSame(denied, assertIs<UnknownHostException>(failure.cause).cause)
+                // Evict the network copy. The delayed waiter must leave the dial's newer answer intact.
+                repeat(32) { dns.lookup("evict-$it.local") }
                 assertEquals(fresh, dial.lookup(host))
                 assertEquals(3, calls.get())
             } finally {

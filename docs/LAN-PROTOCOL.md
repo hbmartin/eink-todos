@@ -10,7 +10,7 @@ Android asks for local network access on API 37+ before discovery or dialing. It
 
 ### Resolving `.local` names during sync
 
-Each DNS caller has one three-second budget for waiting for a slot, resolving the name and retrying expired work. A query expires 45 seconds after submission, including time in the queue. Device sleep ages queries and answers. A worker skips an expired query before calling Android. On wake or completion, the resolver checks all queries for that name. If none can still answer, callers with time left can share a replacement. An expired query cannot overwrite the replacement.
+Each DNS caller has one three-second budget starting when it calls the resolver. This includes waiting for the resolver lock, waiting for a slot, resolving the name and retrying expired work. A query expires 45 seconds after submission, including time in the queue. Device sleep ages queries and answers. A worker skips an expired query before calling Android. On wake or completion, the resolver checks all queries for that name. If none can still answer, callers with time left can share a replacement. An expired query cannot overwrite the replacement.
 
 Each network resolver has five workers, 16 queue slots and room for 32 tracked lookups. At most two queries can be outstanding for one name, including canceled native calls that have yet to return. Absolute and relative spellings share this limit but keep separate answers. A later dial can add a backup once a query has been pending for three seconds. Backups leave a worker for another name. If none can be spared, the dial waits for the earlier query and sends its own as soon as it can.
 
@@ -18,8 +18,8 @@ Ending a dial stops its callers from waiting, submitting queries or marking answ
 
 | Dial outcome | Queued queries |
 | --- | --- |
-| Retryable failure (`OFFLINE`) | Keep submitted queries for automatic reconnection until their original expiry. |
-| Connection established, dialer closed, access rejected or revoked, or Mac update required | Discard queries that no other active dial needs, even if a worker just took them off the queue. |
+| Retryable failure (`OFFLINE`) | Keep submitted queries for automatic reconnection. Only a dial created after the failure can take over this work. The original expiry still applies. |
+| Connection established, dialer closed, access rejected or revoked, or Mac update required | Discard queries unless another active dial needs them or they are still reserved for reconnection. This applies even if a worker just took them off the queue. |
 
 ### Network changes and answer selection
 
@@ -29,7 +29,7 @@ A VPN dial that finds an unused answer from an earlier route waits for a slot to
 
 If the earlier answer had already expired when the dial started waiting, it cannot serve as a fallback. A pending query from the previous route can still prompt a new query under the usual worker reserve. A dial that joins a pending query without needing its own uses the first answer it receives.
 
-An active query on the current route that reports `SecurityException` immediately fails that hostname lookup, even if the query aged out during sleep. The resolver preserves the cause and skips both fallback and retry. Other names, IP candidates and future lookups remain independent. A denial from a retired query or a previous route cannot fail a new lookup. Unavailable network capabilities alone indicate an unknown route.
+An active query on the current route that reports `SecurityException` immediately fails that hostname lookup, even if the query aged out during sleep. The resolver preserves the cause and skips both fallback and retry. A denial also prevents later candidates from reusing a fallback accepted while that query was pending, even if all callers already returned. Other names, IP candidates and future lookups remain independent. A denial from a retired query or a previous route cannot fail a new lookup. Unavailable network capabilities alone indicate an unknown route.
 
 Candidates for the same hostname in one dial share the first eligible answer the dial accepts, including a fallback. Selection and acceptance use the same clock reading. Acceptance wakes candidates waiting for a worker or a DNS result. Reuse ends exactly two seconds after first use. A slow validation query can still finish and supply a newer answer to a later dial.
 

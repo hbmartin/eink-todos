@@ -65,8 +65,9 @@ class LocalNameDns internal constructor(
         private var earlier: DnsAnswer? = null,
     ) {
         private val interested = mutableSetOf<Long>()
-        private var retainedBySession: Long? = null
+        private var firstRetrySession: Long? = null
         private val queries = mutableListOf<LocalDnsWorkers.Query>()
+        private val acceptedFallbacks = mutableSetOf<DnsAnswer>()
         private var latest: LocalDnsWorkers.Query? = null
         private var earlierWaitStartedAt = 0L
         var result: DnsResult? = null
@@ -74,19 +75,24 @@ class LocalNameDns internal constructor(
         val completed get() = result as? DnsAnswer
 
         fun attach(session: Long) {
-            if (result != null) return
-            if (retainedBySession?.let { session > it } == true) retainedBySession = null
-            interested.add(session)
+            if (result != null || !interested.add(session)) return
+            if (firstRetrySession?.let { session >= it } == true) firstRetrySession = null
+        }
+
+        // A caller may carry its own eligible fallback into a replacement lookup that has no earlier answer.
+        fun recordFallback(answer: DnsAnswer) {
+            if (result == null) acceptedFallbacks.add(answer)
         }
 
         /** A caller timeout alone does not end an attempt. A later IP win can still withdraw its queued work. */
         fun detach(session: Long, reason: AttemptEnd): Boolean {
             if (!interested.remove(session)) return false
             if (reason == AttemptEnd.OFFLINE) {
-                retainedBySession = maxOf(retainedBySession ?: session, session)
+                // Any dial created before this failure is concurrent, even if its first candidate arrives later.
+                firstRetrySession = nextSession
                 return false
             }
-            if (interested.isNotEmpty() || retainedBySession != null) return false
+            if (interested.isNotEmpty() || firstRetrySession != null) return false
             retireQueries { it.queued }
             if (queries.isNotEmpty()) return false
             // Withdrawing a queued validator must neither lose the old answer nor count as validation.
@@ -120,6 +126,10 @@ class LocalNameDns internal constructor(
             check(queries.remove(query))
             val previousRoute = query.session < routeSession
             if (outcome is DnsResult.Denied && !previousRoute) {
+                // Dials and admission waiters can still hold these exact answers after cache eviction.
+                // Invalidate them at publication, before a later lookup can supply a new answer.
+                earlier?.invalidate()
+                acceptedFallbacks.forEach { it.invalidate() }
                 settle(outcome)
                 lookups.remove(key, this)
                 return
@@ -155,8 +165,9 @@ class LocalNameDns internal constructor(
         private fun settle(outcome: DnsResult) {
             result = outcome
             earlier = null
+            acceptedFallbacks.clear()
             interested.clear()
-            retainedBySession = null
+            firstRetrySession = null
             cancelQueries()
             changed.signalAll()
         }
@@ -212,7 +223,7 @@ class LocalNameDns internal constructor(
         }
 
         override fun lookup(hostname: String): List<InetAddress> = try {
-            lock.withLock { Caller(hostname).awaitAnswer().addresses }
+            Caller(hostname).resolve()
         } catch (failure: ExecutionException) {
             throw lookupFailure(hostname, failure.cause ?: failure)
         } catch (failure: Exception) {
@@ -222,14 +233,25 @@ class LocalNameDns internal constructor(
 
         /** Admission, native DNS and retries share one deadline. Elapsed time including sleep ages answers. */
         private inner class Caller(private val hostname: String) {
-            private val start = now()
             private val deadline = System.nanoTime() + timeoutNanos
+            private val start = now()
             private val key = hostname.lowercase()
             // Keep a reference across cache eviction. Once admitted, wait for this lookup to settle before
             // considering a retry, even if unrelated workers wake us or capacity becomes available.
             private var observed: Lookup? = null
             private var fallbackAnswer: DnsAnswer? = null
             private var waitingFor = WaitFor.ADMISSION
+
+            fun resolve(): List<InetAddress> {
+                if (!lock.tryLock(deadline - System.nanoTime(), NANOSECONDS)) {
+                    throw TimeoutException("Waiting for DNS for $hostname")
+                }
+                return try {
+                    awaitAnswer().addresses
+                } finally {
+                    lock.unlock()
+                }
+            }
 
             /** Every return path checks and records eligibility at the same instant under the resolver lock. */
             private fun accept(answer: DnsAnswer?, at: Long): DnsAnswer? {
@@ -238,6 +260,7 @@ class LocalNameDns internal constructor(
                 if (id >= routeSession && accepted[key] !== answer) {
                     accepted.values.removeIf { it.expired(at) }
                     accepted[key] = answer
+                    observed?.recordFallback(answer)
                     answer.use(at, id)
                     changed.signalAll()
                 }
@@ -253,7 +276,7 @@ class LocalNameDns internal constructor(
                 return existing.completed?.takeIf { !existing.needsQuery(id, at) }
             }
 
-            fun awaitAnswer(): DnsAnswer {
+            private fun awaitAnswer(): DnsAnswer {
                 var timedOut = false
                 while (!closed && ended == null) {
                     val at = now()
@@ -261,11 +284,7 @@ class LocalNameDns internal constructor(
                     if (lookup != null && lookup.expire(at)) lookups.remove(key, lookup)
                     // A current denial ends this resolution, even if a sibling has since accepted a fallback.
                     val outcome = lookup?.result
-                    if (outcome is DnsResult.Denied) {
-                        accepted.remove(key)
-                        fallbackAnswer = null
-                        throw ExecutionException(outcome.cause)
-                    }
+                    if (outcome is DnsResult.Denied) throw ExecutionException(outcome.cause)
                     accept(accepted[key], at)?.let { return it }
                     if (waitingFor == WaitFor.RESULT && outcome != null) {
                         if (outcome is DnsResult.Failed) {
