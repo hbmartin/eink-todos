@@ -228,6 +228,7 @@ class LocalNameDns internal constructor(
             // Keep a reference across cache eviction. Once admitted, wait for this lookup to settle before
             // considering a retry, even if unrelated workers wake us or capacity becomes available.
             private var observed: Lookup? = null
+            private var fallbackAnswer: DnsAnswer? = null
             private var waitingFor = WaitFor.ADMISSION
 
             /** Every return path checks and records eligibility at the same instant under the resolver lock. */
@@ -262,11 +263,14 @@ class LocalNameDns internal constructor(
                     val outcome = lookup?.result
                     if (outcome is DnsResult.Denied) {
                         accepted.remove(key)
+                        fallbackAnswer = null
                         throw ExecutionException(outcome.cause)
                     }
                     accept(accepted[key], at)?.let { return it }
                     if (waitingFor == WaitFor.RESULT && outcome != null) {
-                        if (outcome is DnsResult.Failed) throw ExecutionException(outcome.cause)
+                        if (outcome is DnsResult.Failed) {
+                            return accept(fallbackAnswer, at) ?: throw ExecutionException(outcome.cause)
+                        }
                         val needsValidation = outcome is DnsAnswer && id >= routeSession &&
                             lookup.needsValidationAfterExpiry(id, at)
                         if (needsValidation) {
@@ -283,16 +287,18 @@ class LocalNameDns internal constructor(
                         throw CancellationException("DNS dial was replaced")
                     }
                     if (timedOut || deadline - System.nanoTime() <= 0) {
-                        val fallback = if (observed != null) observed?.fallback() else cachedAnswer(at)
-                        return accept(fallback, at)
+                        val candidate = if (observed != null) observed?.fallback() else cachedAnswer(at)
+                        return (accept(candidate, at) ?: accept(fallbackAnswer, at))
                             ?: throw TimeoutException("Waiting for DNS for $hostname")
                     }
                     if (waitingFor == WaitFor.ADMISSION) {
                         // Even an evicted lookup can hold an answer already used on this route.
                         accept(observed?.completed?.takeIf { it.isUsed }, at)?.let { return it }
+                        val previousFallback = observed?.fallback()?.takeIf { !it.isUsed && it.usable(at, start) }
                         val joined = findOrStartLookup(key, hostname, id, at, start, observed)
                         if (joined != null) waitingFor = WaitFor.RESULT
                         observed = joined ?: lookups[key] ?: observed
+                        if (previousFallback != null) fallbackAnswer = previousFallback
                         observed?.attach(id)
                         accept(joined?.completed, at)?.let { return it }
                     }

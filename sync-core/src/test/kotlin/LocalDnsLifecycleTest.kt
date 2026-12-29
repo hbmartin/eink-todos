@@ -426,6 +426,96 @@ class LocalDnsLifecycleTest {
         }
     }
 
+    @Test fun aCallerKeepsItsEligibleFallbackWhenJoiningALaterCallersReplacement() {
+        val earlierStarted = CountDownLatch(1)
+        val earlier = CountDownLatch(1)
+        val validatorStarted = CountDownLatch(1)
+        val validator = CountDownLatch(1)
+        val replacementStarted = CountDownLatch(1)
+        val replacement = CountDownLatch(1)
+        val waitingStarted = CountDownLatch(1)
+        val joinedReplacement = CountDownLatch(1)
+        val resumeFirst = AtomicBoolean()
+        val firstThread = AtomicReference<Thread>()
+        val workers = LookupWorkers(2)
+        fun heldAwait(condition: Condition, nanos: Long): Boolean {
+            if (Thread.currentThread() !== firstThread.get()) return awaitChange(condition, nanos)
+            if (!resumeFirst.get()) {
+                waitingStarted.countDown()
+                while (!resumeFirst.get()) condition.await(10, MILLISECONDS)
+                return true
+            }
+            joinedReplacement.countDown()
+            return awaitChange(condition, nanos)
+        }
+        val resolve = { _: String ->
+            when (calls.incrementAndGet()) {
+                1 -> {
+                    earlierStarted.countDown()
+                    earlier.await()
+                    old
+                }
+                2 -> {
+                    validatorStarted.countDown()
+                    validator.await()
+                    old
+                }
+                else -> {
+                    replacementStarted.countDown()
+                    replacement.await()
+                    throw UnknownHostException(host)
+                }
+            }
+        }
+        LocalNameDns(resolve, 3_000, workers, time::get, ::heldAwait).use { dns ->
+            try {
+                assertFailsWith<UnknownHostException> { atDeadline { dns.lookup(host) } }
+                assertTrue(earlierStarted.await(2, SECONDS))
+                time.set(SECONDS.toNanos(4))
+                dns.routeMayHaveChanged()
+                val dial = dns.session()
+                assertFailsWith<UnknownHostException> { atDeadline { dial.lookup(host) } }
+                assertTrue(validatorStarted.await(2, SECONDS))
+                time.set(MILLISECONDS.toNanos(13_500))
+                earlier.countDown()
+                assertTrue(workers.oneFinished.await(2, SECONDS))
+
+                // Candidate 1 starts at 48s while old is fresh (34.5s old), joining Q2 in WaitFor.RESULT.
+                time.set(SECONDS.toNanos(48))
+                val first = callers.submit<List<InetAddress>> {
+                    firstThread.set(Thread.currentThread())
+                    dial.lookup(host)
+                }
+                assertTrue(waitingStarted.await(2, SECONDS))
+
+                // At 49s, Q2 expires and old is 35.5s old (past unused cache lifetime, within Candidate 1's grace).
+                time.set(SECONDS.toNanos(49))
+                validator.countDown()
+                assertTrue(workers.twoFinished.await(2, SECONDS))
+
+                // A later caller starts at 49s (after cache expiry) and submits Q3 without old as fallback.
+                val second = callers.waitForDns { dns.lookup(host) }
+                assertTrue(replacementStarted.await(2, SECONDS))
+
+                // Candidate 1 resumes, joins Q3, and still falls back to old when Q3 fails with a DNS error.
+                resumeFirst.set(true)
+                assertTrue(joinedReplacement.await(2, SECONDS))
+                replacement.countDown()
+
+                assertEquals(old, first.get(2, SECONDS))
+                val failure = assertFailsWith<ExecutionException> { second.get(2, SECONDS) }
+                val cause = assertIs<UnknownHostException>(assertIs<UnknownHostException>(failure.cause).cause)
+                assertEquals(host, cause.message)
+                assertEquals(3, calls.get())
+            } finally {
+                resumeFirst.set(true)
+                earlier.countDown()
+                validator.countDown()
+                replacement.countDown()
+            }
+        }
+    }
+
     @Test fun anOfflineAttemptKeepsASharedQueuedQueryEvenIfAnotherAttemptEndsLater() {
         val workers = LookupWorkers(1)
         resolver(workers).use { dns ->
