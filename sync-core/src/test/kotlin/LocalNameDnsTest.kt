@@ -8,7 +8,6 @@ import java.util.concurrent.CancellationException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutionException
-import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
 import java.util.concurrent.LinkedBlockingQueue
@@ -33,61 +32,6 @@ import kotlin.test.assertTrue
 class LocalNameDnsTest {
     private val address = InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))
     private val oldAddress = InetAddress.getByAddress(byteArrayOf(192.toByte(), 0, 2, 21))
-
-    // Observe the actual wait under the resolver lock. A caller can exhaust its budget independently
-    // of the elapsed-time clock used to age native queries and answers.
-    private val deadlineReached = ThreadLocal<() -> Boolean>()
-
-    private fun awaitChange(condition: Condition, nanos: Long): Boolean =
-        deadlineReached.get()?.invoke() != true && condition.await(nanos, NANOSECONDS)
-
-    private fun <T> atDeadline(block: () -> T): T {
-        deadlineReached.set { true }
-        return try {
-            block()
-        } finally {
-            deadlineReached.remove()
-        }
-    }
-
-    private fun ExecutorService.waitForDns(
-        expired: () -> Boolean = { false },
-        lookup: () -> List<InetAddress>,
-    ): Future<List<InetAddress>> {
-        val waiting = CountDownLatch(1)
-        val answer = submit<List<InetAddress>> {
-            deadlineReached.set {
-                waiting.countDown()
-                expired()
-            }
-            try {
-                lookup()
-            } finally {
-                deadlineReached.remove()
-            }
-        }
-        assertTrue(waiting.await(2, SECONDS), "Caller did not start waiting for DNS")
-        return answer
-    }
-
-    private class LookupWorkers(size: Int) : ThreadPoolExecutor(size, size, 30, SECONDS, ArrayBlockingQueue(16)) {
-        val oneFinished = CountDownLatch(1)
-        val twoFinished = CountDownLatch(2)
-        override fun afterExecute(task: Runnable, failure: Throwable?) {
-            oneFinished.countDown()
-            twoFinished.countDown()
-        }
-    }
-
-    private fun CountDownLatch.awaitDespiteCancellation() {
-        while (count > 0) {
-            try {
-                await()
-            } catch (_: InterruptedException) {
-                // Native DNS can stay blocked after FutureTask.cancel(true).
-            }
-        }
-    }
 
     @Test fun aSixthLookupWaitsForAWorker() {
         val callers = Executors.newFixedThreadPool(6)
@@ -140,6 +84,23 @@ class LocalNameDnsTest {
         } finally {
             release.countDown()
             dns.close()
+        }
+    }
+
+    @Test fun reuseEndsExactlyTwoSecondsAfterFirstUse() {
+        val limit = SECONDS.toNanos(2)
+        for (offset in -1L..1L) {
+            val now = AtomicLong()
+            val calls = AtomicInteger()
+            LocalNameDns(now::get) {
+                if (calls.incrementAndGet() == 1) listOf(oldAddress) else listOf(address)
+            }.use { dns ->
+                assertEquals(listOf(oldAddress), dns.lookup("mac.local"))
+                now.set(limit + offset)
+                val reused = offset < 0
+                assertEquals(listOf(if (reused) oldAddress else address), dns.lookup("mac.local"), "offset $offset")
+                assertEquals(if (reused) 1 else 2, calls.get(), "offset $offset")
+            }
         }
     }
 
@@ -889,6 +850,31 @@ class LocalNameDnsTest {
             } finally {
                 caller.shutdownNow()
             }
+        }
+    }
+
+    @Test fun sleepBeforeTheWorkerPublishesValidationFailureStillLeavesTimeToResolveAgain() {
+        val time = AtomicLong()
+        val workers = LookupWorkers(2)
+        val calls = AtomicInteger()
+        val resolver = { name: String ->
+            when (calls.incrementAndGet()) {
+                1 -> listOf(oldAddress)
+                2 -> {
+                    // The worker will observe the elapsed time jump while finishing the query.
+                    time.set(HOURS.toNanos(8))
+                    throw UnknownHostException(name)
+                }
+                else -> listOf(address)
+            }
+        }
+        LocalNameDns(resolver, 3_000, workers, time::get, ::awaitChange).use { dns ->
+            val name = "moving-mac.local"
+            assertFailsWith<UnknownHostException> { atDeadline { dns.lookup(name) } }
+            assertTrue(workers.oneFinished.await(2, SECONDS))
+            dns.routeMayHaveChanged()
+            assertEquals(listOf(address), dns.lookup(name))
+            assertEquals(3, calls.get())
         }
     }
 

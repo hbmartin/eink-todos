@@ -314,7 +314,7 @@ class HostDialer internal constructor(
     // All callbacks and the candidate set are serialized on this dialer.
     private inner class Attempt(candidates: List<URI>) {
         val future = CompletableFuture<Transport>()
-        private val localDns by lazy(LazyThreadSafetyMode.NONE) {
+        private val localDns = lazy(LazyThreadSafetyMode.NONE) {
             (localDnsProvider() ?: ownedDns.value).session()
         }
         private val preferred = candidates.firstOrNull(prefer)
@@ -339,7 +339,7 @@ class HostDialer internal constructor(
                 val request = Request.Builder().url(socketUrl(uri))
                     .header("Authorization", "Bearer " + pairing.secret)
                     .header("X-Todos-Features", FEATURES).build()
-                val dns = if (uri.isLocalName) localDns else Dns.SYSTEM
+                val dns = if (uri.isLocalName) localDns.value else Dns.SYSTEM
                 sockets.add(client(PinnedTrust(pairing.fingerprint), uri, dns)
                     .newWebSocket(request, Candidate(this, address, uri)))
             } catch (_: Exception) {
@@ -347,7 +347,11 @@ class HostDialer internal constructor(
             }
         }
 
-        fun stop() = fallback.stop()
+        fun stop(reason: AttemptEnd) {
+            fallback.stop()
+            // Obtaining a resolver can change the VPN route. An IP-only attempt must leave it alone.
+            if (localDns.isInitialized()) localDns.value.end(reason)
+        }
 
         fun failed(event: HostEvent, address: URI) {
             if (future.isDone) return
@@ -357,7 +361,7 @@ class HostDialer internal constructor(
                 if (address == preferred) fallback.release()
                 return
             }
-            stop()
+            stop(if (failure == HostEvent.OFFLINE) AttemptEnd.OFFLINE else AttemptEnd.TERMINAL)
             pending = null
             if (failure != HostEvent.OFFLINE) terminal = failure
             sockets.cancelOthers()
@@ -395,7 +399,7 @@ class HostDialer internal constructor(
             val transport = Transport({ bytes ->
                 if (!webSocket.send(bytes.toByteString())) throw IOException("Socket closed")
             }, { webSocket.cancel() })
-            attempt.stop()
+            attempt.stop(AttemptEnd.CONNECTED)
             sockets.cancelOthers(webSocket)
             pending = null
             active = transport
@@ -435,7 +439,7 @@ class HostDialer internal constructor(
         val (attempt, transport) = synchronized(this) {
             if (closed) return
             closed = true
-            pending?.stop()
+            pending?.stop(AttemptEnd.CLOSED)
             val detached = pending?.future to active
             pending = null
             active = null
