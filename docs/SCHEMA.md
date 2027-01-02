@@ -106,3 +106,11 @@ An editor keeps its original heads and text object IDs while its row can still t
 Back, a repeated tap, a widget row and **Needs a list** all return to the same editor and run this check. Saving creates one new todo in the chosen list. A todo that was deleted on the Mac without losing its list cannot be saved again. The editor keeps the text so that it can be copied.
 
 To verify, use a shared list containing a previously delivered item. Go offline, add one item from the app and one from the widget, then restart the app. Stop sharing that list on the Mac and reconnect. Both additions should survive another restart under **Needs a list**. The old item should remain gone. Reassign both to another list and reconnect repeatedly. Only two new items should appear on the Mac.
+
+## Reminders list colors
+
+The Mac writes an optional Automerge scalar string at `lists[id].ext["apple.reminders.color"]`. The dots belong to one literal key. The stable names are `red`, `orange`, `yellow`, `green`, `light-blue`, `blue`, `indigo`, `purple`, `pink`, `rose`, `brown` and `gray`. Each device chooses the display shade locally.
+
+A successful read of a custom color clears the key. Missing access or an unavailable color preserves the previous value. Readers use their default presentation for absent, unknown or malformed values and preserve the extension on edits. This remains schema v1 and uses the existing Automerge sync and checkpoint paths.
+
+JVM clients decode exact tokens into a nullable `TodoList.color` in sync-core. Include color in snapshot equality so a color-only sync refreshes Android list controls and editor destinations. Keep the original Automerge extension through edits and reloads, including unrecognized values. The CLI keeps its existing output format.

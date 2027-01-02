@@ -40,6 +40,7 @@ import me.haroldmartin.riso.RisoDialog
 import me.haroldmartin.riso.RisoOptionGroup
 import me.haroldmartin.riso.RisoTheme
 import me.haroldmartin.todos.sync.EditSession
+import me.haroldmartin.todos.sync.ListColor
 import me.haroldmartin.todos.sync.LocalState
 import me.haroldmartin.todos.sync.Priority
 import me.haroldmartin.todos.sync.TodoItem
@@ -231,7 +232,7 @@ private fun ListPicker(state: ScreenState, page: Browse) {
         if (state.local.drafts.orphaned.isNotEmpty()) {
             ListOption("Needs a list") { page.select(DRAFTS) }
         }
-        state.local.snapshot.lists.forEach { list -> ListOption(list.name) { page.select(list.id) } }
+        state.local.snapshot.lists.forEach { list -> ListOption(list.name, list.color) { page.select(list.id) } }
     }
 }
 
@@ -311,7 +312,9 @@ private fun ListControls(lists: List<TodoList>, page: Browse, open: (TodoItem) -
     }
     Column {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            RisoButton(onClick = { page.isPicking = true }, modifier = Modifier.weight(1f)) { Text("$name ▾") }
+            RisoButton(onClick = { page.isPicking = true }, modifier = Modifier.weight(1f)) {
+                ListLabel("$name ▾", current?.color)
+            }
             RisoButton(
                 onClick = { open(TodoItem("", current?.id ?: lists.singleOrNull()?.id.orEmpty(), "")) },
                 enabled = lists.isNotEmpty(),
@@ -347,8 +350,8 @@ private fun Summary(state: ScreenState) {
 }
 
 @Composable
-internal fun ListOption(name: String, select: () -> Unit) {
-    RisoButton(onClick = select, modifier = Modifier.fillMaxWidth()) { Text(name) }
+internal fun ListOption(name: String, color: ListColor? = null, select: () -> Unit) {
+    RisoButton(onClick = select, modifier = Modifier.fillMaxWidth()) { ListLabel(name, color) }
 }
 
 @Composable

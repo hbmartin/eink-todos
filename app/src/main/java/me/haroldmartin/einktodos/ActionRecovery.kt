@@ -231,7 +231,7 @@ internal fun ReviewActions(review: ActionReview, repository: TodoRepository) {
             modifier = Modifier.fillMaxWidth(),
             emphasis = RisoButtonEmphasis.Strong,
         ) { Text("Finish recovery") }
-        ListOption("Back", back)
+        ListOption("Back", select = back)
     }
 }
 
