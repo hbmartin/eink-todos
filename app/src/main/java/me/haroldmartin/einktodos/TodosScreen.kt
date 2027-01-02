@@ -38,6 +38,7 @@ import me.haroldmartin.riso.RisoCard
 import me.haroldmartin.riso.RisoCheckbox
 import me.haroldmartin.riso.RisoDialog
 import me.haroldmartin.riso.RisoOptionGroup
+import me.haroldmartin.riso.RisoSwitchRow
 import me.haroldmartin.riso.RisoTheme
 import me.haroldmartin.todos.sync.EditSession
 import me.haroldmartin.todos.sync.ListColor
@@ -70,6 +71,7 @@ internal class BrowserModel : ViewModel() {
     @Suppress("AvoidMutableCollections")
     private val pages = mutableStateListOf<Browse>()
     var pending by mutableStateOf<LaunchTarget?>(null)
+    var isPagingEnabled by mutableStateOf(false)
     val hasPrevious get() = pages.size > 1
 
     // Keep the target queued while the list screen shows connection status and access to Settings.
@@ -219,7 +221,7 @@ internal fun TodosScreen(repository: TodoRepository, state: ScreenState, browser
             selected != null && isQuickAdd -> WidgetAdd(selected, state.local, repository) { back() }
             selected != null -> key(selected) { Details(selected, state.local, repository) { back() } }
             page.isPicking -> ListPicker(state, page)
-            else -> TodoListView(state, page, repository) { browser.open(page, it) }
+            else -> TodoListView(state = state, page = page, repository = repository, browser = browser)
         }
     }
 }
@@ -250,42 +252,72 @@ private fun TodoListView(
     state: ScreenState,
     page: Browse,
     repository: TodoRepository,
-    onOpen: (EditSession) -> Unit,
+    browser: BrowserModel,
 ) {
     val scope = rememberCoroutineScope()
-    val open: (TodoItem) -> Unit = { item -> scope.launch { repository.edit(item)?.let(onOpen) } }
-    val rows = page.visible(state)
-    val drafts = state.local.drafts.orphaned
-    val isDraft = page.listId == DRAFTS
+    val open: (TodoItem) -> Unit = { item ->
+        scope.launch { repository.edit(item)?.let { browser.open(page, it) } }
+    }
+    val isSandbox = LocalContext.current.packageName.endsWith(".sandbox")
+    val isPagingEnabled = isSandbox && browser.isPagingEnabled
     Column {
         Summary(state)
         ListControls(state.local.snapshot.lists, page, open)
+        if (isSandbox) {
+            RisoSwitchRow(
+                checked = isPagingEnabled,
+                onCheckedChange = { browser.isPagingEnabled = it },
+            ) { Text("Page buttons") }
+        }
         Removals(state, repository)
-        LazyColumn(
-            state = page.scroll,
-            verticalArrangement = Arrangement.spacedBy(RisoTheme.spacing.extraSmall),
-        ) {
-            if (drafts.isNotEmpty() && !isDraft) {
-                item { ListOption("Needs a list (${drafts.size})") { page.select(DRAFTS) } }
-            }
-            if (rows.isEmpty()) {
-                item {
-                    val isEmpty = state.local.snapshot.lists.isEmpty()
-                    Text(
-                        if (isEmpty) "Waiting for shared lists from your Mac." else "No todos in this view.",
-                        Modifier.padding(vertical = 20.dp),
-                    )
-                }
-            }
-            items(rows, key = { it.id }) { todo ->
-                TodoRow(
-                    todo = todo,
-                    draft = isDraft,
-                    onEdit = { open(todo) },
-                    onComplete = { scope.launch { repository.complete(todo.id, !todo.completed) } },
-                    onRemove = { repository.remove(todo) },
+        TodoRows(
+            state = state,
+            page = page,
+            repository = repository,
+            open = open,
+            modifier = if (isPagingEnabled) Modifier.weight(1f, fill = false) else Modifier,
+        )
+        if (isPagingEnabled) PageButtons(page.scroll)
+    }
+}
+
+@Composable
+private fun TodoRows(
+    state: ScreenState,
+    page: Browse,
+    repository: TodoRepository,
+    open: (TodoItem) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val scope = rememberCoroutineScope()
+    val rows = page.visible(state)
+    val drafts = state.local.drafts.orphaned
+    val isDraft = page.listId == DRAFTS
+    LazyColumn(
+        modifier = modifier,
+        state = page.scroll,
+        verticalArrangement = Arrangement.spacedBy(RisoTheme.spacing.extraSmall),
+    ) {
+        if (drafts.isNotEmpty() && !isDraft) {
+            item { ListOption("Needs a list (${drafts.size})") { page.select(DRAFTS) } }
+        }
+        if (rows.isEmpty()) {
+            item {
+                val isEmpty = state.local.snapshot.lists.isEmpty()
+                Text(
+                    if (isEmpty) "Waiting for shared lists from your Mac." else "No todos in this view.",
+                    Modifier.padding(vertical = 20.dp),
                 )
             }
+        }
+        items(rows, key = { it.id }) { todo ->
+            TodoRow(
+                todo = todo,
+                draft = isDraft,
+                onEdit = { open(todo) },
+                onComplete = { scope.launch { repository.complete(todo.id, !todo.completed) } },
+                onRemove = { repository.remove(todo) },
+            )
         }
     }
 }

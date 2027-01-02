@@ -21,6 +21,7 @@ android {
         targetSdk = 37
         versionCode = 1
         versionName = "0.1.0"
+        manifestPlaceholders["launcherLabel"] = "@string/app_name"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -31,6 +32,7 @@ android {
         debug {
             if (providers.gradleProperty("isolatedDeviceTest").isPresent) {
                 applicationIdSuffix = ".sandbox"
+                manifestPlaceholders["launcherLabel"] = "@string/paging_app_name"
             }
         }
         release {
