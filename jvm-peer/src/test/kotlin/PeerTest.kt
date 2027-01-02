@@ -57,7 +57,8 @@ class PeerTest {
             val row = it.set(lists, list, ObjectType.MAP)
             it.set(row, "name", "Inbox")
             it.set(row, "createdAt", Date())
-            it.set(row, "ext", ObjectType.MAP)
+            val ext = it.set(row, "ext", ObjectType.MAP)
+            it.set(ext, "apple.reminders.color", "light-blue")
             it.set(ObjectId.ROOT, "todos", ObjectType.MAP)
             it.commit()
         }
@@ -111,6 +112,7 @@ class PeerTest {
                 }).onEstablished().get(10, TimeUnit.SECONDS)
                 val copy = client.find(original.url).get(10, TimeUnit.SECONDS).get()
                 copy.withDocument {
+                    assertEquals(ListColor.LIGHT_BLUE, it.snapshot().lists.single().color)
                     assertTrue(it.items().single().endsWith("example"))
                     it.applyCommand(listOf("edit", id, "updated"))
                     it.applyCommand(listOf("complete", id))

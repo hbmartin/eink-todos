@@ -8,7 +8,22 @@ import java.time.LocalTime
 import java.time.ZoneId
 import java.util.UUID
 
-data class TodoList(val id: String, val name: String)
+enum class ListColor(val token: String) {
+    BLUE("blue"),
+    BROWN("brown"),
+    GRAY("gray"),
+    GREEN("green"),
+    INDIGO("indigo"),
+    LIGHT_BLUE("light-blue"),
+    ORANGE("orange"),
+    PINK("pink"),
+    PURPLE("purple"),
+    RED("red"),
+    ROSE("rose"),
+    YELLOW("yellow"),
+}
+
+data class TodoList(val id: String, val name: String, val color: ListColor? = null)
 
 enum class Priority { NONE, LOW, MEDIUM, HIGH }
 
@@ -65,8 +80,10 @@ fun Document.snapshot(): Snapshot {
             require(UUID.fromString(id).toString() == id)
             val row = map(lists, id)
             require(get(row, "createdAt").get() is AmValue.Timestamp)
-            map(row, "ext")
-            TodoList(id, (get(row, "name").get() as AmValue.Str).value)
+            val ext = map(row, "ext")
+            val token = get(ext, "apple.reminders.color").orElse(null) as? AmValue.Str
+            val color = ListColor.entries.find { it.token == token?.value }
+            TodoList(id, (get(row, "name").get() as AmValue.Str).value, color)
         }.getOrNull()
     }
     val items = itemIds.mapNotNull { id ->

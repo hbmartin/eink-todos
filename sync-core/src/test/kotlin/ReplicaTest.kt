@@ -960,6 +960,43 @@ class ReplicaTest {
         assertEquals(listOf(item), drafts.reconcile(Snapshot(), true).orphaned)
     }
 
+    @Test fun listColorsAreOptionalAndSurviveEdits() {
+        val doc = seed()
+        try {
+            val row = doc.map(doc.map(ObjectId.ROOT, "lists"), work)
+            val ext = doc.map(row, "ext")
+            val key = "apple.reminders.color"
+            fun color(): ListColor? {
+                val snapshot = doc.snapshot()
+                assertEquals(0, snapshot.invalidRows)
+                assertNull(snapshot.lists.single { it.id == home }.color)
+                return snapshot.lists.single { it.id == work }.color
+            }
+            assertNull(color())
+            for (preset in ListColor.entries) {
+                doc.startTransaction().use { tx ->
+                    tx.set(ext, key, preset.token)
+                    tx.commit()
+                }
+                assertEquals(preset, color())
+            }
+            doc.startTransaction().use { tx ->
+                tx.set(ext, key, "future-color")
+                tx.commit()
+            }
+            doc.applyCommand(listOf("add", work, "Keep extensions"))
+            assertNull(color())
+            assertEquals("future-color", (doc.get(ext, key).get() as org.automerge.AmValue.Str).value)
+            doc.startTransaction().use { tx ->
+                tx.set(ext, key, 42)
+                tx.commit()
+            }
+            assertNull(color())
+        } finally {
+            doc.free()
+        }
+    }
+
     private fun seed() = Document().also { doc ->
         doc.startTransaction().use { tx ->
             tx.set(ObjectId.ROOT, "schemaVersion", 1)

@@ -45,10 +45,12 @@ import kotlinx.coroutines.launch
 private fun Destination(lists: List<TodoList>, selected: TodoList?, select: (String) -> Unit) {
     var isChoosing by remember { mutableStateOf(false) }
     Column {
-        ListOption(selected?.let { "List · ${it.name} ▾" } ?: "Choose a list") { isChoosing = !isChoosing }
+        ListOption(selected?.let { "List · ${it.name} ▾" } ?: "Choose a list", selected?.color) {
+            isChoosing = !isChoosing
+        }
         if (isChoosing || selected == null) {
             lists.forEach { entry ->
-                ListOption(entry.name) {
+                ListOption(entry.name, entry.color) {
                     select(entry.id)
                     isChoosing = false
                 }
@@ -216,7 +218,7 @@ internal fun Details(
                     emphasis = RisoButtonEmphasis.Strong,
                 ) { Text("Keep and save") }
                 ListOption("Delete") { delete(repository) }
-                ListOption("Back to editing", ::dismissRemoval)
+                ListOption("Back to editing", select = ::dismissRemoval)
             }
         }
     }
